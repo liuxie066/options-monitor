@@ -209,65 +209,6 @@ def _install_complete_systemd_bundle(bundle: dict, systemd_root: Path) -> None:
             path.chmod(int(item["mode"]))
 
 
-def _legacy_credential_migration_fixture(monkeypatch, tmp_path: Path) -> dict[str, object]:
-    import src.application.service_deploy as service_deploy_module
-    import src.application.service_drift as service_drift_module
-
-    repo = tmp_path / "repo"
-    runtime = tmp_path / "runtime"
-    systemd_root = tmp_path / "systemd"
-    libexec = tmp_path / "libexec"
-    legacy_helper = libexec / "options-monitor-materialize-feishu-agent-credential"
-    target_helper = libexec / "options-monitor-materialize-service-credentials"
-    legacy_env = tmp_path / "run" / "options-monitor-feishu-agent.env"
-    repo.mkdir()
-    runtime.mkdir()
-    monkeypatch.setattr(
-        service_deploy_module,
-        "DEFAULT_SECRET_CREDENTIAL_HELPER",
-        target_helper,
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_SECRET_CREDENTIAL_HELPER",
-        target_helper,
-    )
-    bundle = service_deploy_module.render_service_bundle(
-        target="systemd",
-        repo_root=repo,
-        runtime_root=runtime,
-        accounts=["lx"],
-        markets=["us"],
-        include_quality_monitoring=True,
-        include_feishu_agent_credential=True,
-        feishu_agent_credential_helper_path=legacy_helper,
-        feishu_agent_credential_env_file=legacy_env,
-        use_default_deploy_user=False,
-    )
-    files = {item["relative_path"]: item for item in bundle["files"]}
-    (runtime / "service.profile.json").write_text(
-        files["service.profile.json"]["content"],
-        encoding="utf-8",
-    )
-    _install_complete_systemd_bundle(bundle, systemd_root)
-    legacy_env.parent.mkdir(parents=True, exist_ok=True)
-    legacy_env.write_text("OM_FEISHU_BOT_APP_SECRET=not-a-real-secret\n", encoding="utf-8")
-    compat = systemd_root / "options-monitor-trade-intake.service.d" / service_drift_module.SECRET_BACKEND_COMPAT_DROPIN
-    compat.parent.mkdir(parents=True, exist_ok=True)
-    compat.write_text(
-        "[Service]\nLoadCredential=\nLoadCredentialEncrypted=\nEnvironment=OM_SECRET_BACKEND=env\n",
-        encoding="utf-8",
-    )
-    return {
-        "repo": repo,
-        "runtime": runtime,
-        "systemd_root": systemd_root,
-        "legacy_helper": legacy_helper,
-        "target_helper": target_helper,
-        "legacy_env": legacy_env,
-        "compat": compat,
-        "store": tmp_path / "credstore.encrypted",
-    }
 
 
 def _credential_migration_runner(
@@ -613,16 +554,10 @@ def _synthetic_drift_context(monkeypatch, tmp_path: Path, *, target="systemd", s
         monkeypatch.setenv(name, str(path))
     monkeypatch.setattr(cli, "repo_base", lambda: repo)
     for name, relative in {
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER": "libexec/legacy-helper",
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE": "credstore/agent",
-        "DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE": "credstore/holdings",
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE": "run/credential.env",
         "DEFAULT_SECRET_CREDENTIAL_HELPER": "libexec/secret-helper",
         "DEFAULT_SECRET_CREDENTIAL_STORE_ROOT": "credstore/encrypted",
     }.items():
-        for module in (deploy, drift):
-            monkeypatch.setattr(module, name, tmp_path / relative)
-    monkeypatch.setattr(drift, "LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH", tmp_path / "legacy.service")
+        monkeypatch.setattr(deploy, name, tmp_path / relative)
     forbidden = []
 
     def fail(name):
@@ -634,7 +569,7 @@ def _synthetic_drift_context(monkeypatch, tmp_path: Path, *, target="systemd", s
     monkeypatch.setattr(drift, "subprocess", SimpleNamespace(
         run=fail("subprocess.run"), TimeoutExpired=subprocess.TimeoutExpired,
     ))
-    for name in ("_write_text_with_sudo_fallback", "_delete_unit_with_sudo_fallback", "credential_spec"):
+    for name in ("_write_text_with_sudo_fallback", "_delete_unit_with_sudo_fallback"):
         monkeypatch.setattr(drift, name, fail(name))
     for name in (
         "default_systemd_deploy_user", "_opend_service_plans_from_authoring_config",
@@ -646,11 +581,9 @@ def _synthetic_drift_context(monkeypatch, tmp_path: Path, *, target="systemd", s
         config_paths={"us": config}, env_file=env, deploy_home=home,
         use_default_deploy_user=False, include_auto_upgrade=False, include_opend=False,
         include_feishu_ws=False, include_wechat_clawbot=False, include_quality_monitoring=False,
-        include_feishu_agent_credential=False, include_secret_credentials=False,
+        include_secret_credentials=False,
     )
     profile = drift._bundle_profile(bundle)
-    # Presence blocks legacy host inference; null matches the renderer's absent value.
-    profile["feishu_agent_credential"] = None
     profile_path = runtime / "service.profile.json"
     profile_path.write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
     ctx = {"systemd_unit_root": units}

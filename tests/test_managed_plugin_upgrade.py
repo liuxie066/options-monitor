@@ -911,72 +911,6 @@ def test_managed_rollback_validates_only_target_selection_without_migrating(mana
         assert "restart" not in ctx.events and "health" not in ctx.events
 
 
-@pytest.mark.parametrize("brokers", [("futu",), ("longbridge",), ("futu", "longbridge")])
-def test_new_controller_cli_migrates_unmodified_four_package_release(
-    managed_transition, monkeypatch, capsys, brokers,
-):
-    from src.interfaces.cli import main as cli
-    ctx = managed_transition
-    ctx.install("pm")
-    shutil.rmtree(plugin_store(ctx.previous) / "market-opend")
-    # Restore the actual 86f0582 baseline files; unlink modules added after 86f0582
-    # so source and bundle inventories accurately represent the unmodified four-package release.
-    restored_modules: set[str] = set()
-    post_baseline_modules: set[str] = set()
-    for path in list((ctx.previous / "src").rglob("*.py")):
-        relative = path.relative_to(ctx.previous).as_posix()
-        old = subprocess.run(["git", "show", "86f0582:" + relative], cwd=ROOT, capture_output=True)
-        if old.returncode == 0:
-            path.write_bytes(old.stdout)
-            restored_modules.add(relative)
-        else:
-            exists_in_base = subprocess.run(
-                ["git", "cat-file", "-e", "86f0582:" + relative],
-                cwd=ROOT,
-                capture_output=True,
-            )
-            assert exists_in_base.returncode != 0, relative
-            path.unlink()
-            post_baseline_modules.add(relative)
-    assert "src/application/agent_tool_contracts.py" in restored_modules
-    assert "src/infrastructure/fetch_control.py" in post_baseline_modules
-    for key in upgrade.PROVIDER_PLUGINS:
-        shutil.rmtree(ctx.previous / "plugins" / key, ignore_errors=True)
-    ctx.config.write_text(json.dumps({"accounts": list(brokers), "account_settings": {
-        key: ({"type": key, "longbridge": {"account_id": "fixture-lb", "credentials_env_prefix": "TEST_LB"}}
-              if key == "longbridge" else {"type": key}) for key in brokers
-    }}))
-    if ctx.bundled:
-        path = ctx.previous / runtime_bundle.MANIFEST
-        manifest = json.loads(path.read_text())
-        for added_module in post_baseline_modules:
-            manifest["files"].pop(added_module, None)
-        manifest["files"] = {name: runtime_bundle.sha256(ctx.previous / name) for name in manifest["files"]}
-        path.write_text(json.dumps(manifest))
-    assert not upgrade._provider_catalog_supported(ctx.previous)
-    ctx.requests.clear()
-    before = _inventory(ctx.previous), _inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()
-    def controlled_upgrade(**kwargs):
-        return upgrade.service_upgrade(**kwargs, run_cmd=ctx.runner)
-    monkeypatch.setattr(cli, "service_upgrade", controlled_upgrade)
-    args = ["update", "apply", "--repo-root", str(ctx.current), "--runtime-root", str(ctx.runtime),
-            "--releases-root", str(ctx.target.parent), "--cache-root", str(ctx.current.parent / "cache"),
-            "--target-version", "1.0.1"]
-    assert cli.main(args) == 0
-    preview = json.loads(capsys.readouterr().out)
-    assert preview["data"]["status"] == "dry_run"
-    assert ctx.current.resolve() == ctx.previous
-    assert ctx.requests == []
-    assert cli.main([*args, "--confirm"]) == 0
-    result = json.loads(capsys.readouterr().out)
-    assert result["ok"], result
-    assert ctx.current.resolve() == ctx.target
-    expected = {"pm", "market-opend", *("broker-" + key for key in brokers)}
-    assert set(upgrade._managed_plugin_selection(ctx.target)) == expected
-    assert (_inventory(ctx.previous), _inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()) == before
-    assert ctx.events.index("managed_validate") < ctx.events.index("configs") < ctx.events.index("switch")
-
-
 def test_provider_aware_account_config_and_sdk_do_not_resurrect_absent_brokers(managed_transition):
     ctx = managed_transition
     ctx.config.write_text(json.dumps({"accounts": ["f", "l"], "account_settings": {
@@ -1014,19 +948,6 @@ def test_managed_longbridge_missing_target_sdk_blocks_before_config_and_switch(m
     assert "requirements/longbridge.txt" in json.dumps(result)
     assert (_inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()) == before
     assert all(event not in ctx.events for event in ("configs", "switch", "services", "restart"))
-
-
-def test_static_catalog_boundary_rejects_partial_registry_without_executing_it(tmp_path):
-    owner = tmp_path / "src/application/plugin_runtime.py"
-    owner.parent.mkdir(parents=True)
-    owner.write_text("PLUGINS = " + repr(PLUGINS) + "\nraise AssertionError('must never import old code')\n")
-    assert upgrade._provider_catalog_supported(tmp_path)
-    owner.write_text("PLUGINS = " + repr({key: item for key, item in PLUGINS.items() if key != "broker-futu"}))
-    with pytest.raises(RuntimeError, match="provider package support"):
-        upgrade._provider_catalog_supported(tmp_path)
-    owner.write_text("PLUGINS = {}")
-    with pytest.raises(RuntimeError, match="provider package support"):
-        upgrade._provider_catalog_supported(tmp_path)
 
 
 def test_provider_selection_binds_cache_hash_to_selected_source_bytes(tmp_path):
@@ -1104,7 +1025,7 @@ def test_source_upgrade_preserves_previous_interpreter_pip_provider_selection(
 
 
 @pytest.mark.parametrize("case", ["healthy-market", "healthy-futu", "healthy-brokers", "missing-sdk", "incompatible-sdk",
-                                 "broken-market-export", "broken-futu-export", "broken-longbridge-export", "missing-market", "legacy-four"])
+                                 "broken-market-export", "broken-futu-export", "broken-longbridge-export", "missing-market"])
 def test_pip_provider_rollback_qualifies_actual_target_before_switch(transition, monkeypatch, tmp_path, case):
     previous, active, current, events = transition
     for root in (previous, active):

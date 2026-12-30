@@ -144,8 +144,6 @@ QUALITY_DAY_END_SYSTEMD_CALENDARS = {
     "us": "Mon..Fri *-*-* 16:30:00 America/New_York",
     "hk": "Mon..Fri *-*-* 16:30:00 Asia/Hong_Kong",
 }
-FEISHU_AGENT_CREDENTIAL_SERVICE = "options-monitor-feishu-agent-credential.service"
-FEISHU_AGENT_CREDENTIAL_DROPIN = "zzzz-feishu-agent-credential.conf"
 SECRET_CREDENTIAL_DROPIN = "zzzz-secret-credentials.conf"
 DEFAULT_SECRET_CREDENTIAL_STORE_ROOT = Path("/etc/credstore.encrypted")
 DEFAULT_SECRET_CREDENTIAL_DELIVERY: SecretCredentialDelivery = "load-credential-encrypted"
@@ -154,18 +152,6 @@ DEFAULT_SECRET_CREDENTIAL_HELPER = Path(
 )
 DEFAULT_SECRET_CREDENTIAL_RUNTIME_ROOT = Path("/run/options-monitor/credentials")
 _RUNTIME_CREDENTIAL_USER_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_.-]{0,63}$")
-DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER = Path(
-    "/usr/local/libexec/options-monitor-materialize-feishu-agent-credential"
-)
-DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE = Path(
-    "/etc/credstore.encrypted/pm-feishu-agent-app-secret"
-)
-DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE = Path(
-    "/etc/credstore.encrypted/om-feishu-holdings-app-secret"
-)
-DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE = Path(
-    "/run/credentials/options-monitor-feishu-agent.env"
-)
 SYSTEMD_SERVICE_ASSET_ROOT = Path(__file__).resolve().parents[2] / "services" / "systemd"
 
 
@@ -393,7 +379,6 @@ def managed_systemd_unit_names(*, accounts: list[str],
         "options-monitor-trade-intake-alert.service",
         "options-monitor-feishu-ws.service",
         "options-monitor-wechat-clawbot.service",
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
         "options-monitor-opend.service",
         "options-monitor-quality-http.service",
     } | {
@@ -1060,7 +1045,6 @@ def build_service_profile(
     feishu_ws: dict[str, Any] | None = None,
     wechat_clawbot: dict[str, Any] | None = None,
     quality_monitoring: dict[str, Any] | None = None,
-    feishu_agent_credential: dict[str, Any] | None = None,
     secret_credentials: dict[str, Any] | None = None,
     group_query_bot_instances: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1144,8 +1128,6 @@ def build_service_profile(
         profile["wechat_clawbot"] = dict(wechat_clawbot)
     if quality_monitoring is not None:
         profile["quality_monitoring"] = dict(quality_monitoring)
-    if feishu_agent_credential is not None:
-        profile["feishu_agent_credential"] = dict(feishu_agent_credential)
     if secret_credentials is not None:
         profile["secret_credentials"] = dict(secret_credentials)
     return profile
@@ -1178,15 +1160,10 @@ def render_service_bundle(
     wechat_clawbot_label: str | None = None,
     wechat_clawbot_allowed_senders: str | None = None,
     include_quality_monitoring: bool = False,
-    include_feishu_agent_credential: bool = False,
     include_secret_credentials: bool = False,
     feature_aware_credentials: bool = False,
     secret_credential_delivery: str | None = DEFAULT_SECRET_CREDENTIAL_DELIVERY,
     secret_credential_store_root: str | Path | None = None,
-    feishu_agent_credential_helper_path: str | Path | None = None,
-    feishu_agent_credential_store: str | Path | None = None,
-    feishu_holdings_credential_store: str | Path | None = None,
-    feishu_agent_credential_env_file: str | Path | None = None,
     include_content: bool = True,
     group_query_bot_instances: list[dict[str, Any]] | None = None,
 ) -> dict[str, Any]:
@@ -1196,12 +1173,8 @@ def render_service_bundle(
     secret_delivery = normalize_secret_credential_delivery(secret_credential_delivery)
     if include_quality_monitoring and target_key != "systemd":
         raise ValueError("quality monitoring service rendering is currently supported only for systemd")
-    if include_feishu_agent_credential and target_key != "systemd":
-        raise ValueError("Feishu Agent credential materialization is currently supported only for systemd")
     if include_secret_credentials and target_key != "systemd":
         raise ValueError("per-unit encrypted credentials are currently supported only for systemd")
-    if include_secret_credentials and include_feishu_agent_credential:
-        raise ValueError("per-unit encrypted credentials and the legacy Feishu env materializer are mutually exclusive")
     repo = _absolute_path_preserve_symlink(repo_root or Path.cwd())
     runtime = _resolve_path(runtime_root, base=repo, default=default_runtime_root(target_key))
     if group_query_bot_instances not in (None, []):
@@ -1217,26 +1190,6 @@ def render_service_bundle(
     systemd_home = default_systemd_deploy_home(systemd_user) if target_key == "systemd" and systemd_user else None
     if deploy_home is not None and str(deploy_home).strip():
         systemd_home = Path(deploy_home).expanduser()
-    credential_helper_path = _resolve_path(
-        feishu_agent_credential_helper_path,
-        base=repo,
-        default=DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER,
-    )
-    agent_credential_store = _resolve_path(
-        feishu_agent_credential_store,
-        base=repo,
-        default=DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE,
-    )
-    holdings_credential_store = _resolve_path(
-        feishu_holdings_credential_store,
-        base=repo,
-        default=DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE,
-    )
-    credential_env_file = _resolve_path(
-        feishu_agent_credential_env_file,
-        base=repo,
-        default=DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE,
-    )
     secret_store_root = _resolve_path(
         secret_credential_store_root,
         base=repo,
@@ -2019,68 +1972,6 @@ def render_service_bundle(
                     owner_uid=0,
                     owner_gid=0,
                 )
-
-        if include_feishu_agent_credential:
-            credential_consumers = sorted(
-                name
-                for name in service_names
-                if name.endswith(".service")
-                and name != FEISHU_AGENT_CREDENTIAL_SERVICE
-                and not name.startswith("options-monitor-opend")
-            )
-            deploy_group = str(systemd_user or "root")
-            credential_exec = _systemd_join_args(
-                [
-                    str(credential_helper_path),
-                    "--agent-store",
-                    str(agent_credential_store),
-                    "--holdings-store",
-                    str(holdings_credential_store),
-                    "--runtime-env-file",
-                    str(credential_env_file),
-                    "--deploy-group",
-                    deploy_group,
-                ]
-            )
-            add(
-                f"systemd/{FEISHU_AGENT_CREDENTIAL_SERVICE}",
-                _render_systemd_service_asset(
-                    "options-monitor-feishu-agent-credential.service.in",
-                    {
-                        "BEFORE": "\n".join(
-                            f"Before={consumer}"
-                            for consumer in credential_consumers
-                        ),
-                        "EXEC_START": credential_exec,
-                    },
-                ),
-                install_path=f"/etc/systemd/system/{FEISHU_AGENT_CREDENTIAL_SERVICE}",
-                kind="systemd_service",
-                service_name=FEISHU_AGENT_CREDENTIAL_SERVICE,
-            )
-            add(
-                "systemd/libexec/options-monitor-materialize-feishu-agent-credential",
-                _read_systemd_service_asset(
-                    "options-monitor-materialize-feishu-agent-credential"
-                ),
-                install_path=str(credential_helper_path),
-                kind="systemd_executable",
-                mode=0o755,
-            )
-            credential_dropin = _render_systemd_service_asset(
-                "zzzz-feishu-agent-credential.conf.in",
-                {"ENVIRONMENT_FILE": _systemd_environment_file(credential_env_file)},
-            )
-            for consumer in credential_consumers:
-                add(
-                    f"systemd/{consumer}.d/{FEISHU_AGENT_CREDENTIAL_DROPIN}",
-                    credential_dropin,
-                    install_path=(
-                        f"/etc/systemd/system/{consumer}.d/"
-                        f"{FEISHU_AGENT_CREDENTIAL_DROPIN}"
-                    ),
-                    kind="systemd_dropin",
-                )
     else:
         for market in market_values:
             market_accounts = accounts_by_market[market]
@@ -2398,15 +2289,6 @@ def render_service_bundle(
                 for market in market_values
             },
         } if include_quality_monitoring else None,
-        feishu_agent_credential={
-            "enabled": True,
-            "service_name": FEISHU_AGENT_CREDENTIAL_SERVICE,
-            "helper_path": str(credential_helper_path),
-            "agent_store": str(agent_credential_store),
-            "holdings_store": str(holdings_credential_store),
-            "runtime_env_file": str(credential_env_file),
-            "consumer_services": credential_consumers,
-        } if include_feishu_agent_credential else None,
         secret_credentials={
             "enabled": True,
             "backend": "systemd",
@@ -2483,7 +2365,6 @@ def _install_commands(target: ServiceTarget, *, files: list[RenderedServiceFile]
                 or "trade-intake" in item.install_path
                 or "feishu-ws" in item.install_path
                 or "wechat-clawbot" in item.install_path
-                or Path(item.install_path).name == FEISHU_AGENT_CREDENTIAL_SERVICE
             )
         ]
         installable_services = {
@@ -3073,12 +2954,6 @@ def render_service_bundle_from_profile(
     wechat_clawbot = wechat_clawbot_raw if isinstance(wechat_clawbot_raw, dict) else {}
     quality_monitoring_raw = profile.get("quality_monitoring")
     quality_monitoring = quality_monitoring_raw if isinstance(quality_monitoring_raw, dict) else {}
-    feishu_agent_credential_raw = profile.get("feishu_agent_credential")
-    feishu_agent_credential = (
-        feishu_agent_credential_raw
-        if isinstance(feishu_agent_credential_raw, dict)
-        else {}
-    )
     secret_credentials_raw = profile.get("secret_credentials")
     secret_credentials = secret_credentials_raw if isinstance(secret_credentials_raw, dict) else {}
     services = _service_names_from_profile(profile)
@@ -3107,10 +2982,6 @@ def render_service_bundle_from_profile(
     include_quality_monitoring = bool(
         quality_monitoring.get("enabled")
         or any(name.startswith("options-monitor-quality-") for name in services)
-    )
-    include_feishu_agent_credential = bool(
-        feishu_agent_credential.get("enabled")
-        or FEISHU_AGENT_CREDENTIAL_SERVICE in services
     )
     include_secret_credentials = bool(secret_credentials.get("enabled"))
     market_values = _profile_markets(profile)
@@ -3145,7 +3016,6 @@ def render_service_bundle_from_profile(
         "wechat_clawbot_label": str(wechat_clawbot.get("label") or "default"),
         "wechat_clawbot_allowed_senders": wechat_clawbot_allowed_senders,
         "include_quality_monitoring": include_quality_monitoring,
-        "include_feishu_agent_credential": include_feishu_agent_credential,
         "include_secret_credentials": include_secret_credentials,
         "feature_aware_credentials": secret_credentials.get("binding_policy") == "enabled-consumers-v1",
         "secret_credential_delivery": (
@@ -3155,22 +3025,6 @@ def render_service_bundle_from_profile(
         "secret_credential_store_root": (
             secret_credentials.get("store_root")
             or DEFAULT_SECRET_CREDENTIAL_STORE_ROOT
-        ),
-        "feishu_agent_credential_helper_path": (
-            feishu_agent_credential.get("helper_path")
-            or DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER
-        ),
-        "feishu_agent_credential_store": (
-            feishu_agent_credential.get("agent_store")
-            or DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE
-        ),
-        "feishu_holdings_credential_store": (
-            feishu_agent_credential.get("holdings_store")
-            or DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE
-        ),
-        "feishu_agent_credential_env_file": (
-            feishu_agent_credential.get("runtime_env_file")
-            or DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE
         ),
         "include_content": True,
     }

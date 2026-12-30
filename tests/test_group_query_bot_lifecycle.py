@@ -115,9 +115,6 @@ def test_partial_legacy_profiles_block_mutations_before_commands(tmp_path, fragm
     for override in (None, {"service_provider": "systemd", "services": [NORMAL]}):
         result = drift.service_drift(**args, profile=override, systemd_unit_root=tmp_path)
         assert result["reason"] == deploy.GROUP_QUERY_REVIEW and not result["operations"]
-    migrated = drift.migrate_service_credentials(**args, secret_credential_delivery="runtime-files",
-                                                 systemd_unit_root=tmp_path)
-    assert not migrated["ok"] and migrated["reason"] == deploy.GROUP_QUERY_REVIEW
     with pytest.raises(AgentToolError, match=deploy.GROUP_QUERY_REVIEW):
         launchd_upgrade_state(profile={"service_provider": "launchd"}, repo_root=tmp_path,
                               runtime_root=tmp_path, run_cmd=forbidden)
@@ -240,21 +237,13 @@ def test_saved_profile_alone_blocks_compensation_and_embedded_restart(tmp_path):
 
 
 def test_finding_09_independent_group_query_units_excluded_from_drift_and_legacy_feishu_cred(
-    tmp_path, monkeypatch
+    tmp_path,
 ):
-    # Independent decoupled group-query systemd units + legacy drop-in coexist on host
+    # Independent decoupled group-query systemd units coexist on host
     unit_dir = tmp_path / "systemd-units"
     unit_dir.mkdir()
     for unit in (BOT_UNIT, API_UNIT):
         (unit_dir / unit).write_text("[Unit]\nDescription=independent\n")
-    dropin_dir = unit_dir / f"{BOT_UNIT}.d"
-    dropin_dir.mkdir()
-    (dropin_dir / drift.FEISHU_AGENT_CREDENTIAL_DROPIN).write_text("[Service]\n")
-    legacy_dir = tmp_path / "legacy-cred"
-    legacy_dir.mkdir()
-    fake_legacy_unit = legacy_dir / "options-monitor-feishu-agent-credential.service"
-    fake_legacy_unit.write_text("[Unit]\n")
-    monkeypatch.setattr(drift, "LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH", fake_legacy_unit)
 
     # _installed_units excludes independent group-query units (matches _installed_managed_files)
     assert drift._installed_units(
@@ -262,15 +251,6 @@ def test_finding_09_independent_group_query_units_excluded_from_drift_and_legacy
         expected_files={},
         ctx={"systemd_unit_root": unit_dir},
     ) == []
-
-    # _effective_profile_with_legacy_feishu_credential ignores group-query drop-ins
-    clean_profile = {"service_provider": "systemd", "services": [NORMAL]}
-    effective, notes = drift._effective_profile_with_legacy_feishu_credential(
-        clean_profile,
-        ctx={"provider": "systemd", "systemd_unit_root": unit_dir},
-    )
-    assert "feishu_agent_credential" not in effective
-    assert notes == []
 
     # Clean OM bundle + coexisting independent group-query units produce zero extra_installed_units
     om_root = tmp_path / "om"

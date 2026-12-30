@@ -69,37 +69,26 @@ def test_core_bundle_selfcheck_does_not_require_message_sdk(tmp_path, monkeypatc
 def test_manifest_strict_vs_legacy_entrypoint_boundaries(tmp_path):
     legacy_root = tmp_path / "legacy-bundle"
     legacy_manifest = miniature(legacy_root, legacy=True)
-    # Strict admission rejects fake legacy layout for new targets.
+    # Strict admission rejects legacy om-agent layout.
     with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
         bundle.load_manifest(legacy_root, expected_tag=TAG, expected_platform="macos-arm64", verify_files=True)
-    # Historical read / rollback accepts verified legacy layout.
-    loaded = bundle.load_manifest(
-        legacy_root, expected_tag=TAG, expected_platform="macos-arm64", verify_files=True, allow_legacy_bundle=True,
-    )
-    assert loaded["tag"] == TAG
-    # Tampered legacy bundle is still rejected even when allow_legacy_bundle=True.
-    (legacy_root / "om-agent").write_text("#!/bin/sh\necho tampered\n")
-    with pytest.raises(bundle.RuntimeBundleError, match="checksum"):
-        bundle.load_manifest(legacy_root, verify_files=True, allow_legacy_bundle=True)
-    # Mixed layout (both SKILL.md and om-agent) is rejected in both modes.
+    # Mixed layout (both SKILL.md and om-agent) is rejected.
     mixed_root = tmp_path / "mixed-bundle"
     mixed_manifest = miniature(mixed_root, legacy=False)
     extra_agent = mixed_root / "om-agent"
     extra_agent.write_text("#!/bin/sh\n")
     mixed_manifest["files"]["om-agent"] = bundle.sha256(extra_agent)
     (mixed_root / bundle.MANIFEST).write_text(json.dumps(mixed_manifest))
-    for allow_legacy in (False, True):
-        with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
-            bundle.load_manifest(mixed_root, verify_files=True, allow_legacy_bundle=allow_legacy)
-    # Missing both SKILL.md and om-agent is rejected in both modes.
+    with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
+        bundle.load_manifest(mixed_root, verify_files=True)
+    # Missing both SKILL.md and om-agent is rejected.
     bare_root = tmp_path / "bare-bundle"
     bare_manifest = miniature(bare_root, legacy=False)
     (bare_root / "SKILL.md").unlink()
     del bare_manifest["files"]["SKILL.md"]
     (bare_root / bundle.MANIFEST).write_text(json.dumps(bare_manifest))
-    for allow_legacy in (False, True):
-        with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
-            bundle.load_manifest(bare_root, verify_files=True, allow_legacy_bundle=allow_legacy)
+    with pytest.raises(bundle.RuntimeBundleError, match="entrypoint"):
+        bundle.load_manifest(bare_root, verify_files=True)
     assert legacy_manifest["tag"] == TAG
 
 

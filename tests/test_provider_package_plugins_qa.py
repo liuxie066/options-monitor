@@ -628,72 +628,6 @@ def test_longbridge_missing_sdk_validation_fails_without_real_context(sandbox, p
     ''', sites=(target,))
 
 
-@pytest.mark.parametrize("brokers", [("futu",), ("longbridge",), ("futu", "longbridge")])
-def test_qa_new_controller_migrates_unmodified_four_package_release_and_managed_pm(
-    managed_transition, four_package_archive, monkeypatch, capsys, brokers,
-):
-    from src.application import plugin_distribution as distribution, service_upgrade as upgrade
-    from src.application.plugin_runtime import plugin_store, read_managed_plugin
-    from src.interfaces.cli import main as cli
-
-    ctx = managed_transition
-    ctx.install("pm")
-    restore_four_package_release(ctx, four_package_archive)
-    assert read_managed_plugin(ctx.previous, "pm"), "legacy managed PM prerequisite missing"
-    assert not upgrade._provider_catalog_supported(ctx.previous)
-    ctx.config.write_text(json.dumps({"accounts": list(brokers), "portfolio": {"source": "auto"},
-        "account_settings": {name: {"type": name, name: {
-            "account_id": "QA_" + name, "trd_env": "REAL", "region": "ap",
-            "credentials_env_prefix": "QA_LB"}} for name in brokers}}))
-    before = inventory(ctx.previous), inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()
-    ctx.events.clear()
-    ctx.requests.clear()
-    entries = []
-    staged = []
-    original_validation = distribution.subprocess.run
-
-    def validation(command, **kwargs):
-        if command[4] == str(ctx.target) and "validate_plugin_import" in command[3]:
-            assert command[0] == str(upgrade._release_python(ctx.target))
-            staged.append(command)
-            ctx.events.append("qa_staged_validate")
-        return original_validation(command, **kwargs)
-
-    monkeypatch.setattr(distribution, "subprocess", SimpleNamespace(run=validation, TimeoutExpired=subprocess.TimeoutExpired))
-
-    def controller(**kwargs):
-        entries.append(kwargs)
-        assert Path(kwargs["repo_root"]) == ctx.current
-        assert Path(kwargs["runtime_root"]) == ctx.runtime
-        return upgrade.service_upgrade(**kwargs, run_cmd=ctx.runner)
-
-    monkeypatch.setattr(cli, "service_upgrade", controller)
-    argv = ["update", "apply", "--repo-root", str(ctx.current), "--runtime-root", str(ctx.runtime),
-            "--releases-root", str(ctx.target.parent), "--cache-root", str(ctx.current.parent / "cache"),
-            "--target-version", "1.0.1"]
-    status, preview = cli_json(capsys, argv)
-    assert status == 0 and preview["data"]["status"] == "dry_run", preview
-    assert ctx.current.resolve() == ctx.previous and not ctx.requests
-    assert (inventory(ctx.previous), inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()) == before
-    status, result = cli_json(capsys, [*argv, "--confirm"])
-    assert status == 0 and result["ok"], result
-    assert len(entries) == 2 and [entry["confirm"] for entry in entries] == [False, True]
-    assert ctx.current.resolve() == ctx.target
-    expected = {"pm", "market-opend", *("broker-" + name for name in brokers)}
-    assert set(upgrade._managed_plugin_selection(ctx.target)) == expected
-    for key in expected:
-        receipt = read_managed_plugin(ctx.target, key)
-        assert receipt["om_version"] == receipt["version"] == "1.0.1"
-        assert receipt["repo_root"] == str(ctx.target.resolve())
-        assert (plugin_store(ctx.target) / key / "site" / receipt["module"] / "__init__.py").is_file()
-    assert (inventory(ctx.previous), inventory(plugin_store(ctx.previous)), ctx.config.read_bytes(), ctx.profile.read_bytes()) == before
-    assert len(staged) == len(expected)
-    assert ctx.events.index("qa_staged_validate") < ctx.events.index("managed_validate") < ctx.events.index("configs") < ctx.events.index("switch")
-    wheels = [url.rsplit("/", 1)[1] for url in ctx.requests if url.endswith(".whl")]
-    assert len(wheels) == len(expected)
-    assert not any("om_broker_" in wheel and not any(name in wheel for name in brokers) for wheel in wheels)
-
-
 def test_qa_actual_broker_cli_uninstall_is_not_resurrected_by_config_or_sdk(
     managed_transition, monkeypatch, capsys,
 ):
@@ -738,63 +672,6 @@ def test_qa_actual_broker_cli_uninstall_is_not_resurrected_by_config_or_sdk(
     checked = support._offline_import([str(upgrade._release_python(ctx.target)), "-I", "-c", code, str(ctx.target)],
                                       capture_output=True, text=True)
     assert checked.returncode == 0, checked.stderr
-
-
-def test_qa_historical_four_package_rollback_never_downloads_or_installs(
-    managed_transition, four_package_archive, monkeypatch,
-):
-    from src.application import plugin_distribution as distribution, runtime_bundle, service_upgrade as upgrade
-    from src.application.plugin_runtime import plugin_store
-    from tests import test_managed_plugin_upgrade as support
-
-    ctx = managed_transition
-    ctx.install("pm")
-    restore_four_package_release(ctx, four_package_archive)
-    # Simulate a running newer release while keeping the historical target exact.
-    ctx.current.unlink()
-    ctx.current.symlink_to(ctx.target, target_is_directory=True)
-    historical = inventory(ctx.previous), inventory(plugin_store(ctx.previous))
-    target_before = inventory(ctx.target), inventory(plugin_store(ctx.target))
-    runtime_before = ctx.config.read_bytes(), ctx.profile.read_bytes()
-    ctx.events.clear()
-    ctx.requests.clear()
-    attempts = []
-
-    def deny(name):
-        def reject(*args, **kwargs):
-            attempts.append(name)
-            raise AssertionError("rollback must not " + name)
-        return reject
-
-    monkeypatch.setattr(runtime_bundle, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(deny("download"))})())
-    monkeypatch.setattr(runtime_bundle, "download_verified", deny("download_verified"))
-    monkeypatch.setattr(distribution, "install_plugin", deny("install_plugin"))
-    monkeypatch.setattr(upgrade, "_ensure_release_runtime", deny("prepare_or_install_runtime"))
-    commands = []
-
-    def runner(command, **kwargs):
-        commands.append(command)
-        if "install" in command or any(word in command for word in ("curl", "wget", "pip", "uv")):
-            return deny("install_or_download_command")()
-        assert command[0] == str(upgrade._release_python(ctx.previous)), command
-        assert "read_managed_plugin" in command[3], command
-        assert json.loads(command[-1]) == ["pm"], "historical rollback was given provider selections"
-        return support._offline_import(command, **kwargs)
-
-    kwargs = dict(repo_root=ctx.current, runtime_root=ctx.runtime, releases_root=ctx.target.parent,
-                  to_version="1.0.0", restart_services=False, run_cmd=runner)
-    preview = upgrade.service_rollback(**kwargs)
-    assert preview["ok"] and ctx.current.resolve() == ctx.target, preview
-    assert not commands and not attempts
-    result = upgrade.service_rollback(**kwargs, confirm=True)
-    assert result["ok"] and result["status"] == "rolled_back", result
-    assert ctx.current.resolve() == ctx.previous
-    assert len(commands) == 1 and not attempts and not ctx.requests
-    assert (inventory(ctx.previous), inventory(plugin_store(ctx.previous))) == historical
-    assert (inventory(ctx.target), inventory(plugin_store(ctx.target))) == target_before
-    assert (ctx.config.read_bytes(), ctx.profile.read_bytes()) == runtime_before
-    assert set(upgrade._managed_plugin_selection(ctx.previous)) == {"pm"}
-    assert not upgrade._provider_catalog_supported(ctx.previous)
 
 
 def test_qa_managed_cli_last_market_refusal_preserves_inventory(

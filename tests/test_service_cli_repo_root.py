@@ -85,7 +85,6 @@ def linked_entry(monkeypatch, tmp_path):
     (["service", "start"], "service_lifecycle"),
     (["service", "stop"], "service_lifecycle"),
     (["service", "drift"], "service_drift"),
-    (["service", "credentials-migrate", "--secret-credential-delivery", "runtime-files"], "migrate_service_credentials"),
     (["service", "cleanup"], "service_cleanup"),
     (["update", "check"], "service_upgrade_check"),
     (["update", "verify", "--no-check-latest"], "service_upgrade_verify"),
