@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import base64
 import csv
-from email.parser import BytesParser
+from email.parser import BytesParser, Parser
 import hashlib
 import io
 import json
@@ -111,8 +111,8 @@ def _digest(path: Path) -> str:
         return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def validate_wheel(path: Path, entry: dict) -> None:
-    """Validate bytes, metadata, purelib and safe package members without extracting/importing."""
+def _validate_wheel_and_metadata(path: Path, entry: dict):
+    """Validate wheel integrity and return parsed UTF-8 METADATA message."""
     _validate_entry(entry, entry.get("version") if isinstance(entry, dict) else None)
     if sys.version_info < (3, 12):
         raise ValueError("official plugins require Python >=3.12")
@@ -156,7 +156,7 @@ def validate_wheel(path: Path, entry: dict) -> None:
                 files[name] = wheel.read(member)
             if f"{module}/__init__.py" not in files:
                 raise ValueError("plugin wheel package is missing")
-            metadata = BytesParser().parsebytes(files[f"{dist_info}/METADATA"])
+            metadata = Parser().parsestr(files[f"{dist_info}/METADATA"].decode("utf-8"))
             headers = BytesParser().parsebytes(files[f"{dist_info}/WHEEL"])
             normalized_name = re.sub(r"[-_.]+", "-", metadata.get("Name", "")).lower()
             if (len(metadata.get_all("Name", [])) != 1 or normalized_name != entry["distribution"]
@@ -165,6 +165,13 @@ def validate_wheel(path: Path, entry: dict) -> None:
                     or metadata.get_all("Requires-Dist", []) != _DEPENDENCIES.get(entry["id"], [])
                     or metadata.get_all("Provides-Extra")):
                 raise ValueError("plugin wheel metadata or dependency mismatch")
+            content_types = metadata.get_all("Description-Content-Type", [])
+            if len(content_types) > 1:
+                raise ValueError("plugin wheel metadata has duplicate Description-Content-Type")
+            if content_types:
+                payload = metadata.get_payload()
+                if not isinstance(payload, str) or not payload.strip():
+                    raise ValueError("plugin wheel metadata description body is empty")
             if (headers.get_all("Wheel-Version") != ["1.0"]
                     or headers.get_all("Root-Is-Purelib") != ["true"]
                     or headers.get_all("Tag") != ["py3-none-any"]):
@@ -183,8 +190,14 @@ def validate_wheel(path: Path, entry: dict) -> None:
                     expected = ("sha256=" + encoded, str(len(files[name])))
                 if (digest, size) != expected:
                     raise ValueError("plugin wheel RECORD digest mismatch")
+            return metadata
     except (BadZipFile, KeyError, UnicodeError, csv.Error, OSError, EOFError, NotImplementedError, zlib.error) as exc:
         raise ValueError("invalid plugin wheel content") from exc
+
+
+def validate_wheel(path: Path, entry: dict) -> None:
+    """Validate bytes, metadata, purelib and safe package members without extracting/importing."""
+    _validate_wheel_and_metadata(path, entry)
 
 
 def compatibility_notes(catalog: dict) -> str:
@@ -229,6 +242,128 @@ def verify_publication(directory: Path, *, tag: str, commit: str | None = None) 
         raise ValueError("plugin publication missing or unreadable") from exc
 
 
+def _resolve_readme_file(plugin_root: Path, raw_path: object) -> tuple[Path, str]:
+    if (not isinstance(raw_path, str) or not raw_path or raw_path != raw_path.strip()
+            or "\x00" in raw_path or "\\" in raw_path or raw_path.startswith("/")):
+        raise ValueError("plugin readme path must be a relative path inside plugin source")
+    parts = raw_path.split("/")
+    if any(part in {"", ".", ".."} for part in parts) or parts == ["pyproject.toml"]:
+        raise ValueError("plugin readme path must stay inside plugin source")
+    rel = Path(*parts)
+    if rel.is_absolute() or rel.drive or plugin_root.is_symlink() or not plugin_root.is_dir():
+        raise ValueError("plugin readme path must stay inside plugin source")
+    root = plugin_root.resolve()
+    current = root
+    for idx, part in enumerate(parts):
+        current = current / part
+        if current.is_symlink():
+            raise ValueError("plugin readme path must not traverse or target a symlink")
+        if idx < len(parts) - 1:
+            if not current.is_dir():
+                raise ValueError("plugin readme directory is missing")
+        elif not current.is_file():
+            raise ValueError("plugin readme file is missing")
+    resolved = current.resolve()
+    if resolved == root or not resolved.is_relative_to(root):
+        raise ValueError("plugin readme path escapes plugin source directory")
+    try:
+        text = resolved.read_text(encoding="utf-8")
+    except (OSError, UnicodeError) as exc:
+        raise ValueError("plugin readme must be readable UTF-8") from exc
+    if not text.strip():
+        raise ValueError("plugin readme file must be non-empty")
+    return rel, text
+
+
+def _resolve_plugin_readme(plugin_root: Path, readme: object) -> tuple[Path | None, str, str | None, bool] | None:
+    if readme is None:
+        return None
+    if isinstance(readme, str):
+        rel, text = _resolve_readme_file(plugin_root, readme)
+        media_type = {".md": "text/markdown", ".rst": "text/x-rst"}.get(rel.suffix.lower())
+        return rel, text, media_type, False
+    if isinstance(readme, dict):
+        has_file, has_text = "file" in readme, "text" in readme
+        if has_file == has_text:
+            raise ValueError("plugin project.readme table must declare exactly one of file or text")
+        raw_ct = readme.get("content-type")
+        if has_file:
+            rel, text = _resolve_readme_file(plugin_root, readme["file"])
+            if raw_ct is None:
+                if rel.suffix.lower() == ".md":
+                    return rel, text, "text/markdown", True
+                raise ValueError("plugin project.readme table requires content-type for non-markdown files")
+            if not isinstance(raw_ct, str) or not raw_ct.strip():
+                raise ValueError("plugin project.readme table requires content-type")
+            return rel, text, raw_ct.split(";", 1)[0].strip().lower(), False
+        if not isinstance(raw_ct, str) or not raw_ct.strip():
+            raise ValueError("plugin project.readme table requires content-type")
+        inline_text = readme["text"]
+        if not isinstance(inline_text, str) or not inline_text.strip():
+            raise ValueError("plugin project.readme text must be non-empty")
+        return None, inline_text, raw_ct.split(";", 1)[0].strip().lower(), False
+    raise ValueError("plugin project.readme must be a string path or table")
+
+
+def _stage_markdown_readme_content_type(pyproject_text: str, rel: Path) -> str:
+    orig_doc = tomllib.loads(pyproject_text)
+    expected_doc = dict(orig_doc)
+    expected_project = dict(orig_doc["project"])
+    expected_project["readme"] = {**orig_doc["project"]["readme"], "content-type": "text/markdown"}
+    expected_doc["project"] = expected_project
+
+    lines = pyproject_text.splitlines(keepends=True)
+    candidates: list[str] = []
+    for idx, line in enumerate(lines):
+        newline = "\r\n" if line.endswith("\r\n") else "\n"
+        if re.match(r'^\s*(?:["\']?project["\']?\s*\.\s*)?["\']?readme["\']?\s*=\s*\{', line):
+            open_idx = line.find("{")
+            for pos in range(open_idx + 1, len(line)):
+                if line[pos] == "}":
+                    before = line[:pos].rstrip()
+                    patched = f'{before}, content-type = "text/markdown" {line[pos:]}'
+                    candidates.append("".join([*lines[:idx], patched, *lines[idx + 1:]]))
+        elif re.match(r'^\s*\[\s*["\']?project["\']?\s*\.\s*["\']?readme["\']?\s*\]', line):
+            head_line = line if line.endswith(("\n", "\r")) else line + newline
+            inserted = head_line + f'content-type = "text/markdown"{newline}'
+            candidates.append("".join([*lines[:idx], inserted, *lines[idx + 1:]]))
+        else:
+            dotted = re.match(
+                r'^(\s*(?:["\']?project["\']?\s*\.\s*)?["\']?readme["\']?)\s*\.\s*["\']?file["\']?\s*=',
+                line,
+            )
+            if dotted is not None:
+                file_line = line if line.endswith(("\n", "\r")) else line + newline
+                inserted = file_line + f'{dotted.group(1)}.content-type = "text/markdown"{newline}'
+                candidates.append("".join([*lines[:idx], inserted, *lines[idx + 1:]]))
+
+    accepted: list[str] = []
+    for candidate in candidates:
+        try:
+            staged_doc = tomllib.loads(candidate)
+        except tomllib.TOMLDecodeError:
+            continue
+        if staged_doc == expected_doc and staged_doc["project"]["readme"].get("file") == rel.as_posix():
+            accepted.append(candidate)
+    if len(accepted) != 1:
+        raise ValueError("plugin project.readme table could not be staged with markdown content-type")
+    return accepted[0]
+
+
+def _validate_built_wheel_readme(metadata, *, expected_media_type: str | None, expected_text: str) -> None:
+    content_types = metadata.get_all("Description-Content-Type", [])
+    if len(content_types) != 1:
+        raise ValueError("plugin wheel metadata missing Description-Content-Type for declared readme")
+    actual_media_type = content_types[0].split(";", 1)[0].strip().lower()
+    if expected_media_type is not None and actual_media_type != expected_media_type:
+        raise ValueError("plugin wheel metadata Description-Content-Type mismatch")
+    payload = metadata.get_payload()
+    if not isinstance(payload, str) or not payload.strip():
+        raise ValueError("plugin wheel metadata description body is empty")
+    if payload.replace("\r\n", "\n").strip() != expected_text.replace("\r\n", "\n").strip():
+        raise ValueError("plugin wheel metadata description body does not match declared readme")
+
+
 def build(*, source: Path, output: Path) -> dict:
     """Build in disposable source copies with pip's default build isolation."""
     om_version = (source / "VERSION").read_text().strip()
@@ -238,6 +373,10 @@ def build(*, source: Path, output: Path) -> dict:
                "tag": f"v{om_version}", "commit": commit, "plugins": []}
     if output.exists() and any(output.iterdir()):
         raise ValueError("plugin output directory must be empty")
+    source_root = source.resolve()
+    plugins_root = source_root / "plugins"
+    if plugins_root.is_symlink() or not plugins_root.is_dir():
+        raise ValueError("plugin source directory must not be a symlink")
     with tempfile.TemporaryDirectory(prefix="om-plugin-build-") as temporary:
         staging = Path(temporary)
         wheels = staging / "wheels"
@@ -248,26 +387,48 @@ def build(*, source: Path, output: Path) -> dict:
         for key in ("PYTHONPATH", "PYTHONHOME", "PIP_TARGET", "PIP_PREFIX", "PIP_USER", "PIP_NO_BUILD_ISOLATION"):
             env.pop(key, None)
         for plugin_id, distribution, module, folder in OFFICIAL_PLUGINS:
-            original = source / "plugins" / folder
+            original = plugins_root
+            for part in Path(folder).parts:
+                original = original / part
+                if original.is_symlink() or not original.is_dir():
+                    raise ValueError("plugin source directory must not be a symlink")
+            if not original.resolve().is_relative_to(source_root):
+                raise ValueError("plugin source directory escapes source root")
+            pyproject_path = original / "pyproject.toml"
+            if pyproject_path.is_symlink() or not pyproject_path.is_file():
+                raise ValueError("plugin pyproject.toml must not be a symlink")
             package = staging / folder
             package.mkdir()
-            text = (original / "pyproject.toml").read_text()
+            text = pyproject_path.read_text()
             project = tomllib.loads(text)["project"]
             if (project["name"] != distribution or project["requires-python"] != ">=3.12"
                     or project.get("dependencies") != _DEPENDENCIES.get(plugin_id, [])
                     or project.get("optional-dependencies")):
                 raise ValueError("plugin source metadata differs from official contract")
+            readme_spec = _resolve_plugin_readme(original, project.get("readme"))
             text, count = re.subn(r'(?m)^version\s*=\s*"[^"]+"\s*$', f'version = "{version}"', text)
             if count != 1 or tomllib.loads(text)["project"]["version"] != version:
                 raise ValueError("plugin source must have one static project version")
+            if readme_spec is not None and readme_spec[3] and readme_spec[0] is not None:
+                text = _stage_markdown_readme_content_type(text, readme_spec[0])
             (package / "pyproject.toml").write_text(text)
             shutil.copytree(original / "src", package / "src", ignore=shutil.ignore_patterns("__pycache__", "*.pyc", "*.egg-info"))
+            if readme_spec is not None and readme_spec[0] is not None:
+                staged_readme = package / readme_spec[0]
+                staged_readme.parent.mkdir(parents=True, exist_ok=True)
+                staged_readme.write_text(readme_spec[1], encoding="utf-8")
             subprocess.run([sys.executable, "-m", "pip", "wheel", "--no-deps", "--wheel-dir", str(wheels), str(package)],
                            check=True, cwd=staging, env=env, timeout=300)
             path = wheels / _asset(distribution, version)
             entry = dict(id=plugin_id, distribution=distribution, module=module, version=version,
                          requires_python=">=3.12", asset=path.name, sha256=_digest(path), size=path.stat().st_size)
-            validate_wheel(path, entry)
+            metadata = _validate_wheel_and_metadata(path, entry)
+            if readme_spec is not None:
+                _validate_built_wheel_readme(
+                    metadata,
+                    expected_media_type=readme_spec[2],
+                    expected_text=readme_spec[1],
+                )
             catalog["plugins"].append(entry)
         validate_catalog(catalog, om_version=om_version)
         (wheels / CATALOG).write_text(json.dumps(catalog, indent=2) + "\n")

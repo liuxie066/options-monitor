@@ -87,6 +87,21 @@ jobs:
       - name: Verify official plugin publication set
         run: ./.venv/bin/python scripts/build_plugin_wheels.py --output plugin-wheels --verify-only
 
+      - name: Set up uv
+        uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+        with:
+          version: "0.14.0"
+          checksum: "5ef099434875a9c9178db4c6d058b829f9b0619aaf9258ee38dec848acc216b9"
+          require-checksums: true
+          enable-cache: false
+
+      - name: Verify real uv isolated install
+        run: |
+          ./.venv/bin/python .github/ci/verify_uv_install.py \
+            --archive "options-monitor-${{ inputs.tag }}.tar.gz" \
+            --python "$(command -v python3.12)" \
+            --pip-cache-dir "${PIP_CACHE_DIR:-$HOME/.cache/pip}"
+
       - name: Require current CodeQL and tag evidence
         run: ./.venv/bin/python .github/ci/release_checks.py before-publish
 
