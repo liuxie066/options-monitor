@@ -256,6 +256,7 @@ class ActionSpec:
     handler: str | None = None
     parser_aliases: tuple[str, ...] = ()
     defaults: dict[str, Any] = field(default_factory=dict)
+    allow_abbrev: bool = True
 
     def __post_init__(self) -> None:
         if not self.public and (self.output_format is not None or self.side_effects is not None):
@@ -485,6 +486,8 @@ def populate_subparsers_from_actions(
             leaf_kwargs["description"] = act.parser_description
         if act.parser_aliases:
             leaf_kwargs["aliases"] = list(act.parser_aliases)
+        if not act.allow_abbrev:
+            leaf_kwargs["allow_abbrev"] = False
         leaf_parser = nested_subparsers[parent_prefix].add_parser(leaf_name, **leaf_kwargs)
         if (
             selected_action is None

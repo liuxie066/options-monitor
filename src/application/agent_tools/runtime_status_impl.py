@@ -1445,7 +1445,7 @@ def _tick_health_from_artifacts(
 
 def _tick_unit_execution_status(market: str) -> str:
     name = f"options-monitor-tick-{market}.service"
-    observed = _systemd_properties([name])
+    observed = _systemd_properties([name], cached_only=True)
     if name in observed:
         return _tick_unit_result(observed[name])
     try:

@@ -31,6 +31,7 @@ from src.application.service_deploy import (
     GROUP_QUERY_REVIEW,
     has_group_query_deployment,
     load_service_profile,
+    managed_systemd_unit_role,
     render_service_bundle,
     render_service_bundle_from_profile as _expected_bundle_from_profile,
 )
@@ -332,7 +333,7 @@ def _units(files: list[dict[str, Any]], target: str) -> list[dict[str, Any]]:
             name = name.removesuffix(".plist")
             startup = True
         else:
-            startup = name.endswith(".timer") or ("Type=oneshot" not in content and not name.endswith("-alert.service"))
+            startup = managed_systemd_unit_role(name) in {"timer", "resident", "boot_oneshot"}
         units.append({"name": name, "path": item["path"], "content": content, "startup": startup})
     return sorted(units, key=lambda item: (not item["name"].endswith(".timer"), item["name"]))
 
