@@ -102,7 +102,6 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "TickGuardRequest": ("src.application.tick_guard_flow", "TickGuardRequest"),
     "run_tick_guard_flow": ("src.application.tick_guard_flow", "run_tick_guard_flow"),
     "TickAccountExecutionRequest": ("src.application.tick_account_execution", "TickAccountExecutionRequest"),
-    "publish_runtime_portfolio_snapshot_shadows": ("src.application.tick_account_execution", "publish_runtime_portfolio_snapshot_shadows"),
     "_resolve_account_run_max_workers": ("src.application.tick_account_execution", "resolve_account_run_max_workers"),
     "_resolve_default_account": ("src.application.tick_account_execution", "resolve_default_account"),
     "run_tick_account_execution": ("src.application.tick_account_execution", "run_tick_account_execution"),
@@ -1290,18 +1289,6 @@ def main(
             _on_execution(execution)
         return 0 if experience_ok else 2
 
-    post_delivery_sidecars_finished = False
-
-    def publish_post_delivery_sidecars_once() -> None:
-        nonlocal post_delivery_sidecars_finished
-        if post_delivery_sidecars_finished:
-            return
-        post_delivery_sidecars_finished = True
-        _lazy("publish_runtime_portfolio_snapshot_shadows")(
-            request=account_execution_request,
-            tasks=account_execution.runtime_portfolio_snapshot_shadow_tasks,
-        )
-
     notification_request = _lazy("TickNotificationRequest")(
         base=base,
         repo_root=repo_root,
@@ -1333,7 +1320,6 @@ def main(
             notification_request=notification_request,
             complete_tick_idempotency_fn=complete_tick_idempotency,
             commit_scan_targets_fn=commit_scan_targets,
-            post_delivery_sidecars_fn=publish_post_delivery_sidecars_once,
             on_notification_outcome=lambda outcome: publish_notification_outcome(outcome, delivery_only_mode=False),
         )
     except BaseException as exc:

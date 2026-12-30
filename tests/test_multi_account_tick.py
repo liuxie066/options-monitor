@@ -841,10 +841,6 @@ def test_tick_account_execution_keeps_pipeline_results_after_later_scheduler_ski
         "lx": "2026-07-21T10:00:00-04:00",
         "sy": None,
     }
-    assert [
-        task.account
-        for task in outcome.runtime_portfolio_snapshot_shadow_tasks
-    ] == ["lx"]
     assert not (tmp_path / "scheduler_state.json").exists()
 
 
