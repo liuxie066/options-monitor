@@ -17,7 +17,7 @@ def broker_execution_identity(deal: Any) -> str:
 def read_execution_event_candidates(repo: Any, execution_id: str) -> tuple[Any, Any]:
     from .repository_core import RepositoryCoreMixin
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     results = []
     sqlite_repo = isinstance(candidate, RepositoryCoreMixin)
     connection = candidate._optional_conn(None) if sqlite_repo else nullcontext(None)

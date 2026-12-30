@@ -675,7 +675,7 @@ def _trade_time_ms(row: dict[str, Any]) -> int:
 
 
 def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     rows = candidate.list_trade_events()
     return [
         dict(item) for item in rows if isinstance(item, dict)
@@ -683,7 +683,7 @@ def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
 
 
 def _all_lifecycle_evidence(repo: Any) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     rows = candidate.list_trade_lifecycle_evidence()
     return [
         dict(item) for item in rows if isinstance(item, dict)

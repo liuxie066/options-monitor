@@ -511,68 +511,6 @@ def get_exchange_rates_or_fetch_latest(
     )
 
 
-def load_exchange_rate_info(
-    *,
-    cache_path: Path,
-    max_age_hours: int | None = None,
-    fetch_latest_on_miss: bool = False,
-    log: Callable[[str], None] | None = None,
-) -> dict | None:
-    del fetch_latest_on_miss, log, max_age_hours
-    cached = get_cached_exchange_rates(cache_path=cache_path)
-    return project_exchange_rate_snapshot(cached, purpose="display") if cached else None
-
-
-def _extract_usdcny_from_rates(obj: dict | None) -> float | None:
-    """Extract USDCNY from either legacy or nested schema.
-
-    - Legacy: {USDCNY: <value>, HKDCNY: <value>}
-    - New: {rates: {USDCNY: <value>, HKDCNY: <value>}}
-    Returns float or None.
-    """
-    if not obj:
-        return None
-    # Try new nested schema
-    rates_map = obj.get("rates")
-    if isinstance(rates_map, dict):
-        usdcny = rates_map.get("USDCNY")
-        if usdcny is not None:
-            try:
-                return float(usdcny)
-            except Exception:
-                return None
-    # Legacy top-level
-    usdcny = obj.get("USDCNY")
-    if usdcny is not None:
-        try:
-            return float(usdcny)
-        except Exception:
-            return None
-    return None
-
-
-def get_usd_per_cny_exchange_rate(base_dir: Path) -> float | None:
-    """Return USD per 1 CNY from rate_cache.json.
-
-    rate_cache stores USDCNY (CNY per 1 USD). We invert it.
-
-    The argument binds the runtime root; quote eligibility is owned by the
-    shared market-rate snapshot, including verified holiday carry.
-    """
-    try:
-        base_dir = Path(base_dir).resolve()
-        obj = get_exchange_rates_or_fetch_latest(
-            cache_path=shared_exchange_rate_cache_path(base_dir),
-            max_age_hours=24,
-        )
-        usdcny = _extract_usdcny_from_rates(obj)
-        if usdcny is None or usdcny <= 0:
-            return None
-        return 1.0 / usdcny
-    except Exception:
-        return None
-
-
 def capacity_currency_converter(fx_snapshot: Mapping[str, Any]) -> Any:
     """Recheck the sealed quote on use; historical facts cannot fund new trades."""
 

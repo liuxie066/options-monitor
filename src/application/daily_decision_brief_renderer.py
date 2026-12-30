@@ -959,7 +959,7 @@ def _attribution_review_lines(view: Mapping[str, Any]) -> list[str]:
 def _render_user_view(
     view: Mapping[str, Any],
     *,
-    projection: str = "legacy",
+    projection: str = "fixed_report",
     heading_level: int = 1,
     query_status: Iterable[str] = (),
 ) -> str:
@@ -1151,9 +1151,7 @@ def _render_user_view(
         lines.extend(_flat_field_line(item) for item in reminders)
 
     if len("\n".join(lines).strip()) > _MAX_MESSAGE_CHARS:
-        return "\n\n".join(_render_user_view_blocks(
-            view, projection="fixed_report" if projection == "legacy" else projection,
-        ))
+        return "\n\n".join(_render_user_view_blocks(view, projection=projection))
     return _bounded_markdown(lines)
 
 

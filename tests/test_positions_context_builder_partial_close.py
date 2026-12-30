@@ -882,12 +882,9 @@ def test_build_context_excludes_closed_or_zero_open_records() -> None:
 
 
 def test_load_position_lot_records_prefers_position_lots_when_available() -> None:
-    class _PrimaryRepo:
+    class _Repo:
         def list_position_lots(self) -> list[dict[str, Any]]:
             return [{"record_id": "lot_1", "fields": {"symbol": "NVDA"}}]
-
-    class _Repo:
-        primary_repo = _PrimaryRepo()
 
         def list_records(self, *, page_size: int = 500) -> list[dict[str, Any]]:
             return [{"record_id": "legacy_1", "fields": {"symbol": "AAPL"}}]
@@ -898,12 +895,9 @@ def test_load_position_lot_records_prefers_position_lots_when_available() -> Non
 
 
 def test_load_position_lot_records_returns_empty_when_projection_empty() -> None:
-    class _PrimaryRepo:
+    class _Repo:
         def list_position_lots(self) -> list[dict[str, Any]]:
             return []
-
-    class _Repo:
-        primary_repo = _PrimaryRepo()
 
         def list_records(self, *, page_size: int = 500) -> list[dict[str, Any]]:
             return [{"record_id": "legacy_1", "fields": {"symbol": "AAPL"}}]
@@ -914,12 +908,9 @@ def test_load_position_lot_records_returns_empty_when_projection_empty() -> None
 
 
 def test_load_position_lot_records_propagates_repository_failure() -> None:
-    class _PrimaryRepo:
+    class _Repo:
         def list_position_lots(self) -> list[dict[str, Any]]:
             raise RuntimeError("ledger unavailable")
-
-    class _Repo:
-        primary_repo = _PrimaryRepo()
 
     import pytest  # pyright: ignore[reportMissingImports]
 

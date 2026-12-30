@@ -72,12 +72,10 @@ def test_resolve_notification_channel_target_keeps_fallback_order() -> None:
 
 def test_notification_channel_helpers_accept_wechat_clawbot() -> None:
     from domain.domain.multi_tick import (
-        is_openclaw_notification_channel,
         is_supported_notification_provider,
         is_supported_notification_channel,
         normalize_notification_channel,
         normalize_notification_provider,
-        resolve_openclaw_transport_channel,
     )
 
     assert normalize_notification_provider("openclaw-weixin") == "openclaw-weixin"
@@ -85,12 +83,6 @@ def test_notification_channel_helpers_accept_wechat_clawbot() -> None:
     assert is_supported_notification_provider("openclaw") is False
     assert is_supported_notification_channel("openclaw-weixin") is False
     assert is_supported_notification_channel("wechat_clawbot") is True
-    assert is_openclaw_notification_channel("wechat_clawbot") is False
-    assert resolve_openclaw_transport_channel("wechat_clawbot") == "wechat_clawbot"
-    with pytest.raises(ValueError) as _caught:
-        resolve_openclaw_transport_channel("openclaw-weixin")
-    exc = _caught.value
-    assert "OpenClaw notification routing has been removed" in str(exc)
     assert is_supported_notification_channel("sms") is False
 
 

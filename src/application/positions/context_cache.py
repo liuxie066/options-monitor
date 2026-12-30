@@ -52,7 +52,7 @@ def invalidate_option_positions_context_cache_for_repo(
     *,
     account: str | None = None,
 ) -> dict[str, Any]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     ledger_store = getattr(candidate, "ledger_store", None)
     runtime_root = getattr(ledger_store, "runtime_root", None)
     db_path = getattr(candidate, "db_path", None)

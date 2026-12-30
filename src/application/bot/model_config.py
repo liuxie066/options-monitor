@@ -147,13 +147,6 @@ def load_bot_llm_config(
     return dict(llm_cfg), None
 
 
-def load_bot_read_scope(*, config_path: str | Path, primary_market: str) -> tuple[frozenset[str], str]:
-    """Compatibility wrapper forwarding to the canonical deterministic Bot config loader."""
-    from src.application.bot.control.config_loader import load_bot_read_scope as _load_bot_read_scope
-
-    return _load_bot_read_scope(config_path=config_path, primary_market=primary_market)
-
-
 def _load_bot_config(
     *,
     config_path: str | Path | None,
@@ -178,29 +171,6 @@ def _load_bot_config(
     except SystemExit:
         return None, "invalid_bot_config"
     return payload, None
-
-
-def model_api_key_configured(
-    raw: dict[str, Any],
-    *,
-    environ: dict[str, str] | None = None,
-    secret_provider: SecretProvider | None = None,
-) -> tuple[bool, str | None]:
-    try:
-        settings = ModelSettings.from_config(raw)
-    except Exception:
-        return False, "invalid_model_config"
-    if not provider_requires_api_key(settings.provider):
-        return True, None
-    status = resolve_secret_status(
-        settings.credential_name,
-        provider=secret_provider,
-        environ=environ,
-        legacy_env_name=settings.api_key_env,
-    )
-    if not status.configured:
-        return False, "model_api_key_missing"
-    return True, None
 
 
 def _bot_config_path(

@@ -1123,32 +1123,6 @@ def _write_v2_lifecycle_close_from_case(
     )
 
 
-def resolve_lifecycle_expired_unassigned(
-    repo: Any,
-    *,
-    case_id: str | None = None,
-    deal_id: str | None = None,
-    apply_changes: bool,
-) -> LifecycleTradeResolution:
-    del repo, apply_changes
-    return LifecycleTradeResolution(
-        handled=True,
-        status="unresolved",
-        action="expire_close",
-        reason="manual_expiration_confirmation_retired",
-        operations=[],
-        diagnostics={
-            "case_id": case_id,
-            "deal_id": deal_id,
-            "retryable": False,
-            "required_path": (
-                "complete broker settlement observation or "
-                "lifecycle resolve/correct"
-            ),
-        },
-    )
-
-
 def _futu_source_key(deal: NormalizedTradeDeal) -> str:
     return futu_compatibility_source_key(
         account=deal.internal_account,
@@ -2266,6 +2240,5 @@ __all__ = [
     "LifecycleTradeResolution",
     "lifecycle_deal_economic_hash",
     "reconcile_polled_stock_settlement_evidence",
-    "resolve_lifecycle_expired_unassigned",
     "resolve_lifecycle_trade_deal",
 ]

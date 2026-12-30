@@ -301,8 +301,6 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         argv = list(argv)
         if argv and argv[0] in {"assistant", "agent"}:
             argv[0] = "bot"
-        if argv[:2] == ["config", "build-assistant"]:
-            argv[1] = "build-bot"
         argv = ["--bot-config" if arg == "--assistant-config" else arg for arg in argv]
     parser = argparse.ArgumentParser(prog="om", description="options-monitor CLI; use `om help` for tasks, `om --schema` for structured discovery; agent/assistant alias bot")
     sub = parser.add_subparsers(dest="command", required=True)

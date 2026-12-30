@@ -248,7 +248,7 @@ def assert_manual_request_event_matches(
     note: str | None,
     fields: dict[str, Any],
 ) -> None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     getter = getattr(candidate, "get_trade_events_by_ids", None)
     rows = (
         getter((event_id,))
@@ -299,7 +299,7 @@ def _stable_manual_event_id(prefix: str, payload: dict[str, Any]) -> str:
 
 
 def _existing_trade_event_result(repo: Any, *, event_id: str, lot_id: str | None = None) -> LedgerWriteResult | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     getter = getattr(candidate, "get_trade_events_by_ids", None)
     rows = (
         getter((event_id,))
@@ -415,7 +415,7 @@ def existing_manual_close_event_result(
     )
     result = _existing_trade_event_result(repo, event_id=event_id, lot_id=str(lot_id))
     if result is not None:
-        candidate = getattr(repo, "primary_repo", repo)
+        candidate = repo
         if any(valid_void_target_event_id(row) == event_id for row in candidate.list_trade_events()):
             raise ValueError(
                 f"manual close request was voided and is not applied: event_id={event_id}"

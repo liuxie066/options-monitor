@@ -596,18 +596,6 @@ def project_combo_yield_pair_diagnostics(
     ]
 
 
-def project_combo_yield_rank_evidence(
-    snapshot: Mapping[str, Any],
-) -> list[dict[str, Any]]:
-    """Project baseline-vs-shadow ranks exactly as sealed."""
-
-    return [
-        dict(item)
-        for item in snapshot.get("rank_records") or []
-        if isinstance(item, Mapping)
-    ]
-
-
 def project_combo_yield_funding_put_decisions(
     snapshot: Mapping[str, Any],
 ) -> list[dict[str, Any]]:
@@ -628,7 +616,6 @@ __all__ = [
     "project_combo_yield_candidates",
     "project_combo_yield_funding_put_decisions",
     "project_combo_yield_pair_diagnostics",
-    "project_combo_yield_rank_evidence",
     "project_combo_yield_rejections",
     "validate_combo_yield_candidate_snapshot",
 ]

@@ -254,7 +254,6 @@ class ActionSpec:
     epilog: str | None = None
     public: bool = True
     handler: str | None = None
-    parser_aliases: tuple[str, ...] = ()
     defaults: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
@@ -483,14 +482,11 @@ def populate_subparsers_from_actions(
             leaf_kwargs["help"] = act_help
         if act.parser_description is not None:
             leaf_kwargs["description"] = act.parser_description
-        if act.parser_aliases:
-            leaf_kwargs["aliases"] = list(act.parser_aliases)
         leaf_parser = nested_subparsers[parent_prefix].add_parser(leaf_name, **leaf_kwargs)
         if (
             selected_action is None
             or selected_action == act.name
             or selected_action == parts[0]
-            or selected_action in act.parser_aliases
         ):
             add_action_arguments(leaf_parser, act)
 

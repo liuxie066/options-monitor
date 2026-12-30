@@ -261,7 +261,7 @@ def build_assignment_period_report(repo, payload, *, cfg, refresh_assigned_stock
         if needed:
             try:
                 result = refresh_assigned_stock_quotes(needed, cfg=cfg, account=payload.get('account'),
-                    base_dir=root, state_base_dir=quote_state_base_dir, preserve_evidence=True,
+                    base_dir=root, state_base_dir=quote_state_base_dir,
                     host=payload.get('opend_host'), port=payload.get('opend_port'))
                 quotes = result.quote_snapshots
                 refresh = result.diagnostics

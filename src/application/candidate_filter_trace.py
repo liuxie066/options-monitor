@@ -280,7 +280,7 @@ def _clean_trace_function(value: Any) -> str:
 
 def _clean_strategy_profile(value: Any) -> str | None:
     text = _clean_text(value).lower().replace("-", "_")
-    if text in {"legacy", "return", "return_first", "yield_first", "income"}:
+    if text in {"return", "return_first", "yield_first", "income"}:
         return "return_first"
     if text in {"short_vol", "volatility_premium", "vol_premium"}:
         return "short_vol"

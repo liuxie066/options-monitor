@@ -926,17 +926,26 @@ def build_futu_portfolio_context(
     }
 
 
+def _finite_decimal(value: Any) -> Decimal | None:
+    if isinstance(value, bool):
+        return None
+    try:
+        parsed = Decimal(str(value))
+        return parsed if parsed.is_finite() else None
+    except (ValueError, InvalidOperation):
+        return None
+
+
 def verified_shared_funding(balance_rows, *, account, account_id, environment, observed_at):
     """Preserve existing confirmed transfers, without making their file a new gate."""
     from src.application.futu_mmf_shared import mmf_shared_configured, read_mmf_shared
     from src.application.futu_mmf_funding import apply_mmf_funding
-    from domain.domain.assignment_pending import number
 
     if not mmf_shared_configured():
         return None
     try:
         funding = read_mmf_shared(account)
-        if funding["status"] != "verified" or not any(number(v) for v in funding["adjustments"].values()):
+        if funding["status"] != "verified" or not any(_finite_decimal(v) for v in funding["adjustments"].values()):
             return None
         context = build_futu_portfolio_context(
             balance_rows=balance_rows, position_rows=[], account=account,

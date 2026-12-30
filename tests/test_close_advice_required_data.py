@@ -263,7 +263,7 @@ def test_malformed_opend_calendar_seals_unavailable_plan(tmp_path: Path) -> None
         def __init__(self, *, host, port):
             pass
 
-        def _ensure_clients(self):
+        def _ensure_quote_client(self):
             class FakeQuote:
                 def request_trading_days(self, **_kwargs):
                     return 0, [
@@ -271,7 +271,7 @@ def test_malformed_opend_calendar_seals_unavailable_plan(tmp_path: Path) -> None
                         "malformed-row",
                     ]
 
-            return FakeQuote(), None
+            return FakeQuote()
 
     enriched = enrich_close_advice_required_data_plan(
         plan_path=plan_path,

@@ -1562,7 +1562,7 @@ def _wechat_inbound_reply_route(inbound_result: dict[str, Any]) -> str:
     route = str(inbound_result.get("render_route") or "").strip()
     if route.startswith("analysis"):
         return ANALYSIS_REPLY_ROUTE
-    bot_cfg = _dict(meta.get("bot", meta.get("assistant")))
+    bot_cfg = _dict(meta.get("bot"))
     if str(bot_cfg.get("route") or "").strip().startswith("analysis"):
         return ANALYSIS_REPLY_ROUTE
     data = _dict(inbound_result.get("data"))

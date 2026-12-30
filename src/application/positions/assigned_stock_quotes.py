@@ -66,13 +66,10 @@ def refresh_assigned_stock_quote_snapshots(
     base_dir: Path | None = None,
     state_base_dir: Path | None = None,
     now_ms: Callable[[], int] = _now_ms,
-    preserve_evidence: bool = False,
 ) -> AssignedStockQuoteRefreshResult:
     """Fetch qualified stock valuation quotes for open assigned-stock lots.
 
-    All callers retain evidence, including the legacy preserve_evidence=False
-    invocation; closed-market prices are never relabelled as fresh snapshots.
-
+    Closed-market prices are never relabelled as fresh snapshots.
     The returned snapshots are valuation inputs only. They are not persisted and
     do not alter trade events, assigned-stock events, or projections.
     """

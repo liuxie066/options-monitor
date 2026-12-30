@@ -52,54 +52,44 @@ def _valid_opening_row(**overrides):
 
 @pytest.mark.parametrize("quote_side", ["buy", "sell"])
 @pytest.mark.parametrize("mode,upper_bound", [("put", 100.0), ("call", 120.0)])
-@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
-def test_contract_characterization_integrity_upper_bound(quote_side, mode, upper_bound, integrity_mode):
+def test_contract_characterization_integrity_upper_bound(quote_side, mode, upper_bound):
     now = datetime(2026, 12, 2, 15, 31, tzinfo=timezone.utc)
     # Exactly one tick over the executable upper bound remains accepted;
     # the wide ask is deliberately much higher and must not set the bound.
     row = _valid_opening_row(option_type=mode, bid=upper_bound + 0.01, ask=200.0)
     assert validate_option_contract_evidence(
-        row, mode=mode, quote_side=quote_side, now_utc=now, quote_integrity_mode=integrity_mode,
+        row, mode=mode, quote_side=quote_side, now_utc=now,
     ) == {
         "bid": upper_bound + 0.01, "ask": 200.0, "price_tick": 0.01,
         "multiplier": 100, "dte": 20, "strike": 100.0, "spot": 120.0,
     }
 
     row["bid"] = upper_bound + 0.02
-    if integrity_mode == "legacy_v1":
-        assert validate_option_contract_evidence(
-            row, mode=mode, quote_side=quote_side, now_utc=now, quote_integrity_mode=integrity_mode,
-        ) == {
-            "bid": upper_bound + 0.02, "ask": 200.0, "price_tick": 0.01,
-            "multiplier": 100, "dte": 20, "strike": 100.0, "spot": 120.0,
-        }
-    else:
-        with pytest.raises(CandidateCalculationError) as caught:
-            validate_option_contract_evidence(row, mode=mode, quote_side=quote_side, now_utc=now)
-        message = "option quote failed integrity gate: option_quote_arbitrage_violation"
-        metric = {"reason_code": "option_quote_arbitrage_violation",
-                  "reason_codes": ["option_quote_arbitrage_violation"], "sync_drift_seconds": 30.0}
-        assert type(caught.value) is CandidateCalculationError
-        assert caught.value.args == (message,)
-        assert vars(caught.value) == {
-            "reason": "evidence_unavailable", "message": message,
-            "metric_value": metric, "threshold": "executable_quote_bounds",
-        }
-        assert caught.value.to_payload() == {
-            "rule": "evidence_unavailable", "message": message,
-            "metric_value": metric, "threshold": "executable_quote_bounds",
-        }
+    with pytest.raises(CandidateCalculationError) as caught:
+        validate_option_contract_evidence(row, mode=mode, quote_side=quote_side, now_utc=now)
+    message = "option quote failed integrity gate: option_quote_arbitrage_violation"
+    metric = {"reason_code": "option_quote_arbitrage_violation",
+              "reason_codes": ["option_quote_arbitrage_violation"], "sync_drift_seconds": 30.0}
+    assert type(caught.value) is CandidateCalculationError
+    assert caught.value.args == (message,)
+    assert vars(caught.value) == {
+        "reason": "evidence_unavailable", "message": message,
+        "metric_value": metric, "threshold": "executable_quote_bounds",
+    }
+    assert caught.value.to_payload() == {
+        "rule": "evidence_unavailable", "message": message,
+        "metric_value": metric, "threshold": "executable_quote_bounds",
+    }
 
 
 @pytest.mark.parametrize("quote_side", ["buy", "sell"])
-@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
-def test_contract_characterization_integrity_does_not_admit_iv_or_intrinsic_policy(quote_side, integrity_mode):
+def test_contract_characterization_integrity_does_not_admit_iv_or_intrinsic_policy(quote_side):
     # Evidence validation disables intrinsic lower bounds and only diagnoses IV.
     # The separate opening-metrics caller owns IV admission.
     row = _valid_opening_row(spot=80.0, implied_volatility=3.5)
     assert validate_option_contract_evidence(
         row, mode="put", quote_side=quote_side,
-        now_utc=datetime(2026, 12, 2, 15, 31, tzinfo=timezone.utc), quote_integrity_mode=integrity_mode,
+        now_utc=datetime(2026, 12, 2, 15, 31, tzinfo=timezone.utc),
     ) == {
         "bid": 2.0, "ask": 2.2, "price_tick": 0.01, "multiplier": 100,
         "dte": 20, "strike": 100.0, "spot": 80.0,
@@ -197,16 +187,11 @@ def test_sync_drift_iv_bounds_first_30m_and_legacy_replay() -> None:
     ok_metrics = calculate_opening_candidate_metrics(row_drift, mode="put", now_utc=now)
     assert ok_metrics["sell_limit"] == 2.1
 
-    # Anomalous IV rejected on v2 opening metrics, accepted on legacy_v1 replay, NOT rejected on buyback validation
+    # Anomalous IV rejected on v2 opening metrics, NOT rejected on buyback validation
     row_bad_iv = _valid_opening_row(implied_volatility=3.50)
     with pytest.raises(CandidateCalculationError) as iv_exc:
         calculate_opening_candidate_metrics(row_bad_iv, mode="put", now_utc=now)
     assert iv_exc.value.metric_value["reason_code"] == "iv_evidence_anomalous"
-
-    legacy_metrics = calculate_opening_candidate_metrics(
-        row_bad_iv, mode="put", now_utc=now, quote_integrity_mode="legacy_v1"
-    )
-    assert legacy_metrics["sell_limit"] == 2.1
 
     buy_row = _valid_opening_row(
         bid=0.0,

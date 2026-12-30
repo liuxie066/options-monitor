@@ -499,7 +499,7 @@ def test_validate_config_accepts_daily_brief_account_budget(value: int, capsys) 
     assert "default 5 close, 3 roll-up and 3 roll-down per account and market" in warning
     for key in ("max_close_items", "max_roll_up_items", "max_roll_down_items", "max_total_items"):
         assert f"notifications.daily_brief.{key}" in warning
-    assert "om config migrate-switches" in warning
+    assert "remove them explicitly from config.yaml" in warning
     assert "docs/NOTIFICATION_BRIEF_SELECTION.md" in warning
     assert cfg["notifications"] == before["notifications"]
 
@@ -547,7 +547,7 @@ def test_validate_config_accepts_legacy_daily_brief_limit_with_migration_warning
         assert f"notifications.daily_brief.{key}" in warning
     assert "notifications.daily_brief.max_items_per_account" not in warning
     assert "close_advice.max_items_per_account remains valid for standalone Close Advice only" in warning
-    assert "om config migrate-switches" in warning
+    assert "remove them explicitly from config.yaml" in warning
     assert "docs/NOTIFICATION_BRIEF_SELECTION.md" in warning
     assert cfg["notifications"] == before["notifications"]
 
@@ -639,7 +639,7 @@ def test_daily_brief_defaults_and_examples_remove_deprecated_enabled_switch() ->
 
 def test_retired_daily_brief_switch_is_rejected_but_style_still_warns(capsys) -> None:
     for enabled in (True, False):
-        _reject_config("run om config migrate-switches", notifications={"daily_brief": {"enabled": enabled}})
+        _reject_config("remove it explicitly from config.yaml", notifications={"daily_brief": {"enabled": enabled}})
     mod.validate_config(_config(notifications={"render_style": "legacy"}))
     assert "NOTIFICATIONS_RENDER_STYLE_DEPRECATED" in capsys.readouterr().err
 

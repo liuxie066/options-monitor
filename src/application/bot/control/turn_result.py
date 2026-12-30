@@ -11,7 +11,7 @@ from src.application.operation_timeline import (
 
 def with_bot_turn_result(response: dict[str, Any], *, route: str) -> dict[str, Any]:
     meta = dict(response.get("meta") or {}) if isinstance(response.get("meta"), dict) else {}
-    bot_config = dict(meta.get("bot", meta.get("assistant")) or {}) if isinstance(meta.get("bot", meta.get("assistant")), dict) else {}
+    bot_config = dict(meta.get("bot") or {}) if isinstance(meta.get("bot"), dict) else {}
     turn_result = bot_turn_result_from_response(response, route=route)
     bot_config["turn_result"] = turn_result.public_payload()
     meta["bot"] = bot_config
@@ -22,7 +22,7 @@ def bot_turn_result_from_response_payload(response: dict[str, Any]) -> BotTurnRe
     meta = response.get("meta") if isinstance(response.get("meta"), dict) else {}
     return bot_turn_result_from_response(
         response,
-        route=str((meta.get("bot", meta.get("assistant")) if isinstance(meta.get("bot", meta.get("assistant")), dict) else {}).get("route") or ""),
+        route=str((meta.get("bot") if isinstance(meta.get("bot"), dict) else {}).get("route") or ""),
     )
 
 

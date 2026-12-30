@@ -131,12 +131,12 @@ from src.application.ledger.lifecycle import persist_assignment_events, persist_
 
 
 def supports_ledger_open_preflight(repo: Any) -> bool:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     return callable(getattr(candidate, "list_position_lots", None))
 
 
 def supports_ledger_close_preflight(repo: Any) -> bool:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     return (
         callable(getattr(repo, "get_record_fields", None))
         and callable(getattr(candidate, "list_position_lots", None))
@@ -2290,7 +2290,7 @@ def record_expired_position_closes(
 
 
 def refresh_position_lot_projection(repo: Any) -> ProjectionRefreshResult:
-    return rebuild_position_lots_from_trade_events(getattr(repo, "primary_repo", repo))
+    return rebuild_position_lots_from_trade_events(repo)
 
 
 def record_lifecycle_allocation(

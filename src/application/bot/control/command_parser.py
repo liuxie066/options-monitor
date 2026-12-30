@@ -621,9 +621,6 @@ def parse_model_command(command: str, args: list[str]) -> ControlCommand:
     )
 
 
-_parse_model_command = parse_model_command
-
-
 def _parse_operation_command(
     command: str,
     args: list[str],

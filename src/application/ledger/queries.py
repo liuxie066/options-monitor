@@ -358,7 +358,7 @@ def apply_position_ledger_runtime_config(repo: Any, cfg: dict[str, Any] | None) 
 
 
 def assigned_stock_event_log(repo: Any) -> AssignedStockEventLog:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_events = getattr(candidate, "list_assigned_stock_events", None)
     if not callable(list_events):
         return AssignedStockEventLog(
@@ -596,7 +596,7 @@ def list_trade_lifecycle_cases(
     account: str | None = None,
     symbol: str | None = None,
 ) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_fn = getattr(candidate, "list_trade_lifecycle_cases", None)
     if not callable(list_fn):
         return []
@@ -622,7 +622,7 @@ def list_trade_lifecycle_evidence(
     account: str | None = None,
     symbol: str | None = None,
 ) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_fn = getattr(candidate, "list_trade_lifecycle_evidence", None)
     if not callable(list_fn):
         return []
@@ -635,7 +635,7 @@ def list_trade_lifecycle_due_candidates(
     *,
     account: str,
 ) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_fn = getattr(
         candidate,
         "list_trade_lifecycle_due_candidates",
@@ -656,7 +656,7 @@ def latest_trade_lifecycle_settlement_evidence(
     *,
     case_id: str,
 ) -> dict[str, Any] | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     get_fn = getattr(
         candidate,
         "get_latest_trade_lifecycle_settlement_evidence",
@@ -676,7 +676,7 @@ def lifecycle_reconciliation_facts(
 ) -> dict[str, Any]:
     """Return the semantic ledger facts needed for lifecycle reconciliation."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     requested_case_id = str(case_id or "").strip()
     cases = list_trade_lifecycle_cases(repo)
     if requested_case_id:
@@ -780,7 +780,7 @@ def lifecycle_account_coherent_facts(
 ) -> dict[str, Any]:
     """Read and resolve one account's lifecycle closure in one transaction."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     reader = getattr(candidate, "read_lifecycle_account_rows", None)
     if not callable(reader):
         raise TypeError("coherent lifecycle account reader is unavailable")
@@ -985,7 +985,7 @@ def lifecycle_case_coherent_facts(
     """Return one case view from the account-coherent lifecycle generation."""
 
     case_value = str(case_id or "").strip()
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     reader = getattr(candidate, "read_lifecycle_case_rows", None)
     if not case_value or not callable(reader):
         raise TypeError("coherent lifecycle case reader is unavailable")
@@ -1380,6 +1380,19 @@ def position_projection_verify_state(base: Path) -> dict[str, Any]:
     return load_projection_verify_state(base=base)
 
 
+def list_combo_pair_inferences(
+    *,
+    repo: Any,
+    account: str | None = None,
+    status: str | None = None,
+) -> list[dict[str, Any]]:
+    """Read-only audit adapter for historical combo_pair_inferences rows."""
+    method = getattr(repo, "list_combo_pair_inferences", None)
+    if not callable(method):
+        raise TypeError("option_positions repo does not support combo inferences")
+    return method(account=account, status=status)
+
+
 __all__ = [
     "performance_ledger_cache_token",
     "AssignedStockEventLog",
@@ -1391,6 +1404,7 @@ __all__ = [
     "format_position_cash_secured",
     "format_position_money",
     "list_canonical_position_lot_snapshots",
+    "list_combo_pair_inferences",
     "list_position_lot_snapshots",
     "list_position_lot_sync_snapshots",
     "list_position_rows",

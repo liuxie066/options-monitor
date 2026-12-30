@@ -294,8 +294,8 @@ def test_trading_calendar_receipt_requires_complete_success_response(
             return response
 
     class FakeBackend:
-        def _ensure_clients(self):
-            return FakeQuote(), None
+        def _ensure_quote_client(self):
+            return FakeQuote()
 
     client = _FutuAPIClient(FakeBackend(), is_option_chain_cache_enabled=False)
     if error:
@@ -378,8 +378,8 @@ def test_build_ready_gateway_ensures_quote_ready() -> None:
             self.port = port
             self.quote = FakeQuote()
 
-        def _ensure_clients(self):
-            return self.quote, None
+        def _ensure_quote_client(self):
+            return self.quote
 
     class FakeClient:
         def __init__(self, backend, *, is_option_chain_cache_enabled: bool) -> None:
@@ -446,8 +446,8 @@ def test_gateway_request_history_kline_returns_page_key() -> None:
             self.port = port
             self.quote = FakeQuote()
 
-        def _ensure_clients(self):
-            return self.quote, None
+        def _ensure_quote_client(self):
+            return self.quote
 
     class FakeClient:
         def __init__(self, backend, *, is_option_chain_cache_enabled: bool) -> None:
@@ -501,8 +501,8 @@ def test_gateway_request_history_kline_maps_canonical_fields_to_sdk(monkeypatch)
             self.port = port
             self.quote = FakeQuote()
 
-        def _ensure_clients(self):
-            return self.quote, None
+        def _ensure_quote_client(self):
+            return self.quote
 
     class FakeClient:
         def __init__(self, backend, *, is_option_chain_cache_enabled: bool) -> None:

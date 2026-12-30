@@ -75,7 +75,7 @@ def decide_inbound_reply(
     if meta.get("idempotent_replay") is True:
         result_data = _dict(inbound_result.get("data"))
         decision_info = _dict(result_data.get("decision"))
-        bot_meta = _dict(meta.get("bot", meta.get("assistant")))
+        bot_meta = _dict(meta.get("bot"))
         render_route = str(inbound_result.get("render_route") or bot_meta.get("route") or "").strip()
         decision_reason = str(decision_info.get("reason") or "").strip()
         if (
@@ -164,7 +164,7 @@ def public_inbound_summary(inbound: dict[str, Any]) -> dict[str, Any]:
     result_data = _dict(result.get("data"))
     control = _dict(result_data.get("control"))
     decision = _dict(result_data.get("decision"))
-    bot_config = _dict(_dict(result.get("meta")).get("bot", _dict(result.get("meta")).get("assistant")))
+    bot_config = _dict(_dict(result.get("meta")).get("bot"))
     return {
         key: value
         for key, value in {

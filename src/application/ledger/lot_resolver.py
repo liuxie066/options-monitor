@@ -283,7 +283,7 @@ def list_close_candidates(
     conn: Any | None = None,
 ) -> list[LotCloseCandidate]:
     rows: list[LotCloseCandidate] = []
-    candidate_repo = getattr(repo, "primary_repo", repo)
+    candidate_repo = repo
     active_reader = getattr(candidate_repo, "list_active_position_lots", None)
     source_rows = (
         active_reader(account=str(account), conn=conn)

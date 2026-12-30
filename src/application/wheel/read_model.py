@@ -17,7 +17,7 @@ def build_wheel_read_model(
     monitoring_readiness: Mapping[str, Any] | None = None,
     market: str | None = None,
 ) -> dict[str, Any]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     reader = getattr(candidate, "read_lifecycle_account_rows", None)
     if not callable(reader):
         raise TypeError("wheel read model requires the coherent ledger reader")

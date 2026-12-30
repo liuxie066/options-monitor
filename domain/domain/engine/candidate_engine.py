@@ -438,14 +438,12 @@ def validate_opening_contract_evidence(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
-    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Validate sell-side opening evidence with explicit opt-in for closed references."""
     return validate_option_contract_evidence(
         raw, mode=mode, quote_side="sell", now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
-        quote_integrity_mode=quote_integrity_mode,
     )
 
 
@@ -457,14 +455,12 @@ def validate_option_contract_evidence(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
-    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Validate a standard option observation for the side being estimated."""
     evidence, _ = _validate_option_contract_evidence(
         raw, mode=mode, quote_side=quote_side, now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
-        quote_integrity_mode=quote_integrity_mode,
     )
     return evidence
 
@@ -699,51 +695,45 @@ def _validate_option_evidence_integrity(
     evidence: dict[str, Any],
     *,
     mode_norm: StrategyMode,
-    quote_integrity_mode: Literal["v2", "legacy_v1"],
     spot_observed: datetime,
     reference: dict[str, Any] | None,
     max_snapshot_age_seconds: int,
 ) -> tuple[str, ...]:
     """Adapt the shared integrity result without admitting IV or intrinsic policy here."""
-    diagnostic_flags: tuple[str, ...] = ()
-    sync_drift_seconds: float | None = None
-    if quote_integrity_mode == "v2":
-        integrity = evaluate_option_quote_integrity(
-            option_type=mode_norm,
-            bid=evidence["bid"],
-            ask=evidence["ask"],
-            strike=evidence["strike"],
-            spot=evidence["spot"],
-            price_tick=evidence["price_tick"],
-            implied_volatility=_coerce_float(raw.get("implied_volatility")),
-            market=_first_text(raw, "market") or None,
-            spot_observed_at_utc=spot_observed,
-            snapshot_received_at_utc=_parse_decision_time(raw.get("snapshot_received_at_utc")),
-            is_closed_market_reference=(reference is not None),
-            check_iv=False,
-            check_intrinsic_lower_bound=False,
-            max_sync_drift_seconds=float(max(int(max_snapshot_age_seconds), 300)),
+    integrity = evaluate_option_quote_integrity(
+        option_type=mode_norm,
+        bid=evidence["bid"],
+        ask=evidence["ask"],
+        strike=evidence["strike"],
+        spot=evidence["spot"],
+        price_tick=evidence["price_tick"],
+        implied_volatility=_coerce_float(raw.get("implied_volatility")),
+        market=_first_text(raw, "market") or None,
+        spot_observed_at_utc=spot_observed,
+        snapshot_received_at_utc=_parse_decision_time(raw.get("snapshot_received_at_utc")),
+        is_closed_market_reference=(reference is not None),
+        check_iv=False,
+        check_intrinsic_lower_bound=False,
+        max_sync_drift_seconds=float(max(int(max_snapshot_age_seconds), 300)),
+    )
+    if integrity.unavailable_reasons:
+        primary_reason = integrity.unavailable_reasons[0]
+        threshold: Any = (
+            OPTION_SPOT_MAX_SYNC_DRIFT_SECONDS
+            if primary_reason == "option_spot_sync_drift_exceeded"
+            else "executable_quote_bounds"
         )
-        diagnostic_flags = integrity.diagnostic_flags
-        sync_drift_seconds = integrity.sync_drift_seconds
-        if integrity.unavailable_reasons:
-            primary_reason = integrity.unavailable_reasons[0]
-            threshold: Any = (
-                OPTION_SPOT_MAX_SYNC_DRIFT_SECONDS
-                if primary_reason == "option_spot_sync_drift_exceeded"
-                else "executable_quote_bounds"
-            )
-            raise CandidateCalculationError(
-                REJECT_EVIDENCE_UNAVAILABLE,
-                f"option quote failed integrity gate: {primary_reason}",
-                metric_value={
-                    "reason_code": primary_reason,
-                    "reason_codes": list(integrity.unavailable_reasons),
-                    "sync_drift_seconds": sync_drift_seconds,
-                },
-                threshold=threshold,
-            )
-    return diagnostic_flags
+        raise CandidateCalculationError(
+            REJECT_EVIDENCE_UNAVAILABLE,
+            f"option quote failed integrity gate: {primary_reason}",
+            metric_value={
+                "reason_code": primary_reason,
+                "reason_codes": list(integrity.unavailable_reasons),
+                "sync_drift_seconds": integrity.sync_drift_seconds,
+            },
+            threshold=threshold,
+        )
+    return integrity.diagnostic_flags
 
 
 def _validate_option_contract_evidence(
@@ -754,7 +744,6 @@ def _validate_option_contract_evidence(
     now_utc: Any,
     max_snapshot_age_seconds: int,
     allow_closed_market_reference: bool,
-    quote_integrity_mode: Literal["v2", "legacy_v1"],
 ) -> tuple[dict[str, Any], tuple[str, ...]]:
     """Validate a standard option observation for the side being estimated.
 
@@ -809,7 +798,7 @@ def _validate_option_contract_evidence(
         "spot": spot,
     }
     diagnostic_flags = _validate_option_evidence_integrity(
-        raw, evidence, mode_norm=mode_norm, quote_integrity_mode=quote_integrity_mode,
+        raw, evidence, mode_norm=mode_norm,
         spot_observed=spot_observed, reference=reference,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
     )
@@ -825,7 +814,6 @@ def calculate_opening_candidate_metrics(
     now_utc: Any = None,
     max_snapshot_age_seconds: int = 300,
     allow_closed_market_reference: bool = False,
-    quote_integrity_mode: Literal["v2", "legacy_v1"] = "v2",
 ) -> dict[str, Any]:
     """Calculate the sole formal opening price, fee and return contract.
 
@@ -843,7 +831,6 @@ def calculate_opening_candidate_metrics(
         now_utc=now_utc,
         max_snapshot_age_seconds=max_snapshot_age_seconds,
         allow_closed_market_reference=allow_closed_market_reference,
-        quote_integrity_mode=quote_integrity_mode,
     )
     bid = evidence["bid"]
     ask = evidence["ask"]
@@ -854,23 +841,21 @@ def calculate_opening_candidate_metrics(
     strike = evidence["strike"]
     spot = evidence["spot"]
     implied_volatility = _required_positive_float(raw, "implied_volatility")
-    quote_diagnostic_flags: tuple[str, ...] = ()
-    if quote_integrity_mode == "v2":
-        quote_diagnostic_flags = tuple(
-            flag for flag in diagnostic_flags
-            if flag != "iv_evidence_anomalous"
-            and (not allow_closed_market_reference or flag != "opening_session_first_30m")
+    quote_diagnostic_flags = tuple(
+        flag for flag in diagnostic_flags
+        if flag != "iv_evidence_anomalous"
+        and (not allow_closed_market_reference or flag != "opening_session_first_30m")
+    )
+    if not OPTION_IV_MIN_CONSERVATIVE <= implied_volatility <= OPTION_IV_MAX_CONSERVATIVE:
+        raise CandidateCalculationError(
+            REJECT_EVIDENCE_UNAVAILABLE,
+            "implied volatility is outside conservative admission bounds",
+            metric_value={
+                "implied_volatility": implied_volatility,
+                "reason_code": "iv_evidence_anomalous",
+            },
+            threshold=[OPTION_IV_MIN_CONSERVATIVE, OPTION_IV_MAX_CONSERVATIVE],
         )
-        if not OPTION_IV_MIN_CONSERVATIVE <= implied_volatility <= OPTION_IV_MAX_CONSERVATIVE:
-            raise CandidateCalculationError(
-                REJECT_EVIDENCE_UNAVAILABLE,
-                "implied volatility is outside conservative admission bounds",
-                metric_value={
-                    "implied_volatility": implied_volatility,
-                    "reason_code": "iv_evidence_anomalous",
-                },
-                threshold=[OPTION_IV_MIN_CONSERVATIVE, OPTION_IV_MAX_CONSERVATIVE],
-            )
     rv_status = str(raw.get("term_matched_rv_status") or "").strip().lower()
     if rv_status != "ok":
         raise CandidateCalculationError(
@@ -937,10 +922,9 @@ def calculate_opening_candidate_metrics(
         "iv_rv_ratio": round(iv_rv_ratio, 6),
         "iv_minus_rv": round(iv_minus_rv, 6),
     }
-    if quote_integrity_mode == "v2":
-        out["quote_integrity_mode"] = "v2"
-        if quote_diagnostic_flags:
-            out["quote_diagnostic_flags"] = list(quote_diagnostic_flags)
+    out["quote_integrity_mode"] = "v2"
+    if quote_diagnostic_flags:
+        out["quote_diagnostic_flags"] = list(quote_diagnostic_flags)
     cny_rate = _coerce_float(cny_per_currency_unit)
     if cny_rate is not None and cny_rate > 0:
         net_premium_cny = net_premium * cny_rate

@@ -13,7 +13,7 @@ from domain.domain.lifecycle_allocation import (
 from domain.domain.option_close_reason import (
     CloseReasonEvidenceBundle,
     CloseReasonTarget,
-    LifecycleTimingPolicy,
+    EffectiveLifecycleTiming,
     resolve_close_reason,
 )
 from domain.domain.option_lifecycle import (
@@ -53,7 +53,7 @@ def _target(**overrides) -> CloseReasonTarget:
     return CloseReasonTarget(**values)
 
 
-def _timing(**overrides) -> LifecycleTimingPolicy:
+def _timing(**overrides) -> EffectiveLifecycleTiming:
     values = {
         "pairing_until_ms": 200,
         "settlement_deadline_ms": 300,
@@ -61,7 +61,7 @@ def _timing(**overrides) -> LifecycleTimingPolicy:
         "settlement_style": "physical",
     }
     values.update(overrides)
-    return LifecycleTimingPolicy(**values)
+    return EffectiveLifecycleTiming(**values)
 
 
 def _zero_evidence(**overrides) -> CloseReasonEvidenceBundle:

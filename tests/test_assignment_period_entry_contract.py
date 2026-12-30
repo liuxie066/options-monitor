@@ -190,8 +190,6 @@ def test_public_period_schema_to_real_report_refreshes_current_quote(tmp_path, m
     assert result["ok"], result
     assert_stock_only_period(result)
     assert len(calls) == (0 if scenario in {"sold", "pending"} else 1), json.dumps(result, ensure_ascii=False)
-    if calls:
-        assert calls[0][1]["preserve_evidence"] is True
     assert result["data"]["row_count"] == 1
     assert result["data"]["schema_version"] == "option_positions_read.assignment_period.v2"
     assert result["data"]["coverage"]["status"] == "partial"

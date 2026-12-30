@@ -245,7 +245,7 @@ def format_auto_close_summary(result: dict[str, Any]) -> str:
 
 
 def _refresh_position_projection_before_auto_close(repo: Any) -> Any | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     bootstrap_refresh = getattr(candidate, "bootstrap_projection_refresh", None)
     if bootstrap_refresh is not None:
         setattr(candidate, "bootstrap_projection_refresh", None)

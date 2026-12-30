@@ -1412,7 +1412,7 @@ def check_post_trade_positions(*, repo: Any, cfg: dict[str, Any], account: str,
     """Informational, fresh OpenD comparison; never repairs or gates a booked fill."""
     from src.application.ledger.api import verify_trade_receipt_projection
     try:
-        path = getattr(getattr(repo, "primary_repo", repo), "db_path", None)
+        path = getattr(repo, "db_path", None)
         if not path:
             raise ValueError("ledger_snapshot_unavailable")
         reader = open_trade_reconciliation_evidence_repo(path)

@@ -69,17 +69,6 @@ def normalize_cash_secured_by_symbol_by_ccy(option_ctx: dict | None) -> dict[str
                 norm.pop(sym_u, None)
         return norm
 
-    old_map = ctx.get("cash_secured_by_symbol")
-    if not isinstance(old_map, dict):
-        return norm
-    for sym, amount in old_map.items():
-        fv = _to_float(amount)
-        if not fv:
-            continue
-        sym_u = normalize_symbol(sym)
-        if not sym_u:
-            continue
-        norm[sym_u] = {"USD": fv}
     return norm
 
 

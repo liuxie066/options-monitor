@@ -190,47 +190,27 @@ def test_config_review_rejects_invalid_boundary_values(tmp_path: Path) -> None:
     assert "0700.HK.sell_put.max_strike" in " ".join(exc.value.details["errors"])
 
 
-def test_runtime_brief_prices_use_newest_observation(tmp_path: Path) -> None:
+def test_config_review_does_not_fallback_to_runtime_brief_prices(tmp_path: Path) -> None:
     from src.application.reports.config_review import build_config_review
-    from src.application.reports.prices import load_runtime_brief_prices
 
     configs = tmp_path / "configs"
     configs.mkdir()
     _write_configs(configs)
     lx_state = tmp_path / "output_accounts" / "lx" / "state"
-    sy_state = tmp_path / "output_accounts" / "sy" / "state"
     lx_state.mkdir(parents=True)
-    sy_state.mkdir(parents=True)
     (lx_state / "daily_decision_brief.HK.current.json").write_text(
         json.dumps(
             {
                 "generated_at_utc": "2026-11-11T07:55:03Z",
                 "candidate_index": [
                     {"representative": {"metrics": {"symbol": "0700.HK", "spot": 403.2}}},
-                    {"representative": {"metrics": {"symbol": "9992.HK", "spot": None}}},
                 ],
             }
         ),
         encoding="utf-8",
     )
-    (sy_state / "daily_decision_brief.HK.current.json").write_text(
-        json.dumps(
-            {
-                "generated_at_utc": "2026-11-10T07:55:03Z",
-                "candidate_index": [
-                    {"representative": {"metrics": {"symbol": "0700.HK", "spot": 999.0}}},
-                ],
-            }
-        ),
-        encoding="utf-8",
-    )
-    snapshot = load_runtime_brief_prices(tmp_path, markets=["HK"])
-    assert snapshot.get("0700.HK").price == 403.2
-    assert snapshot.get("9992.HK") is None
 
     result = build_config_review(configs_root=configs, runtime_root=tmp_path)
-    assert snapshot.source == "runtime_daily_brief"
-    assert snapshot.observed_at_utc == "2026-11-11T07:55:03Z"
     assert result.payload["price_source"] == "runtime_scan"
     assert result.payload["price_observed_at_utc"] is None
     assert result.payload["summary"]["price_available"] == 0

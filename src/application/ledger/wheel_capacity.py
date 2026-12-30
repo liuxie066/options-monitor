@@ -33,7 +33,7 @@ def read_wheel_capacity_context(
     uses the canonical query-only reader: no initialization, repair, or provider
     access. Only derived contexts cross the ledger boundary.
     """
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     reader = open_position_query_repo(candidate.db_path)
     with with_sqlite_repo_writer_lock(candidate):
         rows = reader.read_lifecycle_account_rows(account=account)

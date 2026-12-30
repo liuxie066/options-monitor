@@ -1248,7 +1248,7 @@ def _duplicate_open_preflight(*, event: TradeEvent, result: dict[str, Any]) -> L
 
 
 def _existing_open_event_result(repo: Any, *, event_id: str, lot_id: str | None) -> dict[str, Any] | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     getter = getattr(candidate, "get_trade_events_by_ids", None)
     rows = (
         getter((event_id,))
@@ -1280,7 +1280,7 @@ def _current_record_fields(repo: Any, *, lot_id: str) -> dict[str, Any]:
 
 
 def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_trade_events = getattr(candidate, "list_trade_events", None)
     if not callable(list_trade_events):
         raise TypeError("option_positions repo does not expose list_trade_events")
@@ -1291,7 +1291,7 @@ def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
 
 
 def _optional_trade_events(repo: Any) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_trade_events = getattr(candidate, "list_trade_events", None)
     if not callable(list_trade_events):
         return []

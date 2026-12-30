@@ -492,7 +492,7 @@ def _validated_compensable_state_row(
 
 
 def _list_trade_events(repo: Any) -> list[dict[str, Any]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_fn = getattr(candidate, "list_trade_events", None)
     if not callable(list_fn):
         raise TypeError("option_positions repo does not expose list_trade_events")

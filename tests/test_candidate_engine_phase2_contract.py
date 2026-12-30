@@ -263,12 +263,10 @@ def test_contract_characterization_error_payload_and_order(
     "bid", "ask", "price_tick", "multiplier", "chain_multiplier", "snapshot_multiplier", "dte", "strike", "spot",
 ])
 @pytest.mark.parametrize("value", ["bad", 0, -1], ids=["invalid", "zero", "negative"])
-@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
-def test_contract_characterization_numeric_errors(field, value, integrity_mode):
+def test_contract_characterization_numeric_errors(field, value):
     with pytest.raises(CandidateCalculationError) as caught:
         validate_opening_contract_evidence(
             _contract_row(**{field: value}), mode="put", now_utc=_CONTRACT_NOW,
-            quote_integrity_mode=integrity_mode,
         )
     if value == "bad":
         _assert_contract_error(caught.value, f"{field}_missing_or_invalid",
@@ -434,16 +432,14 @@ def _reference_contract_row(**overrides):
     })
 
 
-@pytest.mark.parametrize("integrity_mode", ["v2", "legacy_v1"])
 @pytest.mark.parametrize("decision_time,receipt", [
     (_REFERENCE_NOW, "2026-08-09T14:59:00+00:00"),
     (datetime(2026, 8, 10, 0, 30, tzinfo=timezone.utc), "2026-08-10T00:29:00+00:00"),
 ], ids=["sunday", "utc-monday-still-sunday-in-us"])
-def test_contract_characterization_reference_returns_reference_dte(contract_entry, integrity_mode, decision_time, receipt):
+def test_contract_characterization_reference_returns_reference_dte(contract_entry, decision_time, receipt):
     row = _reference_contract_row(snapshot_received_at_utc=receipt)
     before = deepcopy(row)
-    assert contract_entry(row, now_utc=decision_time, allow_closed_market_reference=True,
-                          quote_integrity_mode=integrity_mode) == {
+    assert contract_entry(row, now_utc=decision_time, allow_closed_market_reference=True) == {
         "bid": 1.0, "ask": 1.01, "price_tick": 0.05, "multiplier": 100,
         "dte": 42, "strike": 100.0, "spot": 110.0,
     }
@@ -531,10 +527,8 @@ def test_contract_characterization_ready_zero_bid_is_side_specific(quote_side):
         _assert_contract_error(caught.value, "bid_non_positive", "bid must be positive", 0.0, 0)
 
 
-@pytest.mark.parametrize("integrity_mode,allow_reference", [
-    ("v2", False), ("v2", True), ("legacy_v1", False),
-])
-def test_contract_characterization_metrics_preserve_complete_output_and_diagnostics(integrity_mode, allow_reference):
+@pytest.mark.parametrize("allow_reference", [False, True])
+def test_contract_characterization_metrics_preserve_complete_output_and_diagnostics(allow_reference):
     row = _contract_row(snapshot_received_at_utc="2026-08-06T13:45:00+00:00",
                         spot_observed_at_utc="2026-08-06T13:45:00+00:00")
     before = deepcopy(row)
@@ -554,14 +548,13 @@ def test_contract_characterization_metrics_preserve_complete_output_and_diagnost
         "max_profit_per_share": 1.021767, "max_profit_per_contract": 102.1767,
         "max_loss_per_share": 98.978233, "max_loss_per_contract": 9897.8233,
         "breakeven": 98.978233, "net_assignment_discount_pct": 0.1001978818, "otm_pct": 0.0909090909,
+        "quote_integrity_mode": "v2",
     }
-    if integrity_mode == "v2":
-        expected["quote_integrity_mode"] = "v2"
-        if not allow_reference:
-            expected["quote_diagnostic_flags"] = ["opening_session_first_30m"]
+    if not allow_reference:
+        expected["quote_diagnostic_flags"] = ["opening_session_first_30m"]
     assert calculate_opening_candidate_metrics(
         row, mode="put", now_utc=datetime(2026, 8, 6, 13, 46, tzinfo=timezone.utc),
-        quote_integrity_mode=integrity_mode, allow_closed_market_reference=allow_reference,
+        allow_closed_market_reference=allow_reference,
     ) == expected
     assert row == before
 
