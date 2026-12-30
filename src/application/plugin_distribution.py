@@ -1,7 +1,9 @@
-"""Official release add-ons: inspect, preview, install and remove without pip.
+"""Official release add-ons and built-in capabilities: inspect, preview, install and remove without pip.
 
 Only the fixed official wheels from the exact installed OM release are
-accepted. No configuration, service or broker operation belongs to this owner.
+accepted for external plugins. Built-in capabilities ship with OM and cannot
+be independently installed or uninstalled. No configuration, service or broker
+operation belongs to this owner.
 """
 from __future__ import annotations
 
@@ -20,8 +22,17 @@ import zipfile
 
 from src.application import runtime_bundle
 from src.application.plugin_runtime import (
-    PLUGINS, code_root, expected_plugin_version, plugin_store, read_managed_plugin,
-    read_source_plugin, source_plugin_store, _validate_inventory,
+    PLUGINS,
+    builtin_plugin_available,
+    code_root,
+    expected_plugin_version,
+    is_builtin_plugin,
+    plugin_store,
+    read_managed_plugin,
+    read_source_plugin,
+    release_plugin_catalog,
+    source_plugin_store,
+    _validate_inventory,
 )
 from src.infrastructure.private_storage import ensure_private_directory, exclusive_private_file_lock
 
@@ -38,6 +49,8 @@ def _version(root: Path) -> str:
 
 
 def _environment_version(plugin_id: str) -> str | None:
+    if plugin_id not in PLUGINS or is_builtin_plugin(plugin_id):
+        return None
     try:
         return importlib.metadata.version(PLUGINS[plugin_id]["distribution"])
     except importlib.metadata.PackageNotFoundError:
@@ -46,24 +59,74 @@ def _environment_version(plugin_id: str) -> str | None:
 
 def list_plugins(*, repo_root: Path | None = None) -> dict:
     root = _root(repo_root)
+    om_version = _version(root)
+    catalog = release_plugin_catalog(root) or PLUGINS
     rows = []
-    for key, item in PLUGINS.items():
+    for key, item in catalog.items():
+        delivery = item.get("delivery", "external")
+        if delivery == "builtin":
+            available = builtin_plugin_available(key, repo_root=root)
+            row = {
+                "id": key,
+                "delivery": "builtin",
+                "builtin": True,
+                "kind": item.get("kind"),
+                "distribution": item["distribution"],
+                "installable": False,
+                "installed": available,
+                "version": om_version if available else None,
+                "compatible": available,
+                "available": available,
+                "source": "builtin" if available else None,
+                "status": "builtin" if available else "invalid",
+            }
+            if not available:
+                row["reason"] = f"built-in capability {key} is missing from {root}"
+            rows.append(row)
+            continue
         try:
             receipt = read_managed_plugin(root, key)
             source_receipt = read_source_plugin(root, key) if receipt is None else None
             environment_version = source_receipt["version"] if source_receipt else _environment_version(key)
-            expected = _version(root) if receipt else expected_plugin_version(key, repo_root=root)
+            expected = om_version if receipt else expected_plugin_version(key, repo_root=root)
             installed_version = receipt["version"] if receipt else environment_version
-            rows.append({"id": key, "distribution": item["distribution"], "installed": installed_version is not None,
-                         "version": installed_version, "compatible": installed_version == expected if installed_version else None,
-                         "source": "managed" if receipt else "release_source" if source_receipt else "python_environment" if environment_version else None,
-                         "status": "installed" if installed_version == expected else "incompatible" if installed_version else "not_installed"})
+            compatible = installed_version == expected if installed_version else None
+            rows.append({
+                "id": key,
+                "delivery": "external",
+                "builtin": False,
+                "kind": item.get("kind"),
+                "distribution": item["distribution"],
+                "installable": True,
+                "installed": installed_version is not None,
+                "version": installed_version,
+                "compatible": compatible,
+                "available": bool(installed_version is not None and compatible is True),
+                "source": "managed" if receipt else "release_source" if source_receipt else "python_environment" if environment_version else None,
+                "status": "installed" if installed_version == expected else "incompatible" if installed_version else "not_installed",
+            })
         except (ValueError, OSError, KeyError) as exc:
-            rows.append({"id": key, "distribution": item["distribution"], "installed": None,
-                         "compatible": False, "status": "invalid", "reason": str(exc)})
-    return {"ok": all(row["status"] not in {"invalid", "incompatible"} for row in rows),
-            "om_version": _version(root), "repo_root": str(root), "plugin_directory": str(plugin_store(root)),
-            "plugins": rows, "note": "安装不等于启用；包选择属于此 OM 代码实例，配置开关保持原样"}
+            rows.append({
+                "id": key,
+                "delivery": "external",
+                "builtin": False,
+                "kind": item.get("kind"),
+                "distribution": item["distribution"],
+                "installable": True,
+                "installed": None,
+                "compatible": False,
+                "available": False,
+                "status": "invalid",
+                "reason": str(exc),
+            })
+    return {
+        "ok": all(row["status"] not in {"invalid", "incompatible"} for row in rows),
+        "om_version": om_version,
+        "repo_root": str(root),
+        "plugin_directory": str(plugin_store(root)),
+        "plugins": rows,
+        "note": "内置能力随 OM 安装升级，不可独立安装/卸载；外置插件安装不等于启用，包选择属于此 OM 代码实例，配置开关与运行就绪由各业务模块独立校验",
+    }
 
 
 def _published_asset(release: dict, name: str) -> tuple[str, str, int]:
@@ -218,7 +281,9 @@ def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executa
                      precompile_target: Path | None = None) -> None:
     # A fresh process verifies the actual adapter without calls to PM/OpenD,
     # and optionally pre-compiles staged bytecode before atomic publish.
-    module = PLUGINS[plugin_id]["module"]
+    catalog = release_plugin_catalog(root) or PLUGINS
+    item = catalog[plugin_id]
+    module = item["module"]
     script = (
         "import compileall,importlib.util,importlib.metadata,sys\n"
         "from pathlib import Path\n"
@@ -245,7 +310,7 @@ def _validate_import(root: Path, staged: Path, plugin_id: str, *, python_executa
     timeout = 120 if precompile_target is not None and (staged / "dependencies").is_dir() else 30
     try:
         result = subprocess.run([str(python_executable or sys.executable), "-I", "-c", script, str(root), str(staged / "site"), module,
-                                 PLUGINS[plugin_id]["distribution"], "yes" if python_executable else "no",
+                                 item["distribution"], "yes" if python_executable else "no",
                                  str(precompile_target) if precompile_target is not None else ""],
                                 capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired as exc:
@@ -264,6 +329,10 @@ def install_plugin(plugin_id: str, *, repo_root: Path | None = None, confirm: bo
     if plugin_id not in PLUGINS:
         raise ValueError("unknown official plugin")
     root = _root(repo_root)
+    if is_builtin_plugin(plugin_id, repo_root=root):
+        raise ValueError(
+            f"plugin {plugin_id} is built into options-monitor and cannot be installed independently"
+        )
     version = _version(root)
     receipt = read_managed_plugin(root, plugin_id)
     if receipt:
@@ -349,6 +418,10 @@ def uninstall_plugin(plugin_id: str, *, repo_root: Path | None = None, confirm: 
     if plugin_id not in PLUGINS:
         raise ValueError("unknown official plugin")
     root = _root(repo_root)
+    if is_builtin_plugin(plugin_id, repo_root=root):
+        raise ValueError(
+            f"plugin {plugin_id} is built into options-monitor and cannot be uninstalled independently"
+        )
     store = plugin_store(root)
     target = store / plugin_id
     # An explicit uninstall also repairs a damaged managed installation; never

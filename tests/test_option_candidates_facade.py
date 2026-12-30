@@ -40,25 +40,17 @@ def configured(monkeypatch, tmp_path):
     ({'min_strike': 99, 'max_strike': 101}, [99, 100, 101]),
     ({'min_strike': 100, 'max_strike': 100}, [100]),
 ])
-def test_group_candidate_facade_applies_inclusive_strike_bounds_before_limit(monkeypatch, strategy, bounds, expected_strikes):
-    from om_group_query_bot.contracts import normalize_request
+def test_public_candidate_facade_applies_inclusive_strike_bounds_before_limit(monkeypatch, strategy, bounds, expected_strikes):
     from test_option_candidates_contract import NOW, _bundle, _row
 
     offset = 20 if strategy == 'short_call' else 0
     bounds = {name: value + offset for name, value in bounds.items()}
     expected_strikes = [strike + offset for strike in expected_strikes]
-    request = normalize_request('query_candidates', {
-        'schema_version': 'group_query_request.v1', 'request_id': 'strike-bounds',
-        'request_deadline_utc': (NOW + timedelta(seconds=30)).isoformat(),
-        'request_context': {'tenant_key': 'tenant', 'chat_id': 'chat', 'sender_open_id': 'sender',
-                            'thread_id': None},
-        'parameters': {'symbol': 'NVDA', 'strategy': strategy, 'limit': 50, **bounds},
-    }, now=NOW)
     policy_key = 'sell_call' if strategy == 'short_call' else 'sell_put'
     policy = {policy_key: {'min_strike': 90 + offset, 'max_strike': 110 + offset}}
     route = {'market_data_provider': 'opend', 'host': 'fixture.invalid', 'port': 11111}
     monkeypatch.setattr(app, 'rates_for_purpose', lambda *a, **kw: {'USDCNY': 7.2})
-    query = {**request.parameters, 'market': request.market}
+    query = {'symbol': 'NVDA', 'market': 'US', 'strategy': strategy, 'limit': 50, **bounds}
     prepared = app.prepare_public_query(query, policy, route, NOW)
     rows = [_row(mode=strategy.removeprefix('short_'), strike=strike + offset)
             for strike in [98, 99, 100, 101, 102]]

@@ -180,7 +180,7 @@ DEFAULT_CONFIG: dict[str, Any] = {
         },
         "close_advice": {
             "policy_version": DEFAULT_CLOSE_POLICY,
-            "enabled": True,
+            "enabled": False,
             "quote_source": "auto",
             "max_items_per_account": 5,
         },

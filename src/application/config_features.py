@@ -136,12 +136,90 @@ def feature_document(config_doc: dict[str, Any], *, feature: str, enabled: bool 
                 for key in ("target", "wechat_clawbot_label", "wechat_clawbot_state_dir"):
                     notifications.pop(key, None)
     elif feature == "close-advice":
-        section(out, "close_advice")["enabled"] = enabled
+        # Rebind dict objects rather than mutating in place so YAML shared aliases (&anchor / *alias)
+        # between root and markets.<m> cannot penetrate and silently mutate explicit market overrides.
+        existing_root = out.get("close_advice")
+        if existing_root is not None and not isinstance(existing_root, dict):
+            raise AgentToolError(code="CONFIG_ERROR", message="close_advice must be an object")
+        out["close_advice"] = {**(dict(existing_root) if isinstance(existing_root, dict) else {}), "enabled": enabled}
+        features_sec = out.get("features")
+        if (
+            isinstance(features_sec, dict)
+            and isinstance(features_sec.get("close_advice"), dict)
+            and "enabled" in features_sec["close_advice"]
+        ):
+            out["features"] = {
+                **dict(features_sec),
+                "close_advice": {**dict(features_sec["close_advice"]), "enabled": enabled},
+            }
     elif feature == "portfolio-management":
         section(out, "portfolio_management")["enabled"] = enabled
     else:
         raise AgentToolError(code="INPUT_ERROR", message=f"unsupported feature: {feature}")
     return out
+
+
+def close_advice_market_override_info(config_doc: dict[str, Any], market: str) -> dict[str, Any]:
+    """Identify whether a market explicitly overrides close_advice.enabled (ignoring policy_version-only blocks)."""
+    markets_map = config_doc.get("markets")
+    market_cfg = markets_map.get(market) if isinstance(markets_map, dict) else None
+    if not isinstance(market_cfg, dict):
+        return {"has_override": False, "override_path": None, "override_enabled": None}
+    market_features = market_cfg.get("features")
+    if isinstance(market_features, dict) and isinstance(market_features.get("close_advice"), dict):
+        if "enabled" in market_features["close_advice"]:
+            return {
+                "has_override": True,
+                "override_path": f"markets.{market}.features.close_advice.enabled",
+                "override_enabled": market_features["close_advice"]["enabled"],
+            }
+    if isinstance(market_cfg.get("close_advice"), dict) and "enabled" in market_cfg["close_advice"]:
+        root_features = config_doc.get("features")
+        root_features_has_enabled = (
+            isinstance(root_features, dict)
+            and isinstance(root_features.get("close_advice"), dict)
+            and "enabled" in root_features["close_advice"]
+        )
+        if not root_features_has_enabled:
+            return {
+                "has_override": True,
+                "override_path": f"markets.{market}.close_advice.enabled",
+                "override_enabled": market_cfg["close_advice"]["enabled"],
+            }
+        return {
+            "has_override": False,
+            "override_path": f"markets.{market}.close_advice.enabled",
+            "override_enabled": market_cfg["close_advice"]["enabled"],
+            "shadowed_by": "features.close_advice.enabled",
+        }
+    return {"has_override": False, "override_path": None, "override_enabled": None}
+
+
+def inspect_close_advice_market_states(
+    *, repo_root: Path, config_doc: dict[str, Any],
+) -> dict[str, dict[str, Any]]:
+    """Compile actual per-market effective close_advice.enabled states and override provenance."""
+    import tempfile
+    import yaml
+    from src.application.config_yaml import resolve_yaml_runtime_config
+
+    markets = configured_markets(config_doc)
+    states: dict[str, dict[str, Any]] = {}
+    with tempfile.TemporaryDirectory(prefix="om-ca-inspect-") as tmpdir:
+        probe = Path(tmpdir) / "config.yaml"
+        probe.write_text(yaml.safe_dump(config_doc, allow_unicode=True, sort_keys=False), encoding="utf-8")
+        for market in markets:
+            compiled, _meta = resolve_yaml_runtime_config(repo_root=repo_root, market=market, config_path=probe)
+            effective_enabled = bool((compiled.get("close_advice") or {}).get("enabled", False))
+            override = close_advice_market_override_info(config_doc, market)
+            states[market] = {
+                "effective_enabled": effective_enabled,
+                "source": "market_override_preserved" if override["has_override"] else "global",
+                "follows_global": not override["has_override"],
+                "override_path": override.get("override_path"),
+                **({"shadowed_by": override["shadowed_by"]} if override.get("shadowed_by") else {}),
+            }
+    return states
 
 
 def validate_channel_connection_setup(config_doc: dict[str, Any], provider: str) -> None:

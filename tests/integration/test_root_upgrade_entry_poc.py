@@ -5,6 +5,7 @@ import json
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 import pytest
@@ -35,9 +36,11 @@ def qualify(preview):
 CLIENT = """
 import json, socket, sys
 with socket.socket(fileno=int(sys.argv[1])) as stream:
+    stream.settimeout(8)
     stream.sendall(sys.stdin.buffer.read())
     stream.shutdown(socket.SHUT_WR)
-    response = json.load(stream.makefile("rb"))
+    with stream.makefile("rb") as reader:
+        response = json.load(reader)
     sys.exit(response["rc"])
 """
 
@@ -45,35 +48,62 @@ with socket.socket(fileno=int(sys.argv[1])) as stream:
 class LocalPrivilegeSession:
     """Root-side contract fixture. Its destinations and payloads come from the test operator."""
 
-    def __init__(self, units, approved, systemctl, pids):
+    def __init__(self, units, approved, systemctl, pids, *, timeout: float = 8.0, client_script: str = CLIENT):
         self.units = units
         self.approved = approved
         self.systemctl = systemctl
         self.pids = pids
+        self.timeout = timeout
+        self.client_script = client_script
         self.calls = []
+        self.last_proc: subprocess.Popen[bytes] | None = None
 
     def __call__(self, command, **options):
         if command[0] == "systemctl" and command[1] in {"is-enabled", "is-active", "show"}:
             return _fake_systemd_query_runner()(command, **options)
         parent, child = socket.socketpair()
-        with parent, child:
-            parent.settimeout(8)
+        proc: subprocess.Popen[bytes] | None = None
+        try:
+            parent.settimeout(self.timeout)
             proc = subprocess.Popen(
-                [sys.executable, "-I", "-c", CLIENT, str(child.fileno())],
+                [sys.executable, "-I", "-c", self.client_script, str(child.fileno())],
                 stdin=subprocess.PIPE,
                 pass_fds=(child.fileno(),),
             )
-            with proc:
-                child.close()
-                assert proc.stdin is not None
+            self.last_proc = proc
+            child.close()
+            assert proc.stdin is not None
+            try:
                 proc.stdin.write(json.dumps([command, options.get("input")]).encode())
+            finally:
                 proc.stdin.close()
-                with parent.makefile("rb") as reader:
-                    args, payload = json.load(reader)
-                reply = self.handle(args, payload)
-                parent.sendall(json.dumps({"rc": reply}).encode())
-                parent.shutdown(socket.SHUT_WR)
-                assert proc.wait(timeout=8) == reply
+            with parent.makefile("rb") as reader:
+                args, payload = json.load(reader)
+            reply = self.handle(args, payload)
+            parent.sendall(json.dumps({"rc": reply}).encode())
+            parent.shutdown(socket.SHUT_WR)
+            parent.close()
+            rc = proc.wait(timeout=self.timeout)
+            assert rc == reply
+        finally:
+            for sock in (child, parent):
+                try:
+                    sock.close()
+                except OSError:
+                    pass
+            if proc is not None:
+                if proc.stdin is not None and not proc.stdin.closed:
+                    try:
+                        proc.stdin.close()
+                    except OSError:
+                        pass
+                if proc.poll() is None:
+                    proc.terminate()
+                    try:
+                        proc.wait(timeout=2)
+                    except subprocess.TimeoutExpired:
+                        proc.kill()
+                        proc.wait(timeout=2)
         return subprocess.CompletedProcess(command, reply, "", "permission denied" if reply else "")
 
     def handle(self, command, content):
@@ -200,3 +230,39 @@ def test_root_entry_forward_and_compensated_failure(tmp_path, monkeypatch):
 def test_legacy_release_is_rejected_before_switch():
     with pytest.raises(ValueError, match="does not recognize"):
         qualify({"extra_installed_units": list(EXTERNAL)})
+
+
+def test_local_privilege_session_bounds_cleanup_and_preserves_timeout_error(tmp_path):
+    stalled_read_client = (
+        "import socket, sys, time\n"
+        "with socket.socket(fileno=int(sys.argv[1])):\n"
+        "    time.sleep(30)\n"
+    )
+    broker_read = LocalPrivilegeSession(
+        tmp_path, {}, {("systemctl", "daemon-reload")}, {},
+        timeout=0.3, client_script=stalled_read_client,
+    )
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        broker_read(["systemctl", "daemon-reload"])
+    assert time.monotonic() - started < 3.0
+    assert broker_read.last_proc is not None and broker_read.last_proc.poll() is not None
+
+    stalled_exit_client = (
+        "import json, socket, sys, time\n"
+        "with socket.socket(fileno=int(sys.argv[1])) as stream:\n"
+        "    stream.sendall(sys.stdin.buffer.read())\n"
+        "    stream.shutdown(socket.SHUT_WR)\n"
+        "    with stream.makefile('rb') as reader:\n"
+        "        json.load(reader)\n"
+        "    time.sleep(30)\n"
+    )
+    broker_wait = LocalPrivilegeSession(
+        tmp_path, {}, {("systemctl", "daemon-reload")}, {},
+        timeout=0.3, client_script=stalled_exit_client,
+    )
+    started = time.monotonic()
+    with pytest.raises(subprocess.TimeoutExpired):
+        broker_wait(["systemctl", "daemon-reload"])
+    assert time.monotonic() - started < 3.0
+    assert broker_wait.last_proc is not None and broker_wait.last_proc.poll() is not None

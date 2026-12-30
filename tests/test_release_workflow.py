@@ -187,7 +187,12 @@ def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
             return {"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": SHA}}
 
     api = API()
-    assert len(api.assets) == 13
+    required, hashed = checks.core_publication_assets(TAG)
+    assert len(api.assets) == 5 + len(release.OFFICIAL_PLUGINS) == len(required)
+    assert {a["name"] for a in api.assets} == set(required) == set(hashed)
+    assert {e["asset"] for e in catalog["plugins"]} == {
+        name for name in required if name.endswith(".whl")
+    }
     checks.readback(
         api, TAG, SHA, plugin_dir=tmp_path,
         archive_path=archive_path, schema_path=schema_path, version_path=version_path,
@@ -371,7 +376,7 @@ def test_guardrails_plan_script_emits_tag_only_for_workflow_call(tmp_path):
     assert parsed == {"tag": TAG}
 
 
-def test_core_publication_verifies_all_13_assets_and_finalizes_ready_or_failed():
+def test_core_publication_verifies_all_core_assets_and_finalizes_ready_or_failed():
     jobs = workflows()['_release-reusable.yml']['jobs']
     core = jobs['release']
     assert 'needs' not in core

@@ -714,7 +714,18 @@ def test_install_script_no_install_cli_skips_wrappers(tmp_path: Path) -> None:
 
     assert result.returncode == 0, result.stderr + result.stdout
     assert not (tmp_path / "home" / ".local" / "bin" / "om").exists()
-    assert "current/om" in result.stdout
+    prefix = tmp_path / "apps" / "options-monitor"
+    expected_cmd = (
+        f"cd '{prefix / 'current'}' && export OM_RUNTIME_ROOT='{prefix / 'runtime'}' && ./om"
+    )
+    assert expected_cmd in result.stdout
+    assert f"'{prefix / 'current' / 'om'}'" not in result.stdout
+    assert "./om help" in result.stdout
+    assert "./om --schema" in result.stdout
+    assert "./om bot --help" in result.stdout
+    assert "：om help" not in result.stdout
+    assert "：om --schema" not in result.stdout
+    assert "：om bot --help" not in result.stdout
     assert "setup init" not in result.stdout
 
 

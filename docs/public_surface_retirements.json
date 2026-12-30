@@ -2050,6 +2050,96 @@
       "module": "src/interfaces/cli/bot_control_ops.py",
       "name": "add_bot_control_commands",
       "reason": "Removed unreferenced dead CLI subparser wrapper; register_bot_control_subcommands is the canonical entrypoint."
+    },
+    {
+      "module": "src/interfaces/cli/group_query_bot_ops.py",
+      "name": "*",
+      "reason": "Retired optional group-query-bot plugin and its dedicated CLI bridge; remaining official plugins (6 external wheels plus built-in position-advice), private /prompt, normal Feishu, shared query business, and legacy fail-closed deployment guards remain."
+    },
+    {
+      "module": "src/interfaces/cli/specs/ops_hidden.py",
+      "name": "get_group_query_bot_spec",
+      "reason": "Retired optional group-query-bot plugin CLI specification along with the plugin itself."
+    },
+    {
+      "module": "src/application/secret_store/registry.py",
+      "name": "GROUP_QUERY_BOT_FEISHU_APP_SECRET",
+      "reason": "Retired dedicated group-query-bot Feishu credential spec along with the group-query-bot plugin; legacy service profile detectors continue matching group_query_bot.* prefixes fail-closed."
+    },
+    {
+      "module": "src/application/secret_store/registry.py",
+      "name": "GROUP_QUERY_BOT_LLM_API_KEY",
+      "reason": "Retired dedicated group-query-bot LLM credential spec along with the group-query-bot plugin; legacy service profile detectors continue matching group_query_bot.* prefixes fail-closed."
+    },
+    {
+      "module": "src/application/secret_store/registry.py",
+      "name": "GROUP_QUERY_BOT_QUERY_API_TOKEN",
+      "reason": "Retired dedicated group-query-bot loopback API token spec along with the group-query-bot plugin; legacy service profile detectors continue matching group_query_bot.* prefixes fail-closed."
+    },
+    {
+      "module": "src/application/secret_store/__init__.py",
+      "name": "GROUP_QUERY_BOT_FEISHU_APP_SECRET",
+      "reason": "Retired dedicated group-query-bot Feishu credential export from secret_store facade along with the group-query-bot plugin."
+    },
+    {
+      "module": "src/application/secret_store/__init__.py",
+      "name": "GROUP_QUERY_BOT_LLM_API_KEY",
+      "reason": "Retired dedicated group-query-bot LLM credential export from secret_store facade along with the group-query-bot plugin."
+    },
+    {
+      "module": "src/application/secret_store/__init__.py",
+      "name": "GROUP_QUERY_BOT_QUERY_API_TOKEN",
+      "reason": "Retired dedicated group-query-bot loopback API token export from secret_store facade along with the group-query-bot plugin."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "SCENARIO_PLAN_SCHEMA",
+      "reason": "Retired group_query_scenario_plan.v1 schema constant used exclusively by the retired group-query-bot plugin; formal account close-advice planning remains intact."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "ScenarioEvidenceError",
+      "reason": "Retired user-provided scenario evidence exception used exclusively by the retired group-query-bot plugin."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "ScenarioInputError",
+      "reason": "Retired user-provided scenario input exception used exclusively by the retired group-query-bot plugin."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "build_user_provided_scenario_plan",
+      "reason": "Retired account-free scenario fetch planner used exclusively by the retired group-query-bot plugin; formal account close-advice planning remains intact."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "scenario_requirement_index",
+      "reason": "Retired account-free scenario requirement index helper used exclusively by the retired group-query-bot plugin."
+    },
+    {
+      "module": "src/application/close_advice_required_data.py",
+      "name": "validate_user_provided_scenario_plan",
+      "reason": "Retired account-free scenario plan validator used exclusively by the retired group-query-bot plugin."
+    },
+    {
+      "module": "domain/domain/close_advice.py",
+      "name": "UserProvidedCloseAdviceInput",
+      "reason": "Retired account-free close scenario input dataclass used exclusively by the retired group-query-bot plugin; formal CloseAdviceInput remains intact."
+    },
+    {
+      "module": "domain/domain/close_advice.py",
+      "name": "evaluate_conditional_covered_call_roll",
+      "reason": "Retired conditional Call roll-up wrapper (group_query_roll_up_result.v1) used exclusively by the retired group-query-bot plugin; formal evaluate_covered_call_roll remains intact."
+    },
+    {
+      "module": "domain/domain/close_advice.py",
+      "name": "evaluate_user_provided_close_advice",
+      "reason": "Retired account-free close evaluation wrapper used exclusively by the retired group-query-bot plugin; formal evaluate_close_advice remains intact."
+    },
+    {
+      "module": "domain/domain/close_advice.py",
+      "name": "evaluate_user_provided_short_put_roll",
+      "reason": "Retired account-free Put roll-down wrapper used exclusively by the retired group-query-bot plugin; formal evaluate_short_put_roll remains intact."
     }
   ]
 }

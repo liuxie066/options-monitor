@@ -43,7 +43,7 @@ def target(tmp_path):
         state.rows = []
         for key, item in plugin_runtime.PLUGINS.items():
             installed = key not in {"wechat", "broker-longbridge"}
-            source = ("managed" if key in {"group-query-bot", "market-opend", "broker-futu"} else "release_source") if installed else None
+            source = ("managed" if key in {"feishu", "market-opend", "broker-futu"} else "release_source") if installed else None
             state.rows.append({"id": key, "distribution": item["distribution"], "installed": installed,
                 "compatible": True if installed else None, "version": version if source == "managed" else "0.1.0" if installed else None,
                 "source": source, "status": "installed" if installed else "not_installed"})
@@ -453,3 +453,23 @@ def test_invalid_input_and_existing_output_are_not_collected(target, tmp_path, c
                             "--output-dir", str(output)]) == 2
     assert marker.read_text() == "keep" and not target.state.calls
     assert "never overwritten" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("legacy_installed,expected_status", [(False, "passed"), (True, "failed")])
+def test_cross_version_retired_plugin_baseline_acceptance(target, legacy_installed, expected_status):
+    legacy_baseline = deepcopy(target.baseline)
+    legacy_baseline["canonical_plugins"]["group-query-bot"] = "om-group-query-bot-plugin"
+    legacy_baseline["plugins"]["plugins"].append({
+        "id": "group-query-bot",
+        "distribution": "om-group-query-bot-plugin",
+        "installed": legacy_installed,
+        "compatible": True if legacy_installed else None,
+        "version": "1.0.0" if legacy_installed else None,
+        "source": "managed" if legacy_installed else None,
+        "status": "installed" if legacy_installed else "not_installed",
+    })
+    post = target.collect()
+    summary = acceptance.summarize(post, legacy_baseline)
+    assert summary["status"] == expected_status
+    selection_check = next(item for item in summary["checks"] if item["name"] == "plugin_selection_preserved")
+    assert selection_check["status"] == expected_status
