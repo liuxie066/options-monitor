@@ -1,0 +1,343 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.124",
+  "base": {
+    "tag": "v4.6.123",
+    "commit": "31173dbda96d2127d4d9f1d9ba647caa257ef605"
+  },
+  "reviewed_head": "0161b778278a604442e249dd2ac08bbc4c67a82b",
+  "commits": [
+    {
+      "sha": "d7f18e48524476536c390fc09cb8fd41e75c70f2",
+      "subject": "docs(skill): streamline root SKILL.md and add offline CLI-schema consistency tests"
+    },
+    {
+      "sha": "c1f02ff8dca19980a5f9fd12866612f01387d109",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/warm-torvalds"
+    },
+    {
+      "sha": "f806e2ec63a3df6f45de6a4c1fc16caf9e0d8edd",
+      "subject": "docs: refresh generated dependency graph"
+    },
+    {
+      "sha": "7992fd90b1b5cb030c2850978408c98e2d5f93fe",
+      "subject": "Merge branch 'main' into cindy/warm-torvalds"
+    },
+    {
+      "sha": "9ed53a1126d04307825e2a8c9a2be5377b33c405",
+      "subject": "Merge pull request #1644 from liuxie066/cindy/warm-torvalds"
+    },
+    {
+      "sha": "d2705e58bd99b86025c369a619483433002875c7",
+      "subject": "refactor(cleanup): remove zero-risk dead shims, primary_repo unwraps, and retired fallbacks"
+    },
+    {
+      "sha": "54fd305708a09ad0647e58841f92b0c13903066c",
+      "subject": "refactor(migrations): retire completed one-off ledger and config migrations"
+    },
+    {
+      "sha": "879dc963ccfe9dfc58f2645a3e24caaca5e12c88",
+      "subject": "refactor(service): remove shared feishu-agent-credential migration and pre-stage-3 probes"
+    },
+    {
+      "sha": "fdc620c7832cf9da500ca99ec0b8e21dc7fa1d7d",
+      "subject": "refactor(candidates): prune historical candidate v1/v3, status index v4, and wheel snapshot v1"
+    },
+    {
+      "sha": "e9e1fe30a30403c04fa68eb25a4d810254f339ca",
+      "subject": "refactor(tick): remove unused runtime_portfolio_snapshot shadow subsystem"
+    },
+    {
+      "sha": "814ed8e8fa7e66adc57ed885d3adbd234b8f214c",
+      "subject": "refactor(wheel): remove wheel_event.v1 and legacy_call_adapter compatibility layer"
+    },
+    {
+      "sha": "3aeec501e4c8650cfcfe2b25a55084e486d98a01",
+      "subject": "refactor(cleanup): remove legacy brief drain, retired bot stubs, and phase_c notification aliases"
+    },
+    {
+      "sha": "24e8feddfbe58fffb139020ba1c95afd447fc66b",
+      "subject": "docs(retirements): record public surface retirements and refresh dependency graph"
+    },
+    {
+      "sha": "9bfdabefc0e148c8d0301aade982e0049bd6e8d8",
+      "subject": "Merge branch 'main' into cindy/sturdy-knuth"
+    },
+    {
+      "sha": "e66637bcf239fd92d0a942b731ef435369df3d7c",
+      "subject": "fix(ops): eliminate RT-OM-001 oneshot false positives, trade-intake SIGTERM alerts, and auto-upgrade drift pullback"
+    },
+    {
+      "sha": "14fb843bfb69dddfaf14ba99e4bf5cc8dcd9874d",
+      "subject": "test(channels): align wechat channel status mocks to unified systemctl show probe"
+    },
+    {
+      "sha": "7a631e4ee7579ee5a4942efd3c43eddf1b20d850",
+      "subject": "Merge pull request #1647 from liuxie066/cindy/gentle-kernighan"
+    },
+    {
+      "sha": "880e157280ad453b275f61611920aa78775af603",
+      "subject": "fix(packaging): include plugin READMEs and verify isolated uv installs"
+    },
+    {
+      "sha": "bd0afad9937d3d860ca0d70f45d2389f505389c7",
+      "subject": "Merge origin/main into cindy/cheerful-ritchie"
+    },
+    {
+      "sha": "5f601a6727067c1007cdff575f672d413d01b078",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/sturdy-knuth"
+    },
+    {
+      "sha": "c532b64ca9718b420482c093d6e9ed77b2bf0442",
+      "subject": "docs: align README and guides with retired bot run and config migrate-switches"
+    },
+    {
+      "sha": "59089236f9a1fc8fa756ca7fd10f1b605f7497cf",
+      "subject": "Merge pull request #1648 from liuxie066/cindy/cheerful-ritchie"
+    },
+    {
+      "sha": "9810644dfdf4aede9936d01a0119f3c7805c7ef4",
+      "subject": "Merge origin/main into cindy/sturdy-knuth (PR #1648)"
+    },
+    {
+      "sha": "5de2acf49e0397dda2e8352f1e5efb6a88cdaefb",
+      "subject": "fix: restore config.bot.json dual-publish and align regression tests with retired compat"
+    },
+    {
+      "sha": "0161b778278a604442e249dd2ac08bbc4c67a82b",
+      "subject": "Merge pull request #1649 from liuxie066/cindy/sturdy-knuth"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "退役已完成收敛的一次性迁移与历史过渡入口，包括 `config migrate-switches`、`lifecycle confirm-expired`、`bot run` / `bot eval`、共享 `feishu-agent-credential` 凭据迁移及 Stage 3 之前升级探针与旧运行包兼容；同步清理 `wheel_event.v1`、历史候选快照 v1/v3、状态索引 v4 及 `phase_c` 通知别名，相关公开面退役已登记至 `docs/public_surface_retirements.json`（#1649）。",
+      "commits": [
+        "54fd305708a09ad0647e58841f92b0c13903066c",
+        "879dc963ccfe9dfc58f2645a3e24caaca5e12c88",
+        "fdc620c7832cf9da500ca99ec0b8e21dc7fa1d7d",
+        "814ed8e8fa7e66adc57ed885d3adbd234b8f214c",
+        "3aeec501e4c8650cfcfe2b25a55084e486d98a01",
+        "24e8feddfbe58fffb139020ba1c95afd447fc66b",
+        "c532b64ca9718b420482c093d6e9ed77b2bf0442",
+        "0161b778278a604442e249dd2ac08bbc4c67a82b"
+      ]
+    },
+    {
+      "category": "New Features",
+      "text": "新增受控命令 `om service auto-upgrade --enable|--disable [--confirm]`（默认只读预览、限定 Linux systemd），用于安全启停自动升级定时器并同步校验实例绑定、服务对账与失败回滚恢复（#1647）。",
+      "commits": [
+        "e66637bcf239fd92d0a942b731ef435369df3d7c",
+        "7a631e4ee7579ee5a4942efd3c43eddf1b20d850"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "精简根目录 `SKILL.md` 为按目标实例 `./om --schema` 渐进式发现命令，将受控升级、回滚与跨界迁移运维指引迁入随包文档 `docs/DEPLOY_LINUX_MAC.md`，并补充离线 CLI 与 Schema 一致性测试（#1644）。",
+      "commits": [
+        "d7f18e48524476536c390fc09cb8fd41e75c70f2",
+        "c1f02ff8dca19980a5f9fd12866612f01387d109",
+        "f806e2ec63a3df6f45de6a4c1fc16caf9e0d8edd",
+        "7992fd90b1b5cb030c2850978408c98e2d5f93fe",
+        "9ed53a1126d04307825e2a8c9a2be5377b33c405"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "移除无生产引用的过渡兼容垫片、`primary_repo` 冗余拆包、`runtime_portfolio_snapshot` 影子子系统及旧版每日简报排空分支，精简代码与模块依赖图，同时保留现役生产路径、历史 SQLite 读兼容与 `config.bot.json` 双发布（#1649）。",
+      "commits": [
+        "d2705e58bd99b86025c369a619483433002875c7",
+        "e9e1fe30a30403c04fa68eb25a4d810254f339ca",
+        "3aeec501e4c8650cfcfe2b25a55084e486d98a01",
+        "24e8feddfbe58fffb139020ba1c95afd447fc66b",
+        "9bfdabefc0e148c8d0301aade982e0049bd6e8d8",
+        "5f601a6727067c1007cdff575f672d413d01b078",
+        "9810644dfdf4aede9936d01a0119f3c7805c7ef4",
+        "5de2acf49e0397dda2e8352f1e5efb6a88cdaefb",
+        "0161b778278a604442e249dd2ac08bbc4c67a82b"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 `RT-OM-001` 将无定时器 `OnFailure=` oneshot 服务误报为异常、`trade-intake` 正常收到 `SIGTERM` 退出误触发告警，以及显式关闭 `auto_upgrade.enabled=false` 时被旧服务配置回拉的问题（#1647）。",
+      "commits": [
+        "e66637bcf239fd92d0a942b731ef435369df3d7c",
+        "14fb843bfb69dddfaf14ba99e4bf5cc8dcd9874d",
+        "7a631e4ee7579ee5a4942efd3c43eddf1b20d850"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复官方插件 wheel 构建遗漏 `README.md` 导致 `market-opend` 等包元数据正文为空的问题，同步更新 `README.md` 安装说明并在 PR 与发布工作流中接入真实 `uv` 隔离安装校验（#1648）。",
+      "commits": [
+        "880e157280ad453b275f61611920aa78775af603",
+        "bd0afad9937d3d860ca0d70f45d2389f505389c7",
+        "59089236f9a1fc8fa756ca7fd10f1b605f7497cf"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "d7f18e48524476536c390fc09cb8fd41e75c70f2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1644",
+        "SKILL.md",
+        "docs/DEPLOY_LINUX_MAC.md"
+      ]
+    },
+    {
+      "commit": "c1f02ff8dca19980a5f9fd12866612f01387d109",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1644"
+      ]
+    },
+    {
+      "commit": "f806e2ec63a3df6f45de6a4c1fc16caf9e0d8edd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1644"
+      ]
+    },
+    {
+      "commit": "7992fd90b1b5cb030c2850978408c98e2d5f93fe",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1644"
+      ]
+    },
+    {
+      "commit": "9ed53a1126d04307825e2a8c9a2be5377b33c405",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1644",
+        "SKILL.md",
+        "docs/DEPLOY_LINUX_MAC.md"
+      ]
+    },
+    {
+      "commit": "d2705e58bd99b86025c369a619483433002875c7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "54fd305708a09ad0647e58841f92b0c13903066c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "879dc963ccfe9dfc58f2645a3e24caaca5e12c88",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "fdc620c7832cf9da500ca99ec0b8e21dc7fa1d7d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "e9e1fe30a30403c04fa68eb25a4d810254f339ca",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "814ed8e8fa7e66adc57ed885d3adbd234b8f214c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "3aeec501e4c8650cfcfe2b25a55084e486d98a01",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "24e8feddfbe58fffb139020ba1c95afd447fc66b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649",
+        "docs/DEPENDENCY_GRAPH.md"
+      ]
+    },
+    {
+      "commit": "9bfdabefc0e148c8d0301aade982e0049bd6e8d8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "e66637bcf239fd92d0a942b731ef435369df3d7c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1647"
+      ]
+    },
+    {
+      "commit": "14fb843bfb69dddfaf14ba99e4bf5cc8dcd9874d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1647"
+      ]
+    },
+    {
+      "commit": "7a631e4ee7579ee5a4942efd3c43eddf1b20d850",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1647"
+      ]
+    },
+    {
+      "commit": "880e157280ad453b275f61611920aa78775af603",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1648",
+        "docs/INSTALL.md",
+        "docs/RELEASE_PROCESS.md"
+      ]
+    },
+    {
+      "commit": "bd0afad9937d3d860ca0d70f45d2389f505389c7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1648"
+      ]
+    },
+    {
+      "commit": "5f601a6727067c1007cdff575f672d413d01b078",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "c532b64ca9718b420482c093d6e9ed77b2bf0442",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649",
+        "README.md",
+        "CONFIGURATION_GUIDE.md"
+      ]
+    },
+    {
+      "commit": "59089236f9a1fc8fa756ca7fd10f1b605f7497cf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1648",
+        "docs/INSTALL.md",
+        "docs/RELEASE_PROCESS.md"
+      ]
+    },
+    {
+      "commit": "9810644dfdf4aede9936d01a0119f3c7805c7ef4",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "5de2acf49e0397dda2e8352f1e5efb6a88cdaefb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    },
+    {
+      "commit": "0161b778278a604442e249dd2ac08bbc4c67a82b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1649"
+      ]
+    }
+  ]
+}
