@@ -2023,9 +2023,23 @@ def test_channel_status_reports_wechat_cursor_and_service_state(tmp_path: Path) 
     calls: list[list[str]] = []
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(list(command))
-        stdout = "enabled\n" if list(command)[1] == "is-enabled" else "active\n"
-        return subprocess.CompletedProcess(command, 0, stdout=stdout, stderr="")
+        cmd = list(command)
+        calls.append(cmd)
+        assert cmd == [
+            "systemctl",
+            "show",
+            "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--",
+            "options-monitor-wechat-clawbot.service",
+        ]
+        stdout = (
+            "Id=options-monitor-wechat-clawbot.service\n"
+            "ActiveState=active\n"
+            "UnitFileState=enabled\n"
+            "Result=success\n"
+            "ExecMainStatus=0\n"
+        )
+        return subprocess.CompletedProcess(cmd, 0, stdout=stdout, stderr="")
 
     out = build_channel_status(
         base=tmp_path,
@@ -2065,8 +2079,13 @@ def test_channel_status_reports_wechat_cursor_and_service_state(tmp_path: Path) 
     assert health["service_active"] is True
     assert health["service_enabled"] is True
     assert calls == [
-        ["systemctl", "is-active", "options-monitor-wechat-clawbot.service"],
-        ["systemctl", "is-enabled", "options-monitor-wechat-clawbot.service"],
+        [
+            "systemctl",
+            "show",
+            "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--",
+            "options-monitor-wechat-clawbot.service",
+        ],
     ]
 
 
