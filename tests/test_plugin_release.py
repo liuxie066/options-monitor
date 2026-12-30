@@ -346,7 +346,23 @@ def test_isolated_build_versions_source_copy_without_network(tmp_path, monkeypat
         assert kwargs["env"]["PIP_CACHE_DIR"].startswith(str(package.parent))
         plugin = next(p for p in release.OFFICIAL_PLUGINS if p[1] == project["name"])
         filename = f"{plugin[1].replace('-', '_')}-1.2.3-py3-none-any.whl"
-        write_wheel(Path(argv[6]) / filename, wheel_files(plugin[1], plugin[2], "1.2.3"))
+        files = wheel_files(plugin[1], plugin[2], "1.2.3")
+        readme = project.get("readme")
+        if readme is not None:
+            readme_rel = readme if isinstance(readme, str) else readme["file"]
+            staged_readme = package / readme_rel
+            assert staged_readme.is_file()
+            readme_text = staged_readme.read_text(encoding="utf-8")
+            assert readme_text == (source / "plugins" / package.name / readme_rel).read_text(encoding="utf-8")
+            meta_key = next(n for n in files if n.endswith("/METADATA"))
+            files[meta_key] = (
+                files[meta_key].rstrip(b"\n")
+                + b"\nDescription-Content-Type: text/markdown\n\n"
+                + readme_text.encode("utf-8")
+            )
+        else:
+            assert not (package / "README.md").exists()
+        write_wheel(Path(argv[6]) / filename, files)
         calls.append(package)
 
     monkeypatch.setattr(release.subprocess, "run", pip_wheel)
@@ -358,6 +374,425 @@ def test_isolated_build_versions_source_copy_without_network(tmp_path, monkeypat
     assert "Source/pip" in (output / release.NOTES).read_text()
     with pytest.raises(ValueError, match="empty"):
         release.build(source=source, output=output)
+
+
+def test_validate_wheel_rejects_empty_description_when_content_type_declared(artifacts):
+    directory, catalog = artifacts
+    entry = next(e for e in catalog["plugins"] if e["id"] == "market-opend")
+    path = directory / entry["asset"]
+    for bad_body in ("", "   \n\t  "):
+        files = wheel_files(entry["distribution"], entry["module"], entry["version"])
+        meta_key = next(n for n in files if n.endswith("/METADATA"))
+        files[meta_key] = (
+            f"Metadata-Version: 2.4\nName: {entry['distribution']}\nVersion: {entry['version']}\n"
+            f"Requires-Python: >=3.12\nDescription-Content-Type: text/markdown\n\n{bad_body}"
+        ).encode("utf-8")
+        write_wheel(path, files)
+        refresh_entry(path, entry)
+        with pytest.raises(ValueError, match="description body is empty"):
+            release.validate_wheel(path, entry)
+
+    files = wheel_files(entry["distribution"], entry["module"], entry["version"])
+    meta_key = next(n for n in files if n.endswith("/METADATA"))
+    files[meta_key] = (
+        f"Metadata-Version: 2.4\nName: {entry['distribution']}\nVersion: {entry['version']}\n"
+        "Requires-Python: >=3.12\nDescription-Content-Type: text/markdown\n"
+        "Description-Content-Type: text/markdown\n\n# Body\n"
+    ).encode("utf-8")
+    write_wheel(path, files)
+    refresh_entry(path, entry)
+    with pytest.raises(ValueError, match="duplicate Description-Content-Type"):
+        release.validate_wheel(path, entry)
+
+    files = wheel_files(entry["distribution"], entry["module"], entry["version"])
+    meta_key = next(n for n in files if n.endswith("/METADATA"))
+    files[meta_key] = (
+        f"Metadata-Version: 2.4\nName: {entry['distribution']}\nVersion: {entry['version']}\n"
+        "Requires-Python: >=3.12\nDescription-Content-Type: text/markdown\n\n# OpenD 插件\n\n说明正文。\n"
+    ).encode("utf-8")
+    write_wheel(path, files)
+    refresh_entry(path, entry)
+    release.validate_wheel(path, entry)
+
+
+@pytest.mark.parametrize("mode,readme_toml,rel_file,content_type", [
+    ("string_root", 'readme = "README.md"', "README.md", "text/markdown"),
+    ("string_nested", 'readme = "docs/README.md"', "docs/README.md", "text/markdown"),
+    ("table_file_implicit_md", 'readme = { file = "README.md" }', "README.md", "text/markdown"),
+    ("table_file_indented_comment", '  readme = { file = "README.md" } # docs }', "README.md", "text/markdown"),
+    ("table_section_implicit_md", '[project.readme]\nfile = "docs/README.md"', "docs/README.md", "text/markdown"),
+    ("table_section_indented_comment", '  [project.readme] # docs\n  file = "docs/README.md" # path', "docs/README.md", "text/markdown"),
+    ("table_dotted_key_comment", '  readme.file = "README.md" # docs', "README.md", "text/markdown"),
+    ("table_file", 'readme = { file = "docs/GUIDE.md", content-type = "text/markdown" }', "docs/GUIDE.md", "text/markdown"),
+    ("table_charset", 'readme = { file = "README.md", content-type = "text/markdown; charset=UTF-8" }', "README.md", "text/markdown; charset=UTF-8"),
+    ("table_text", 'readme = { text = "# Inline Plugin\\n\\nInline body.\\n", content-type = "text/markdown" }', None, "text/markdown"),
+])
+def test_build_stages_project_readme_and_verifies_wheel_markdown_body(
+    tmp_path, monkeypatch, mode, readme_toml, rel_file, content_type,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    plugin_dir = source / "plugins" / plugin[3]
+    shutil.copytree(ROOT / "plugins" / plugin[3], plugin_dir)
+    pyproject = plugin_dir / "pyproject.toml"
+    original_toml = pyproject.read_text(encoding="utf-8")
+    if readme_toml.lstrip().startswith("[project.readme]"):
+        updated_toml = original_toml.replace('readme = "README.md"\n', "") + "\n" + readme_toml + "\n"
+    else:
+        updated_toml = original_toml.replace('readme = "README.md"', readme_toml)
+    pyproject.write_text(updated_toml, encoding="utf-8")
+    expected_body = "# OpenD Plugin\n\nMarkdown 正文。\n" if rel_file is not None else "# Inline Plugin\n\nInline body.\n"
+    if rel_file is not None:
+        target_doc = plugin_dir / rel_file
+        target_doc.parent.mkdir(parents=True, exist_ok=True)
+        target_doc.write_text(expected_body, encoding="utf-8")
+
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+
+    def pip_wheel(argv, **kwargs):
+        package = Path(argv[-1])
+        staged_project = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf-8"))["project"]
+        if mode in {
+            "table_file_implicit_md",
+            "table_file_indented_comment",
+            "table_section_implicit_md",
+            "table_section_indented_comment",
+            "table_dotted_key_comment",
+        }:
+            assert staged_project["readme"] == {"file": rel_file, "content-type": "text/markdown"}
+            # Source pyproject.toml must remain untouched.
+            assert "content-type" not in pyproject.read_text(encoding="utf-8")
+        if rel_file is not None:
+            staged = package / rel_file
+            assert staged.is_file() and not staged.is_symlink()
+            body = staged.read_text(encoding="utf-8")
+        else:
+            body = staged_project["readme"]["text"]
+        files = wheel_files(plugin[1], plugin[2], "1.2.3")
+        meta_key = next(n for n in files if n.endswith("/METADATA"))
+        files[meta_key] = (
+            files[meta_key].rstrip(b"\n")
+            + f"\nDescription-Content-Type: {content_type}\n\n{body}".encode("utf-8")
+        )
+        filename = f"{plugin[1].replace('-', '_')}-1.2.3-py3-none-any.whl"
+        write_wheel(Path(argv[6]) / filename, files)
+
+    monkeypatch.setattr(release.subprocess, "run", pip_wheel)
+    output = tmp_path / "output"
+    catalog = release.build(source=source, output=output)
+    assert len(catalog["plugins"]) == 1
+    assert catalog["plugins"][0]["id"] == "market-opend"
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize("bad_path", [
+    "../README.md",
+    "docs/../../README.md",
+    "/etc/passwd",
+    "docs\\\\README.md",
+    "./README.md",
+    "docs//README.md",
+    "",
+    "pyproject.toml",
+    "MISSING.md",
+    "src",
+])
+def test_build_rejects_readme_traversal_and_invalid_paths(tmp_path, monkeypatch, as_table, bad_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    (source / "plugins").mkdir()
+    (source / "plugins" / "README.md").write_text("# Outside\n", encoding="utf-8")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    plugin_dir = source / "plugins" / plugin[3]
+    shutil.copytree(ROOT / "plugins" / plugin[3], plugin_dir)
+    replacement = (
+        f'readme = {{ file = "{bad_path}", content-type = "text/markdown" }}'
+        if as_table
+        else f'readme = "{bad_path}"'
+    )
+    pyproject = plugin_dir / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('readme = "README.md"', replacement),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("invalid readme must fail before build"))
+    with pytest.raises(ValueError):
+        release.build(source=source, output=tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("as_table", [False, True])
+@pytest.mark.parametrize("kind", [
+    "leaf_symlink_outside",
+    "leaf_symlink_inside",
+    "dir_symlink_outside",
+    "dir_symlink_inside",
+    "plugin_root_symlink",
+    "plugins_dir_symlink_outside",
+    "plugins_dir_symlink_inside",
+    "pyproject_symlink",
+    "empty_readme_file",
+])
+def test_build_rejects_readme_symlink_escapes_and_empty_file(tmp_path, monkeypatch, as_table, kind):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    outside_dir = tmp_path / "outside"
+    outside_dir.mkdir()
+    outside_file = outside_dir / "README.md"
+    outside_file.write_text("# Secret outside\n", encoding="utf-8")
+
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    plugin_dir = source / "plugins" / plugin[3]
+    if kind == "plugins_dir_symlink_outside":
+        real_plugins = outside_dir / "real-plugins"
+        shutil.copytree(ROOT / "plugins" / plugin[3], real_plugins / plugin[3])
+        (source / "plugins").symlink_to(real_plugins, target_is_directory=True)
+        readme_rel = "README.md"
+    elif kind == "plugins_dir_symlink_inside":
+        real_plugins = source / "real-plugins"
+        shutil.copytree(ROOT / "plugins" / plugin[3], real_plugins / plugin[3])
+        (source / "plugins").symlink_to(real_plugins, target_is_directory=True)
+        readme_rel = "README.md"
+    elif kind == "plugin_root_symlink":
+        real_plugin = outside_dir / "real-market-opend"
+        shutil.copytree(ROOT / "plugins" / plugin[3], real_plugin)
+        (source / "plugins").mkdir(parents=True)
+        plugin_dir.symlink_to(real_plugin, target_is_directory=True)
+        readme_rel = "README.md"
+    else:
+        shutil.copytree(ROOT / "plugins" / plugin[3], plugin_dir)
+        if kind == "pyproject_symlink":
+            outside_pyproject = outside_dir / "pyproject.toml"
+            shutil.copy2(plugin_dir / "pyproject.toml", outside_pyproject)
+            (plugin_dir / "pyproject.toml").unlink()
+            (plugin_dir / "pyproject.toml").symlink_to(outside_pyproject)
+            readme_rel = "README.md"
+        elif kind == "leaf_symlink_outside":
+            (plugin_dir / "README.md").unlink()
+            (plugin_dir / "README.md").symlink_to(outside_file)
+            readme_rel = "README.md"
+        elif kind == "leaf_symlink_inside":
+            (plugin_dir / "REAL.md").write_text("# Real inside\n", encoding="utf-8")
+            (plugin_dir / "README.md").unlink()
+            (plugin_dir / "README.md").symlink_to(plugin_dir / "REAL.md")
+            readme_rel = "README.md"
+        elif kind == "dir_symlink_outside":
+            (plugin_dir / "docs").symlink_to(outside_dir, target_is_directory=True)
+            readme_rel = "docs/README.md"
+        elif kind == "dir_symlink_inside":
+            (plugin_dir / "real_docs").mkdir()
+            (plugin_dir / "real_docs" / "README.md").write_text("# Inside\n", encoding="utf-8")
+            (plugin_dir / "docs").symlink_to(plugin_dir / "real_docs", target_is_directory=True)
+            readme_rel = "docs/README.md"
+        else:
+            (plugin_dir / "README.md").write_text("   \n\t  ", encoding="utf-8")
+            readme_rel = "README.md"
+
+    replacement = (
+        f'readme = {{ file = "{readme_rel}", content-type = "text/markdown" }}'
+        if as_table
+        else f'readme = "{readme_rel}"'
+    )
+    pyproject = plugin_dir / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('readme = "README.md"', replacement),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("unsafe readme must fail before build"))
+    with pytest.raises(ValueError):
+        release.build(source=source, output=tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+def test_build_allows_symlinked_source_root_when_plugins_and_readme_are_regular(tmp_path, monkeypatch):
+    real_source = tmp_path / "real-source"
+    real_source.mkdir()
+    (real_source / "VERSION").write_text("1.2.3\n")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    shutil.copytree(ROOT / "plugins" / plugin[3], real_source / "plugins" / plugin[3])
+    source_link = tmp_path / "source-link"
+    source_link.symlink_to(real_source, target_is_directory=True)
+
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+
+    def pip_wheel(argv, **kwargs):
+        package = Path(argv[-1])
+        body = (package / "README.md").read_text(encoding="utf-8")
+        files = wheel_files(plugin[1], plugin[2], "1.2.3")
+        meta_key = next(n for n in files if n.endswith("/METADATA"))
+        files[meta_key] = files[meta_key].rstrip(b"\n") + f"\nDescription-Content-Type: text/markdown\n\n{body}".encode("utf-8")
+        filename = f"{plugin[1].replace('-', '_')}-1.2.3-py3-none-any.whl"
+        write_wheel(Path(argv[6]) / filename, files)
+
+    monkeypatch.setattr(release.subprocess, "run", pip_wheel)
+    catalog = release.build(source=source_link, output=tmp_path / "output")
+    assert len(catalog["plugins"]) == 1
+    assert catalog["plugins"][0]["id"] == "market-opend"
+
+
+@pytest.mark.parametrize("project_form", [
+    "inline_comment",
+    "section_comment",
+    "inline_after_comment_triple_double_quote",
+    "inline_after_comment_triple_single_quote",
+    "section_after_comment_triple_double_quote",
+    "no_project_readme",
+])
+def test_build_readme_staging_only_touches_project_readme_and_preserves_unrelated_tables(
+    tmp_path, monkeypatch, project_form,
+):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    plugin_dir = source / "plugins" / plugin[3]
+    shutil.copytree(ROOT / "plugins" / plugin[3], plugin_dir)
+    pyproject = plugin_dir / "pyproject.toml"
+    base = pyproject.read_text(encoding="utf-8")
+
+    unrelated_prefix = (
+        '[tool.unrelated]\n'
+        'readme = { file = "OTHER.md" } # unrelated inline\n'
+        'note = """\n'
+        '[project.readme]\n'
+        'file = "FAKE.md"\n'
+        'readme = { file = "README.md" }\n'
+        '"""\n\n'
+        '[tool.project.readme]\n'
+        'file = "TOOL_OTHER.md"\n\n'
+    )
+    desc_line = 'description = "OpenD market data capability for options-monitor"'
+    if project_form == "inline_comment":
+        text = unrelated_prefix + base.replace(
+            'readme = "README.md"',
+            '  readme = { file = "README.md" } # docs',
+        )
+    elif project_form == "section_comment":
+        text = (
+            unrelated_prefix
+            + base.replace('readme = "README.md"\n', "")
+            + '\n  [project.readme] # docs\n  file = "README.md" # path\n'
+        )
+    elif project_form == "inline_after_comment_triple_double_quote":
+        text = unrelated_prefix + base.replace(
+            f'{desc_line}\nreadme = "README.md"',
+            f'{desc_line} # 示例 """\nreadme = {{ file = "README.md" }}',
+        )
+    elif project_form == "inline_after_comment_triple_single_quote":
+        text = unrelated_prefix + base.replace(
+            f'{desc_line}\nreadme = "README.md"',
+            f"{desc_line} # 示例 '''\n  readme = {{ file = \"README.md\" }} # docs }}",
+        )
+    elif project_form == "section_after_comment_triple_double_quote":
+        text = (
+            unrelated_prefix
+            + base.replace(
+                f'{desc_line}\nreadme = "README.md"\n',
+                f'{desc_line} # 示例 """\n',
+            )
+            + '\n[project.readme] # docs\nfile = "README.md"\n'
+        )
+    else:
+        text = unrelated_prefix + base.replace('readme = "README.md"\n', "")
+    pyproject.write_text(text, encoding="utf-8")
+
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+
+    def pip_wheel(argv, **kwargs):
+        package = Path(argv[-1])
+        staged = tomllib.loads((package / "pyproject.toml").read_text(encoding="utf-8"))
+        # Unrelated tables and multiline strings must stay completely untouched!
+        assert staged["tool"]["unrelated"]["readme"] == {"file": "OTHER.md"}
+        assert "[project.readme]" in staged["tool"]["unrelated"]["note"]
+        assert 'readme = { file = "README.md" }' in staged["tool"]["unrelated"]["note"]
+        assert staged["tool"]["project"]["readme"] == {"file": "TOOL_OTHER.md"}
+        files = wheel_files(plugin[1], plugin[2], "1.2.3")
+        if project_form == "no_project_readme":
+            assert "readme" not in staged["project"]
+            assert not (package / "README.md").exists()
+        else:
+            assert staged["project"]["readme"] == {"file": "README.md", "content-type": "text/markdown"}
+            body = (package / "README.md").read_text(encoding="utf-8")
+            meta_key = next(n for n in files if n.endswith("/METADATA"))
+            files[meta_key] = files[meta_key].rstrip(b"\n") + f"\nDescription-Content-Type: text/markdown\n\n{body}".encode("utf-8")
+        filename = f"{plugin[1].replace('-', '_')}-1.2.3-py3-none-any.whl"
+        write_wheel(Path(argv[6]) / filename, files)
+
+    monkeypatch.setattr(release.subprocess, "run", pip_wheel)
+    catalog = release.build(source=source, output=tmp_path / "output")
+    assert len(catalog["plugins"]) == 1
+    assert "content-type" not in pyproject.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("bad_readme_toml", [
+    "readme = {}",
+    'readme = { file = "README.txt" }',
+    'readme = { file = "README.md", text = "inline", content-type = "text/markdown" }',
+    'readme = { text = "   ", content-type = "text/markdown" }',
+    'readme = { text = "# Missing content type" }',
+    "readme = 123",
+])
+def test_build_rejects_invalid_readme_table_shapes(tmp_path, monkeypatch, bad_readme_toml):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    plugin_dir = source / "plugins" / plugin[3]
+    shutil.copytree(ROOT / "plugins" / plugin[3], plugin_dir)
+    (plugin_dir / "README.txt").write_text("Plain text\n", encoding="utf-8")
+    pyproject = plugin_dir / "pyproject.toml"
+    pyproject.write_text(
+        pyproject.read_text(encoding="utf-8").replace('readme = "README.md"', bad_readme_toml),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+    monkeypatch.setattr(release.subprocess, "run", lambda *a, **k: pytest.fail("invalid readme must fail before build"))
+    with pytest.raises(ValueError):
+        release.build(source=source, output=tmp_path / "output")
+    assert not (tmp_path / "output").exists()
+
+
+@pytest.mark.parametrize("defect", ["empty_body", "missing_header", "wrong_content_type", "mismatched_body"])
+def test_build_rejects_wheel_with_missing_or_empty_declared_readme(tmp_path, monkeypatch, defect):
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "VERSION").write_text("1.2.3\n")
+    plugin = next(p for p in release.OFFICIAL_PLUGINS if p[0] == "market-opend")
+    shutil.copytree(ROOT / "plugins" / plugin[3], source / "plugins" / plugin[3])
+    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", (plugin,))
+    monkeypatch.setattr(release.subprocess, "check_output", lambda *a, **k: "a" * 40)
+
+    def pip_wheel(argv, **kwargs):
+        files = wheel_files(plugin[1], plugin[2], "1.2.3")
+        meta_key = next(n for n in files if n.endswith("/METADATA"))
+        base = files[meta_key].rstrip(b"\n")
+        if defect == "empty_body":
+            files[meta_key] = base + b"\nDescription-Content-Type: text/markdown\n\n"
+        elif defect == "missing_header":
+            files[meta_key] = base + b"\n\n"
+        elif defect == "wrong_content_type":
+            files[meta_key] = base + b"\nDescription-Content-Type: text/plain\n\n# Something\n"
+        else:
+            files[meta_key] = base + b"\nDescription-Content-Type: text/markdown\n\n# Different body\n"
+        filename = f"{plugin[1].replace('-', '_')}-1.2.3-py3-none-any.whl"
+        write_wheel(Path(argv[6]) / filename, files)
+
+    monkeypatch.setattr(release.subprocess, "run", pip_wheel)
+    with pytest.raises(ValueError):
+        release.build(source=source, output=tmp_path / "output")
+    assert not (tmp_path / "output").exists()
 
 
 @pytest.mark.parametrize("plugin_id", [item[0] for item in release.OFFICIAL_PLUGINS])
