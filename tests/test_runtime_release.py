@@ -1,4 +1,4 @@
-"""Local release rehearsal: universal 13 core assets readback and ready/failed status updates."""
+"""Local release rehearsal: universal core assets readback and ready/failed status updates."""
 import copy
 import hashlib
 import importlib

@@ -301,29 +301,31 @@ def _sample_yaml(close_advice_block: dict | None = None, *, us_override: dict | 
 # 1. Offline catalog compatibility & release-kind contract (no git history dependency)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("combined_retire_group_query", [False, True])
+@pytest.mark.parametrize("legacy_had_group_query", [False, True])
 def test_pre_retirement_catalog_subset_rule_rejects_new_catalog_even_with_allow_additional(
-    tmp_path, combined_retire_group_query, monkeypatch,
+    tmp_path, legacy_had_group_query, monkeypatch,
 ):
-    """Any pre-retirement validator whose OFFICIAL_PLUGINS includes position-advice rejects the new catalog.
+    """Any pre-retirement validator whose OFFICIAL_PLUGINS includes position-advice (or group-query-bot) rejects the new 6-wheel catalog.
 
     Because validate_catalog(..., allow_additional=True) enforces `known <= set(ids)`,
-    both the 7-wheel catalog (position-advice built-in) and the combined 6-wheel catalog
-    (also retiring group-query-bot) fail closed on older controllers.
+    the combined 6-wheel catalog (position-advice built-in + group-query-bot retired)
+    fails closed on both legacy 7-plugin and legacy 8-plugin controllers.
     """
     pub_dir = tmp_path / "new-release-assets"
     catalog = publication(pub_dir, version="1.2.3")
-    if combined_retire_group_query:
-        catalog["plugins"] = [e for e in catalog["plugins"] if e["id"] != "group-query-bot"]
-        assert len(catalog["plugins"]) == len(release.OFFICIAL_PLUGINS) - 1
-    else:
-        assert len(catalog["plugins"]) == len(release.OFFICIAL_PLUGINS)
+    assert len(catalog["plugins"]) == len(release.OFFICIAL_PLUGINS) == 6
     assert "position-advice" not in {e["id"] for e in catalog["plugins"]}
+    assert "group-query-bot" not in {e["id"] for e in catalog["plugins"]}
 
     old_official = (
         *release.OFFICIAL_PLUGINS,
         ("position-advice", "om-position-advice-plugin", "om_position_advice_plugin", "plugins/position-advice"),
     )
+    if legacy_had_group_query:
+        old_official = (
+            *old_official,
+            ("group-query-bot", "om-group-query-bot-plugin", "om_group_query_bot", "plugins/group-query-bot"),
+        )
     monkeypatch.setattr(release, "OFFICIAL_PLUGINS", old_official)
     with pytest.raises(ValueError, match="duplicate or missing official plugin"):
         release.validate_catalog(catalog, om_version="1.2.3", allow_additional=True)
@@ -2036,3 +2038,330 @@ def test_metadata_yaml_preserves_valid_absolute_valid_relative_and_same_target_a
     assert json.loads(us_cfg.read_text(encoding="utf-8"))["close_advice"]["enabled"] is False
     rebuilt_us, _ = resolve_yaml_runtime_config(repo_root=target, market="us", config_path=author_yaml)
     assert rebuilt_us["close_advice"]["enabled"] is False
+
+
+# ---------------------------------------------------------------------------
+# 6. R2 Targeted regressions (single-market profile vs multi-market YAML,
+#    cross-boundary rollback guard, unproven config.assistant.json protection)
+# ---------------------------------------------------------------------------
+
+def test_single_market_profile_with_multi_market_yaml_blocks_preview_and_confirm(
+    transition, monkeypatch,
+):
+    """R2 #2: A single-market profile (us) referencing a shared us+hk YAML must block preview & confirm without writing."""
+    previous, target, current, _ = transition
+    _make_old_external_release(previous)
+    _make_builtin_release(target)
+
+    runtime = current.parent / "runtime"
+    runtime.mkdir()
+    yaml_path = runtime / "config.yaml"
+    doc = _sample_yaml(
+        close_advice_block={"enabled": True},
+        hk_override={"enabled": True},
+    )
+    yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    us_cfg = runtime / "config.us.json"
+    hk_cfg = runtime / "config.hk.json"
+    _write_real_old_generated_configs(
+        yaml_path=yaml_path, us_cfg=us_cfg, hk_cfg=hk_cfg,
+        old_version="1.0.0", old_us_enabled=True, old_hk_enabled=True,
+    )
+    (runtime / "service.profile.json").write_text(json.dumps({
+        "service_provider": "systemd",
+        "markets": ["us"],
+        "config_paths": {"us": str(us_cfg)},
+        "config_authoring": {"source": "yaml", "config_yaml": str(yaml_path), "markets": ["us"]},
+    }))
+
+    yaml_before = yaml_path.read_bytes()
+    us_before = us_cfg.read_bytes()
+    hk_before = hk_cfg.read_bytes()
+    runner = MigrationRuntime(
+        previous,
+        probe_payload={"installed": False, "loadable": False, "dist_version": None, "load_error": None},
+    )
+
+    for confirm in (False, True):
+        res = upgrade.service_upgrade(
+            repo_root=current, runtime_root=runtime, releases_root=target.parent,
+            cache_root=current.parent / "cache", target_version="1.0.1", confirm=confirm,
+            cleanup_after_upgrade=False, run_cmd=runner,
+        )
+        assert not res["ok"] and res["status"] == "position_advice_migration_blocked", res
+        assert "outside managed targets" in str(res.get("error") or "")
+        assert current.resolve() == previous
+        assert yaml_path.read_bytes() == yaml_before
+        assert us_cfg.read_bytes() == us_before
+        assert hk_cfg.read_bytes() == hk_before
+
+    # Counter-check: single-market profile + single-market YAML (declaring ONLY us) succeeds cleanly!
+    single_doc = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "notifications": {"enabled": False},
+        "features": {"close_advice": {"enabled": True}},
+        "markets": {"us": {"accounts": ["lx"], "symbols": ["NVDA"]}},
+    }
+    yaml_path.write_text(yaml.safe_dump(single_doc, sort_keys=False), encoding="utf-8")
+    _write_real_old_generated_configs(
+        yaml_path=yaml_path, us_cfg=us_cfg, old_version="1.0.0", old_us_enabled=True,
+    )
+    ok_preview = upgrade.service_upgrade(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        cache_root=current.parent / "cache", target_version="1.0.1", confirm=False,
+        cleanup_after_upgrade=False, run_cmd=runner,
+    )
+    assert ok_preview["ok"] and ok_preview["status"] == "dry_run", ok_preview
+
+
+@pytest.mark.parametrize("confirm", [False, True])
+def test_rollback_blocks_entering_builtin_v2_from_pre_builtin_and_blocks_current_legacy_group_query(
+    transition, confirm,
+):
+    """R2 #3: service_rollback must block pre-builtin -> builtin_v2 (bypassing migration) and current legacy group-query residue."""
+    from src.application.plugin_runtime import plugin_store
+
+    previous, target, current, _ = transition
+    _make_old_external_release(previous)
+    _make_builtin_release(target)
+    (target / "src/application/bot").mkdir(parents=True, exist_ok=True)
+    (target / "src/application/bot/runtime.py").write_text("# bot\n", encoding="utf-8")
+    (target / "src/application/bot/om_chat.scene.json").write_text("{}\n", encoding="utf-8")
+    (target / ".venv/bin").mkdir(parents=True, exist_ok=True)
+    (target / ".venv/bin/python").symlink_to(sys.executable)
+    runtime = current.parent / "runtime"
+    runtime.mkdir()
+
+    # 1. pre-builtin (previous) -> builtin_v2 (target) via rollback must block!
+    res = upgrade.service_rollback(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        to_version="1.0.1", confirm=confirm, restart_services=False,
+    )
+    assert not res["ok"] and res["status"] == "position_advice_migration_blocked", res
+    assert "om update apply" in str(res.get("error") or "")
+    assert current.resolve() == previous
+
+    # 2. Legacy group-query-bot plugin residue in CURRENT (repo) release blocks rollback even to another builtin release!
+    other_v2 = target.parent / "1.0.2"
+    _write_runtime_target_with_server_deps(other_v2)
+    (other_v2 / "VERSION").write_text("1.0.2\n", encoding="utf-8")
+    _make_builtin_release(other_v2)
+    current.unlink()
+    current.symlink_to(target, target_is_directory=True)
+    gq_dir = plugin_store(target) / "group-query-bot"
+    gq_dir.mkdir(parents=True)
+    res_gq = upgrade.service_rollback(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        to_version="1.0.2", confirm=confirm, restart_services=False,
+    )
+    assert not res_gq["ok"] and res_gq["status"] == "group_query_manual_review_required", res_gq
+    assert current.resolve() == target
+
+
+def test_unproven_config_assistant_json_is_not_overwritten_while_proven_copy_is_refreshed(
+    transition, monkeypatch,
+):
+    """R2 #4: Metadata-less config.assistant.json is preserved untouched; proven YAML-generated copy is refreshed."""
+    previous, target, current, _ = transition
+    _make_old_external_release(previous)
+    _make_builtin_release(target)
+
+    runtime = current.parent / "runtime"
+    runtime.mkdir()
+    yaml_path = runtime / "config.yaml"
+    doc = _sample_yaml(close_advice_block={"enabled": False})
+    doc["bot"] = {
+        "enabled": True,
+        "active_model": "local",
+        "models": {
+            "local": {
+                "provider": "ollama",
+                "model": "fixture-model",
+                "context_window_tokens": 24000,
+                "max_output_tokens": 2048,
+            },
+        },
+    }
+    yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    us_cfg = runtime / "config.us.json"
+    hk_cfg = runtime / "config.hk.json"
+    _write_real_old_generated_configs(
+        yaml_path=yaml_path, us_cfg=us_cfg, hk_cfg=hk_cfg,
+        old_version="1.0.0", old_us_enabled=False, old_hk_enabled=False,
+    )
+    assistant_path = runtime / "config.assistant.json"
+    handwritten = '{"assistant": {"enabled": true, "custom_note": "keep-me"}}\n'
+    assistant_path.write_text(handwritten, encoding="utf-8")
+
+    _, bot_targets = upgrade._discover_no_profile_authoring_targets(
+        previous_dir=previous, runtime_root=runtime, profile={},
+    )
+    assert not any(Path(item["config_path"]).resolve() == assistant_path.resolve() for item in bot_targets)
+
+    _enable_real_config_pipeline(monkeypatch)
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
+    monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
+    monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
+    runner = RealBuildMigrationRuntime(
+        previous,
+        probe_payload={"installed": False, "loadable": False, "dist_version": None, "load_error": None},
+    )
+    applied = upgrade.service_upgrade(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        cache_root=current.parent / "cache", target_version="1.0.1", confirm=True,
+        cleanup_after_upgrade=False, run_cmd=runner,
+    )
+    assert applied["ok"] and current.resolve() == target, applied
+    # Hand-written metadata-less config.assistant.json was NOT overwritten!
+    assert assistant_path.read_text(encoding="utf-8") == handwritten
+
+    # Proven YAML-generated config.assistant.json IS recognized AND actually rebuilt on confirm!
+    from src.application.bot.control.config_loader import load_bot_config
+    from src.application.config_yaml import resolve_yaml_bot_config
+    from src.application.setup.check import _bot_snapshot_matches_expected
+
+    _write_real_old_generated_configs(yaml_path=yaml_path, bot_cfg=assistant_path, old_version="1.0.0")
+    _, bot_targets_proven = upgrade._discover_no_profile_authoring_targets(
+        previous_dir=target, runtime_root=runtime, profile={},
+    )
+    assert any(Path(item["config_path"]).resolve() == assistant_path.resolve() for item in bot_targets_proven)
+    next_target = target.parent / "1.0.2"
+    _write_runtime_target_with_server_deps(next_target)
+    (next_target / "VERSION").write_text("1.0.2\n", encoding="utf-8")
+    _make_builtin_release(next_target)
+    monkeypatch.setattr(upgrade, "service_upgrade_check", lambda **_: {"ok": True, "latest_version": "1.0.2", "release_tag": "v1.0.2"})
+    second = upgrade.service_upgrade(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        cache_root=current.parent / "cache", target_version="1.0.2", confirm=True,
+        cleanup_after_upgrade=False, run_cmd=runner,
+    )
+    assert second["ok"] and current.resolve() == next_target, second
+    shutil.rmtree(runtime / "upgrade_staging")
+    expected_bot2, _ = resolve_yaml_bot_config(repo_root=next_target, config_path=yaml_path)
+    assert "upgrade_staging" not in assistant_path.read_text(encoding="utf-8")
+    _, loaded_asst = load_bot_config(config_path=assistant_path, repo_root=next_target)
+    assert _bot_snapshot_matches_expected(loaded_asst, expected_bot2, include_channels=True) is True
+    assert Path(loaded_asst["_resolved"]["config_yaml_path"]).resolve() == yaml_path.resolve()
+
+
+@pytest.mark.parametrize("counter_case", ["market_schema_and_market", "json_source_format", "market_user_role"])
+def test_bot_or_assistant_copy_with_non_bot_or_non_yaml_counter_evidence_is_protected_while_real_bot_rebuilds(
+    transition, monkeypatch, counter_case,
+):
+    """R3 #4: Counter-evidence in _resolved/_generated blocks overwrite in preview & confirm while valid Bot & legacy Bot copies rebuild."""
+    from src.application.bot.control.config_loader import load_bot_config
+    from src.application.config_yaml import resolve_yaml_bot_config
+    from src.application.setup.check import _bot_snapshot_matches_expected
+
+    previous, target, current, _ = transition
+    _make_old_external_release(previous)
+    _make_builtin_release(target)
+
+    runtime = current.parent / "runtime"
+    runtime.mkdir()
+    yaml_path = runtime / "config.yaml"
+    doc = _sample_yaml(close_advice_block={"enabled": False})
+    doc["bot"] = {
+        "enabled": True,
+        "active_model": "local",
+        "models": {
+            "local": {
+                "provider": "ollama",
+                "model": "fixture-model",
+                "context_window_tokens": 24000,
+                "max_output_tokens": 2048,
+            },
+        },
+    }
+    yaml_path.write_text(yaml.safe_dump(doc, sort_keys=False), encoding="utf-8")
+    us_cfg = runtime / "config.us.json"
+    hk_cfg = runtime / "config.hk.json"
+    canonical_bot = runtime / "resolved" / "config.bot.json"
+    _write_real_old_generated_configs(
+        yaml_path=yaml_path, us_cfg=us_cfg, hk_cfg=hk_cfg, bot_cfg=canonical_bot,
+        old_version="1.0.0", old_us_enabled=False, old_hk_enabled=False,
+    )
+
+    # Plant a config.assistant.json carrying explicit non-Bot / non-YAML counter-evidence
+    assistant_path = runtime / "config.assistant.json"
+    if counter_case == "market_schema_and_market":
+        payload = {
+            "assistant": {"enabled": True},
+            "_resolved": {
+                "source_format": "yaml",
+                "config_yaml_path": str(yaml_path),
+                "runtime_schema": "config-json-v1",
+                "market": "us",
+            },
+        }
+    elif counter_case == "json_source_format":
+        other_yaml = current.parent / "other.yaml"
+        other_yaml.write_text("markets: {}\n", encoding="utf-8")
+        payload = {
+            "assistant": {"enabled": True},
+            "_resolved": {
+                "source_format": "json",
+                "config_yaml_path": str(other_yaml),
+            },
+        }
+    else:
+        payload = {
+            "assistant": {"enabled": True},
+            "_generated": {
+                "source_format": "yaml",
+                "sources": [{"role": "market_user", "path": str(yaml_path)}],
+            },
+        }
+    original_assistant = json.dumps(payload, indent=2) + "\n"
+    assistant_path.write_text(original_assistant, encoding="utf-8")
+
+    # Also plant a genuine legacy YAML Bot copy at config.bot.json WITHOUT modern runtime_schema field!
+    legacy_bot = runtime / "config.bot.json"
+    _write_real_old_generated_configs(yaml_path=yaml_path, bot_cfg=legacy_bot, old_version="1.0.0")
+    legacy_data = json.loads(legacy_bot.read_text(encoding="utf-8"))
+    legacy_data.get("_resolved", {}).pop("runtime_schema", None)
+    legacy_bot.write_text(json.dumps(legacy_data, indent=2) + "\n", encoding="utf-8")
+
+    _, bot_targets = upgrade._discover_no_profile_authoring_targets(
+        previous_dir=previous, runtime_root=runtime, profile={},
+    )
+    targeted_paths = {Path(item["config_path"]).resolve() for item in bot_targets}
+    assert assistant_path.resolve() not in targeted_paths
+    assert canonical_bot.resolve() in targeted_paths
+    assert legacy_bot.resolve() in targeted_paths
+
+    _enable_real_config_pipeline(monkeypatch)
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
+    monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
+    monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
+    runner = RealBuildMigrationRuntime(
+        previous,
+        probe_payload={"installed": False, "loadable": False, "dist_version": None, "load_error": None},
+    )
+
+    # Preview protects all files
+    preview = upgrade.service_upgrade(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        cache_root=current.parent / "cache", target_version="1.0.1", confirm=False,
+        cleanup_after_upgrade=False, run_cmd=runner,
+    )
+    assert preview["ok"] and preview["status"] == "dry_run", preview
+    assert assistant_path.read_text(encoding="utf-8") == original_assistant
+
+    # Confirm preserves counter-evidence assistant file byte-for-byte AND actually rebuilds canonical + legacy Bot copies!
+    applied = upgrade.service_upgrade(
+        repo_root=current, runtime_root=runtime, releases_root=target.parent,
+        cache_root=current.parent / "cache", target_version="1.0.1", confirm=True,
+        cleanup_after_upgrade=False, run_cmd=runner,
+    )
+    assert applied["ok"] and current.resolve() == target, applied
+    assert assistant_path.read_text(encoding="utf-8") == original_assistant
+    shutil.rmtree(runtime / "upgrade_staging")
+    expected_bot, _ = resolve_yaml_bot_config(repo_root=target, config_path=yaml_path)
+    for bp in (canonical_bot, legacy_bot):
+        assert "upgrade_staging" not in bp.read_text(encoding="utf-8")
+        _, loaded = load_bot_config(config_path=bp, repo_root=target)
+        assert _bot_snapshot_matches_expected(loaded, expected_bot, include_channels=True) is True
+        assert Path(loaded["_resolved"]["config_yaml_path"]).resolve() == yaml_path.resolve()

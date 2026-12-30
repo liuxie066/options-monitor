@@ -428,7 +428,7 @@ git branch -d <exact-local-branch>
 所要求的资产必须均为 `state=uploaded` 且 `size>0`；GitHub 自动生成的源码下载链接不算上传资产。
 这是发布资格 metadata 检查，不验证资产内容、digest 或其与现有 Git archive 的对应关系；源码物化仍走原有镜像归档流程。
 
-**首次从 Stage 3 之前版本跨入 Stage 3+ 版本的迁移说明**：已发布的旧控制器内部仍硬编码校验 `om-agent` 与 `om-agent-spec.json`，无法直接由旧实例自身的 `om update apply` 或旧自动升级 timer 原地跨界。首次跨界必须复用下文“新升级控制器首次迁移”约定：将已核验的新版放入独立目录，以新控制器执行 `./om update apply --repo-root <current-symlink> --runtime-root <runtime-root> --target-version <version>`（先预览再 `--confirm`）。受管实例跨界后，待确认无需回滚到旧版本再由操作者手动清理 `$HOME/.local/bin/om-agent`。
+**首次从 Stage 3 之前版本跨入 Stage 3+ 版本的迁移说明**：已发布的旧控制器内部仍硬编码校验 `om-agent` 与 `om-agent-spec.json`，无法直接由旧实例自身的 `om update apply` 或旧自动升级 timer 原地跨界。首次跨界必须复用下文“新升级控制器首次迁移”约定：将已核验的新版放入独立目录，先 `cd` 到该新版目录再执行 `./om update apply --repo-root <abs-current-symlink> --runtime-root <abs-runtime-root> --target-version <version>`（先预览再 `--confirm`）。受管实例跨界后，待确认无需回滚到旧版本再由操作者手动清理 `$HOME/.local/bin/om-agent`。
 
 源码安装的自动检查仍选择最高 SemVer Git tag；最高 tag 只有标签、为 draft 或资产未上传完整时，检查失败，
 不会自动回退到旧版本。可显式指定另一个合格版本；确认执行时在锁内重新验证，即使目标目录已存在也不能绕过。
@@ -445,7 +445,7 @@ GitHub 来源取自当前 checkout remote；已有升级镜像时以镜像对应
 
 运行包分支从已安装 `om.runtime.json` 绑定仓库和平台，使用 GitHub 稳定 Release 查询及精确命名运行包，不走 Git 镜像或依赖安装。下载验证 HTTPS 和 digest/摘要，解包后验证清单身份及完整文件摘要，并用私有解释器自检；声明运行包但损坏时不得回退系统 Python。现有目标也不能跳过验证；bundle→bundle、source→原源码路径，不隐式切换类型。缺资产、校验失败或不支持平台时失败关闭升级入口。
 
-受管插件在切换前由**当前版本**的进程迁移到目标版本，所以旧进程必须能接受目标版本的官方插件目录。含此兼容（允许目录新增当前版本不认识的官方插件）的第一个版本不得同时新增官方插件，否则更早的已安装版本仍会被阻断；仍在更早版本且装有受管插件的主机，在目标版本已物化（例如一次失败尝试留下的 `releases/<版本>` 目录）后，用该目录自带的 `om plugins install <插件> --confirm` 把全部当前受管插件预装到目标版本，再重跑升级。该兼容只容忍新增：退役或改名官方插件仍会阻断更早版本的升级，需要单独的迁移路径。
+受管插件在切换前由**当前版本**的进程迁移到目标版本，所以旧进程必须能接受目标版本的官方插件目录。含此兼容（允许目录新增当前版本不认识的官方插件）的第一个版本不得同时新增官方插件，否则更早的已安装版本仍会被阻断；仍在更早版本且装有受管插件的主机，在目标版本已物化（例如一次失败尝试留下的 `releases/<版本>` 目录）后，用该目录自带的 `om plugins install <插件> --confirm` 把全部当前受管插件预装到目标版本，再重跑升级。该兼容只容忍新增：内置化或退役官方插件（例如内置 `position-advice` 并退役 `group-query-bot`，使外置 wheel 目录收敛为 6 个官方外置插件）仍会阻断更早版本控制器直接校验目标目录，跨界升级须由目标版本控制器（如 `scripts/om_root_upgrade.py` 调用目标 release 的 `om update apply`）驱动；若旧实例存在遗留 `group-query-bot` 部署或插件目录残留，升级前将按 `group_query_manual_review_required` fail-closed 阻断并要求人工复核。
 
 推荐部署布局：
 
@@ -642,9 +642,9 @@ pip 路径在共享虚拟环境缓存未命中时，先用 `pip wheel` 按目标
 
 - **旧升级器与自动升级 timer 边界（技术前挡）**：
   - `src/application/plugin_runtime.py` 将静态插件清单升级为带版本的 `PLUGIN_CATALOG = {"schema_version": 2, "plugins": ...}`，运行时仍通过单一来源暴露 `PLUGINS = PLUGIN_CATALOG["plugins"]`。
-  - 既有带 Provider 检查的历史发布版本在切换 `current` 前均调用旧 `_provider_catalog_supported(target_dir)`（强制 AST 字面量 `PLUGINS`）或旧 `plugin_release.validate_catalog(..., allow_additional=True)`（强制旧插件 ID 为目标子集）；因新目标使用 v2 `PLUGIN_CATALOG` 且不再发布 `position-advice` wheel（当前树仅内置 `position-advice`，若组合退役 `group-query-bot` 亦不再发布其 wheel），所有历史旧控制器（含旧自动升级 timer、手工、bot/root 控制器）都会在**切换 `current` 之前**安全拒绝，保持旧 `current`、旧配置、旧插件与旧环境可用。更早无 Provider 检查的历史版本（如 `v4.6.8`）也会在切换前因已退役的 `./om-agent spec` 缺失而失败。这在技术上阻止了“旧控制器无受管插件且未装旧 `position-advice`、仅因旧静态 JSON 或显式 `enabled: true` YAML 直升后意外激活内置平仓建议”的绕过路径。
+  - 既有带 Provider 检查的历史发布版本在切换 `current` 前均调用旧 `_provider_catalog_supported(target_dir)`（强制 AST 字面量 `PLUGINS`）或旧 `plugin_release.validate_catalog(..., allow_additional=True)`（强制旧插件 ID 为目标子集）；因新目标使用 v2 `PLUGIN_CATALOG` 且不再发布 `position-advice` 与已退役 `group-query-bot` 的独立 wheel（外置目录收敛为 6 个官方外置插件），所有历史旧控制器（含旧自动升级 timer、手工、bot/root 控制器）都会在**切换 `current` 之前**安全拒绝，保持旧 `current`、旧配置、旧插件与旧环境可用。更早无 Provider 检查的历史版本（如 `v4.6.8`）也会在切换前因已退役的 `./om-agent spec` 缺失而失败。这在技术上阻止了“旧控制器无受管插件且未装旧 `position-advice`、仅因旧静态 JSON 或显式 `enabled: true` YAML 直升后意外激活内置平仓建议”的绕过路径。
   - 本变更不修改已发布旧版本，也不发过渡版或兼容 wheel；首次迁移**不得**依赖旧自动升级 timer，须按下文新控制器约定驱动。
-- **新控制器预览与迁移判定**：`om update apply`（默认预览，无任何写盘副作用）统一兼容解析 v1 旧字面量 `PLUGINS` 与 v2 `PLUGIN_CATALOG`（未知 `schema_version` 或损坏格式 fail closed），并按旧 release 类型（更早内置版 / 外置插件版 / 已内置版）、旧实例受管 receipt / `.om-source-plugins` / 旧解释器隔离真实加载探测，以及逐市场（`us`/`hk`）有效运行配置与 YAML 作者归属（支持有 profile、无 profile 下的 `runtime/config.yaml` 或快照 `_resolved`/`_generated` 指向的自定义 YAML 路径，以及纯裸 JSON）进行判定：
+- **新控制器预览与迁移判定**：`om update apply`（默认预览，不切换 `current`、不修改业务配置，仅按既有协议记录预览状态）统一兼容解析 v1 旧字面量 `PLUGINS` 与 v2 `PLUGIN_CATALOG`（未知 `schema_version` 或损坏格式 fail closed），并按旧 release 类型（更早内置版 / 外置插件版 / 已内置版）、旧实例受管 receipt / `.om-source-plugins` / 旧解释器隔离真实加载探测，以及逐市场（`us`/`hk`）有效运行配置与 YAML 作者归属（支持有 profile、无 profile 下的 `runtime/config.yaml` 或快照 `_resolved`/`_generated` 指向的自定义 YAML 路径，以及纯裸 JSON）进行判定：
   - 仅当旧实例 `position-advice` 真实可用（或更早内置版）、该市场旧有效运行配置 `close_advice.enabled=true` 且作者 YAML 未显式设为 `false` 时，迁移后延续启用；
   - 若旧实例未安装、不兼容/加载失败，或该市场旧快照/作者 YAML 显式关闭（含旧快照仍为 `true` 但作者 YAML 已显式设为 `false` 的场景，包括市场级覆盖），则迁移后保持关闭；迁移按“仅存在显式 `enabled` 键才算市场覆盖（忽略仅有 `policy_version` 等策略字段）”尽量通过根配置收敛，避免创建多余市场覆盖，并在 `upgrade_staging` 中暂存迁移后的 `config.yaml`、市场运行配置及 Bot 配置，通过正式元数据回填同步更新 `_generated` 与 `_resolved`（移除 staging 后仍定位正式 YAML）、保留原文件权限（私有 staging/backup `0600`/`0700`，提交与回滚均保持原权限）并原子提交（含最终 `committed` manifest 写盘失败自动回滚 `current` 与全部配置）；无 profile 的 YAML 归属部署即使开关未变化及后续重复升级亦统一重编，保证默认值 SHA、版本与新鲜度通过；
   - 若旧 receipt 损坏、旧解释器缺失/探测失败、快照市场身份错位（`check_runtime_config_identity` 失败）、`config.yaml` 或有效运行配置缺失/损坏、作者归属未知或冲突、`close_advice` 显式为 `null` 或 `close_advice.enabled` 非布尔值，预览与确认均 fail closed 阻断，不猜测状态。
@@ -697,8 +697,8 @@ Provider 首次迁移由下述新控制器驱动：旧固定目录尚无 `market
 首次进入包含本修复的版本时，须由**含修复的新升级控制器**驱动旧实例。旧 release 的
 `om update apply`（含自动升级 timer）仍执行旧代码，不会提前加载目标 release 的本段逻辑；
 直接用它升级不能保证 PM、Longbridge、Position Advice 或消息渠道保留。发布后的迁移须先将已核验的新 release 源码
-放入独立目录，以依赖兼容的 Python 环境运行其中的 `om update apply`，显式传入旧实例的
-`--repo-root <current-symlink>`、`--runtime-root <runtime-root>` 和目标版本，先预览再确认。
+放入独立目录，先 `cd` 到该独立新版目录再以依赖兼容的 Python 环境运行 `./om update apply`，显式传入旧实例的绝对路径
+`--repo-root <abs-current-symlink>`（保留软链）、`--runtime-root <abs-runtime-root>` 和目标版本，先预览再确认（勿从含旧 `src/` 的工作目录直接调用绝对路径新版 `om`）。
 该控制器会从旧实例环境读取安装状态，并从旧有效配置识别内置 PM/Position Advice；不要先切换 `current`
 或先删除旧环境。本变更未回写已发布版本的升级器，也未验证旧自动升级链路的首次迁移。
 飞书托管 SDK 的跨版本复用也由新控制器执行：目标解释器无 SDK 时，复制上一 release 的已验证依赖到目标插件独立目录，再用目标解释器校验；可复用时不重新下载 SDK。首次进入含此逻辑的版本同样需要新控制器，后续升级自动沿用。

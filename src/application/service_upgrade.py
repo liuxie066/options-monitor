@@ -3003,12 +3003,24 @@ def _validate_rollback_pip_providers(
                   cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30)
 
 
+def _has_legacy_group_query_plugin_install(release_dir: Path) -> bool:
+    for root in (plugin_store(release_dir), source_plugin_store(release_dir)):
+        candidate = root / "group-query-bot"
+        if candidate.exists() or candidate.is_symlink():
+            return True
+    return False
+
+
 def _managed_plugin_selection(release_dir: Path) -> list[str]:
+    if _has_legacy_group_query_plugin_install(release_dir):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
     selected = []
     catalog_ids = external_plugin_ids(repo_root=release_dir) or tuple(
         key for key in PLUGINS if not is_builtin_plugin(key)
     )
     for plugin_id in catalog_ids:
+        if plugin_id == "group-query-bot":
+            continue
         try:
             if read_managed_plugin(release_dir, plugin_id) is not None:
                 selected.append(plugin_id)
@@ -3422,6 +3434,27 @@ def _snapshot_declared_yaml_path(
     return True, next(iter(resolved_paths))
 
 
+def _bot_snapshot_counter_evidence(cfg: dict[str, Any]) -> bool:
+    """Return True when _resolved/_generated carries explicit non-Bot, non-YAML, or market-identity counter-evidence."""
+    resolved = cfg.get("_resolved") if isinstance(cfg.get("_resolved"), dict) else {}
+    generated = cfg.get(GENERATED_KEY) if isinstance(cfg.get(GENERATED_KEY), dict) else {}
+    for meta in (resolved, generated):
+        fmt = str(meta.get("source_format") or "").strip().lower()
+        if fmt and fmt != "yaml":
+            return True
+        if str(meta.get("market") or "").strip():
+            return True
+        schema = str(meta.get("runtime_schema") or "").strip().lower()
+        if schema and not schema.startswith("bot-config-"):
+            return True
+    sources = generated.get("sources")
+    if isinstance(sources, list):
+        for entry in sources:
+            if isinstance(entry, dict) and str(entry.get("role") or "").strip() == "market_user":
+                return True
+    return False
+
+
 def _discover_no_profile_authoring_targets(
     *,
     previous_dir: Path,
@@ -3572,6 +3605,8 @@ def _discover_no_profile_authoring_targets(
                     f"cannot determine Bot config ownership: {bot_path} must be a JSON object",
                     status="position_advice_migration_blocked",
                 )
+            if _bot_snapshot_counter_evidence(bot_cfg):
+                continue
             try:
                 claims_yaml, bot_yaml = _snapshot_declared_yaml_path(
                     bot_cfg, previous_dir=previous_dir, runtime_root=runtime_root, bot=True,
@@ -3594,7 +3629,11 @@ def _discover_no_profile_authoring_targets(
                         "config_yaml": str(bot_yaml),
                     }
                 )
-            elif default_yaml.exists() and default_yaml.resolve() in known_yamls:
+            elif (
+                bot_path.name != "config.assistant.json"
+                and default_yaml.exists()
+                and default_yaml.resolve() in known_yamls
+            ):
                 bot_targets.append(
                     {
                         "config_path": str(bot_path),
@@ -3810,8 +3849,27 @@ def _plan_position_advice_migration(
             try:
                 doc = load_yaml_config_file(yaml_path)
                 loaded_yaml_docs[yaml_path_str] = doc
+                markets_section = doc.get("markets")
+                declared_markets = (
+                    {
+                        str(k).strip().lower()
+                        for k in markets_section
+                        if str(k).strip().lower() in {"us", "hk"}
+                    }
+                    if isinstance(markets_section, dict)
+                    else set()
+                )
+                uncovered_markets = sorted(declared_markets - set(group_markets))
+                if uncovered_markets:
+                    raise ServiceTransitionError(
+                        f"cannot safely migrate Position Advice for {yaml_path}: YAML declares markets "
+                        f"{', '.join(uncovered_markets)} outside managed targets ({', '.join(sorted(set(group_markets)))})",
+                        status="position_advice_migration_blocked",
+                    )
                 for market in sorted(set(group_markets)):
                     yaml_explicit_by_market[market] = _yaml_explicit_close_advice_enabled(doc, market)
+            except ServiceTransitionError:
+                raise
             except Exception as exc:
                 raise ServiceTransitionError(
                     f"cannot determine Position Advice migration: unreadable authoring YAML {yaml_path}: {exc}",
@@ -5714,9 +5772,26 @@ def service_rollback(
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
         previous_profile = _load_service_profile(runtime)
-        if has_group_query_deployment(previous_profile):
+        if has_group_query_deployment(previous_profile) or _has_legacy_group_query_plugin_install(repo):
             return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "rollback",
                     "confirmed": bool(confirm), "changed": False, "operations": []}
+        if (
+            _position_advice_release_kind(target_dir) == "builtin_v2"
+            and _position_advice_release_kind(repo) != "builtin_v2"
+        ):
+            return {
+                **status_base,
+                "ok": False,
+                "status": "position_advice_migration_blocked",
+                "changed": False,
+                "target_dir": str(target_dir),
+                "error": (
+                    "cannot use update rollback to enter a built-in position-advice release from a pre-builtin release; "
+                    "use om update apply to run the required first-time migration"
+                ),
+                "remediation": ["Run om update apply (preview first, then --confirm) to migrate into the built-in release."],
+                "operations": operations,
+            }
         preserved_activation_states: dict[str, dict[str, str]] = {}
         if not confirm:
             try:

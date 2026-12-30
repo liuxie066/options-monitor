@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1737 (`src`: 697, `domain`: 133, `scripts`: 39, `tests`: 868)
-- Internal import edges: 16509 total, 5351 production/script edges excluding tests
+- Python files scanned: 1723 (`src`: 696, `domain`: 133, `scripts`: 39, `tests`: 855)
+- Internal import edges: 16462 total, 5343 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -39,7 +39,7 @@ flowchart LR
   domain_services -->|2| storage
   infrastructure -->|48| application
   infrastructure -->|11| domain
-  interfaces -->|297| application
+  interfaces -->|295| application
   interfaces -->|16| domain
   interfaces -->|5| infrastructure
   scripts -->|128| application
@@ -50,11 +50,11 @@ flowchart LR
   scripts -->|2| tests
   src -->|1| application
   storage -->|1| domain
-  tests -->|8169| application
-  tests -->|1076| domain
+  tests -->|8142| application
+  tests -->|1073| domain
   tests -->|2| domain_services
-  tests -->|610| infrastructure
-  tests -->|721| interfaces
+  tests -->|602| infrastructure
+  tests -->|719| interfaces
   tests -->|101| scripts
   tests -->|81| storage
 ```
@@ -64,7 +64,7 @@ flowchart LR
 | from | to | imports |
 |---|---|---|
 | application | domain | 955 |
-| interfaces | application | 297 |
+| interfaces | application | 295 |
 | application | infrastructure | 252 |
 | scripts | application | 128 |
 | application | storage | 68 |
@@ -87,10 +87,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8169 |
-| tests | domain | 1076 |
-| tests | interfaces | 721 |
-| tests | infrastructure | 610 |
+| tests | application | 8142 |
+| tests | domain | 1073 |
+| tests | interfaces | 719 |
+| tests | infrastructure | 602 |
 | tests | scripts | 101 |
 | tests | storage | 81 |
 | tests | domain_services | 2 |
@@ -102,7 +102,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | from | to | imports |
 |---|---|---|
 | src.application | domain.domain | 497 |
-| src.interfaces | src.application | 252 |
+| src.interfaces | src.application | 250 |
 | src.application.ledger | domain.domain | 204 |
 | src.application | src.infrastructure | 187 |
 | scripts | src.application | 100 |
@@ -187,7 +187,7 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 
 | module | incoming imports |
 |---|---|
-| src.application.agent_tool_contracts | 166 |
+| src.application.agent_tool_contracts | 165 |
 | domain.domain.symbol_identity | 120 |
 | src.application.ledger.api | 115 |
 | src.application.payload_helpers | 100 |
@@ -198,9 +198,9 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.application.runtime_paths | 70 |
 | domain.domain.decision_state_fingerprint | 65 |
 | src.infrastructure.io_utils | 59 |
-| src.interfaces.cli.command_spec | 58 |
+| src.interfaces.cli.command_spec | 57 |
 | domain.domain.ledger.position_fields | 56 |
-| src.application.plugin_runtime | 55 |
+| src.application.plugin_runtime | 54 |
 | domain.domain.trade_execution | 50 |
 
 ### Highest Fan-Out Production Modules

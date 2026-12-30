@@ -98,7 +98,6 @@
 - [Inbound Control](INBOUND_CONTROL.md)：确定性 Control、pending operation 和 channel 安全。
 - [Bot PRD](BOT_PRD.md)：Bot产品合同及项目内通用只读助理需求。
 - [Bot / Python runtime / Scene v7](BOT_DESIGN.md)：策略、报错与过滤原因问答，个人记忆、上下文和只读工具合同；历史 Bot 数据保留与 Host schema 迁移边界。
-- [群查询bot 设计方案](GROUP_QUERY_BOT_DESIGN.md)：可选插件、新飞书机器人、自然语言与独立模型 Key，以及由 API 服务端控制的无账户行情和场景分析权限；S1–S3 本地实现与离线审查进行中，真实个人群接入、模型/行情联调和部署待验证。
 - [维护入口](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)：规范、源码、检查与运行手册的按需导航。
 - [Session Summary](SESSION_SUMMARY.md)：仅在显式 handoff 时使用的模板。
 
@@ -127,6 +126,7 @@
 - [一次性对象诊断退役](TRADE_INTAKE_OWNER_DIAGNOSTIC.md)：移除临时采集器后的证据与运维边界。
 
 - [AI Decision Advice retirement](AI_DECISION_ADVICE_DESIGN.md)：已退役能力和残留兼容边界。
+- [群查询bot 设计方案（已退役）](GROUP_QUERY_BOT_DESIGN.md)：历史设计档案；插件、CLI、专属密钥与无账户场景钩子已从当前源码退役，保留必要旧版部署与插件残留 fail-closed 防护。
 这些文件保留用于解释历史决策，不逐段更新成当前实现。
 
 ## 开发流程

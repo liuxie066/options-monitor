@@ -458,9 +458,9 @@ def summarize(evidence: dict, baseline: dict) -> dict:
         baseline_matches = True
         before = _plugins(baseline["plugins"], baseline["canonical_plugins"])
         after = _plugins(evidence["plugins"], evidence["canonical_plugins"])
-        external_after = {row["id"] for row in after if row.get("source") != "builtin"}
-        selected = lambda rows: {row["id"] for row in rows if row["installed"] and row["id"] in external_after}
-        managed = lambda rows: {row["id"] for row in rows if row["source"] == "managed" and row["id"] in external_after}
+        builtin_after = {row["id"] for row in after if row.get("source") == "builtin"}
+        selected = lambda rows: {row["id"] for row in rows if row["installed"] and row["id"] not in builtin_after}
+        managed = lambda rows: {row["id"] for row in rows if row["source"] == "managed" and row["id"] not in builtin_after}
         builtin_ready = all(
             row["installed"] is True and row["compatible"] is True
             for row in after if row.get("source") == "builtin"

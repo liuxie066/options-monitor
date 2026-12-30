@@ -1104,26 +1104,17 @@ def test_t19_linus_3_outbox_conflict_legacy_backfill_and_unknown_1h_ttl(
 
 
 # ---------------------------------------------------------------------------
-# Linus 0c cross-module import compatibility
+# Shared bot model_config / runtime transport exports remain available
 # ---------------------------------------------------------------------------
 
 
-def test_linus_0c_group_query_bot_cross_module_imports_remain_compatible() -> None:
+def test_bot_model_config_and_runtime_transport_exports_remain_compatible() -> None:
     from src.application.bot.model_config import ModelSettings
     from src.application.bot.runtime import request_model, token_estimate
 
     assert callable(request_model)
     assert callable(token_estimate)
     assert hasattr(ModelSettings, "from_config")
-
-    # Verify the independent 0c plugin modules still import cleanly when mounted.
-    spec = importlib.util.find_spec("om_group_query_bot")
-    if spec is not None:
-        agent_mod = importlib.import_module("om_group_query_bot.agent")
-        config_mod = importlib.import_module("om_group_query_bot.config")
-        assert agent_mod.request_model is request_model
-        assert agent_mod.token_estimate is token_estimate
-        assert config_mod.ModelSettings is ModelSettings
 
 
 # ---------------------------------------------------------------------------

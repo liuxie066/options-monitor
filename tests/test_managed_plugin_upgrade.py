@@ -351,13 +351,106 @@ def test_upgrade_tolerates_target_catalog_that_adds_an_unknown_official_plugin(m
     # The shipped controller knows one fewer official plugin than the target
     # catalog; that older code must not block the managed-plugin migration.
     monkeypatch.setattr(release, "OFFICIAL_PLUGINS",
-                        tuple(item for item in release.OFFICIAL_PLUGINS if item[0] != "group-query-bot"))
+                        tuple(item for item in release.OFFICIAL_PLUGINS if item[0] != "wechat"))
     result = ctx.run()
     assert result["ok"], result
     assert ctx.current.resolve() == ctx.target
     assert read_managed_plugin(ctx.target, "market-opend")["om_version"] == "1.0.1"
     wheels = [url for url in ctx.requests if url.endswith(".whl")]
     assert len(wheels) == 1 and "om_market_opend_plugin" in wheels[0]
+
+
+def test_new_controller_migrates_legacy_eight_plugin_instance_across_catalog_shrink_while_old_controller_blocks(
+    managed_transition, monkeypatch,
+):
+    """8->6 external wheel shrink (position-advice built-in + group-query-bot retired) blocks old
+    controllers before switch, while the new controller previews cleanly and preserves retained plugins.
+    """
+    ctx = managed_transition
+    ctx.install("feishu")
+    # Model an authentic pre-retirement v1 8-plugin previous release whose managed selection
+    # contains only retained plugins (market-opend + feishu), never group-query-bot.
+    legacy_runtime = ctx.previous / "src/application/plugin_runtime.py"
+    original_runtime = legacy_runtime.read_text(encoding="utf-8")
+    start_marker = "PLUGIN_CATALOG_SCHEMA_VERSION = 2\n"
+    end_marker = 'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+    assert start_marker in original_runtime and end_marker in original_runtime
+    legacy_catalog_text = (
+        "PLUGINS = {\n"
+        '    "pm": {"distribution": "om-pm-plugin", "module": "om_pm_plugin", "source": "portfolio-management"},\n'
+        '    "position-advice": {"distribution": "om-position-advice-plugin", "module": "om_position_advice_plugin", "source": "position-advice"},\n'
+        '    "feishu": {"distribution": "om-feishu-channel-plugin", "module": "om_feishu_channel", "source": "feishu-channel"},\n'
+        '    "wechat": {"distribution": "om-wechat-channel-plugin", "module": "om_wechat_channel", "source": "wechat-channel"},\n'
+        '    "group-query-bot": {"distribution": "om-group-query-bot-plugin", "module": "om_group_query_bot", "source": "group-query-bot"},\n'
+        '    "market-opend": {"distribution": "om-market-opend-plugin", "module": "om_market_opend", "source": "market-opend", "kind": "market"},\n'
+        '    "broker-futu": {"distribution": "om-broker-futu-plugin", "module": "om_broker_futu", "source": "broker-futu"},\n'
+        '    "broker-longbridge": {"distribution": "om-broker-longbridge-plugin", "module": "om_broker_longbridge", "source": "broker-longbridge"},\n'
+        "}\n"
+    )
+    patched_runtime = (
+        original_runtime[: original_runtime.index(start_marker)]
+        + legacy_catalog_text
+        + original_runtime[original_runtime.index(end_marker) + len(end_marker) :]
+    )
+    legacy_runtime.write_text(patched_runtime, encoding="utf-8")
+    ctx.config.write_text(json.dumps({
+        "market": "us",
+        "portfolio_management": {"enabled": False},
+        "close_advice": {"enabled": False},
+    }))
+    if ctx.bundled:
+        manifest_path = ctx.previous / runtime_bundle.MANIFEST
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["src/application/plugin_runtime.py"] = runtime_bundle.sha256(legacy_runtime)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    target_catalog = json.loads(
+        next(data for url, data in ctx.downloads.items() if url.endswith("/v1.0.1/om-plugins.json")).decode("utf-8")
+    )
+    assert len(target_catalog["plugins"]) == 6
+
+    # 1. Old 8-plugin controller boundary: allow_additional=True still rejects missing known plugins.
+    old_official = release.OFFICIAL_PLUGINS + (
+        ("position-advice", "om-position-advice-plugin", "om_position_advice_plugin", "position-advice"),
+        ("group-query-bot", "om-group-query-bot-plugin", "om_group_query_bot", "group-query-bot"),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(release, "OFFICIAL_PLUGINS", old_official)
+        with pytest.raises(ValueError, match="duplicate or missing official plugin"):
+            release.validate_catalog(target_catalog, om_version="1.0.1", allow_additional=True)
+        blocked = ctx.run(confirm=True)
+        assert not blocked["ok"] and not blocked["symlink_switched"] and not blocked["changed"]
+        assert "duplicate or missing official plugin" in str(blocked.get("error") or "")
+        assert ctx.current.resolve() == ctx.previous
+        assert "switch" not in ctx.events
+        assert read_managed_plugin(ctx.target, "market-opend") is None
+        assert read_managed_plugin(ctx.target, "feishu") is None
+
+    # 2. New controller migration path: dry-run preview does not switch or mutate target.
+    ctx.events.clear()
+    ctx.requests.clear()
+    ctx.staged_commands.clear()
+    ctx.validation_commands.clear()
+    preview = ctx.run(confirm=False)
+    assert preview["ok"] and preview["status"] == "dry_run" and preview["changed"] is False
+    assert ctx.current.resolve() == ctx.previous
+    assert ctx.events == []
+    assert read_managed_plugin(ctx.target, "market-opend") is None
+    assert read_managed_plugin(ctx.target, "feishu") is None
+
+    # 3. Confirmed apply preserves retained managed plugins, validates them, and switches current.
+    applied = ctx.run(confirm=True)
+    assert applied["ok"], applied
+    assert ctx.current.resolve() == ctx.target
+    for plugin_id in ("market-opend", "feishu"):
+        receipt = read_managed_plugin(ctx.target, plugin_id)
+        assert receipt is not None and receipt["om_version"] == receipt["version"] == "1.0.1"
+    for plugin_id in set(PLUGINS) - {"market-opend", "feishu"}:
+        assert read_managed_plugin(ctx.target, plugin_id) is None
+    assert not (plugin_store(ctx.target) / "group-query-bot").exists()
+    assert not (plugin_store(ctx.target) / "position-advice").exists()
+    assert len(ctx.staged_commands) == 2 and ctx.validation_commands
+    assert ctx.events.index("managed_staged_validate") < ctx.events.index("managed_validate") < ctx.events.index("switch")
 
 
 @pytest.mark.parametrize("plugin_id", ["feishu", "wechat"])

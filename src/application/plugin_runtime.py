@@ -50,13 +50,6 @@ PLUGIN_CATALOG = {
             "delivery": "external",
             "kind": "channel",
         },
-        "group-query-bot": {
-            "distribution": "om-group-query-bot-plugin",
-            "module": "om_group_query_bot",
-            "source": "group-query-bot",
-            "delivery": "external",
-            "kind": "bot",
-        },
         "market-opend": {
             "distribution": "om-market-opend-plugin",
             "module": "om_market_opend",
@@ -447,8 +440,6 @@ def validate_plugin_import(plugin_id: str) -> None:
         assert callable(importlib.import_module(module + ".bot").send_message)
         assert callable(importlib.import_module(module + ".ws_client").start_feishu_ws_client)
         validate_feishu_sdk()
-    elif plugin_id == "group-query-bot":
-        assert callable(importlib.import_module(module + ".cli").run_preflight)
     elif plugin_id == "wechat":
         assert callable(importlib.import_module(module + ".ilink_client").WechatClawbotClient)
     elif plugin_id == "market-opend":
@@ -470,13 +461,13 @@ def validate_plugin_import(plugin_id: str) -> None:
 
 
 def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
-    if plugin_id not in PLUGINS:
-        raise ValueError("unknown official plugin")
     root = Path(repo_root).resolve()
     catalog = release_plugin_catalog(root) if (root / "src/application/plugin_runtime.py").is_file() else PLUGINS
-    item = catalog.get(plugin_id)
-    if item is None:
+    if plugin_id not in catalog:
+        if plugin_id not in PLUGINS:
+            raise ValueError("unknown official plugin")
         return None
+    item = catalog[plugin_id]
     if item.get("delivery") == "builtin":
         # Built-in capabilities never load from the external managed plugin store.
         return None

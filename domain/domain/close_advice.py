@@ -19,7 +19,6 @@ from domain.domain.close_advice_contracts import (
     STRICT_MIN_NET_CAPTURE_RATIO,
     V4_CLOSE_POLICY_VERSION,
     CloseAdviceInput,
-    UserProvidedCloseAdviceInput,
     safe_float,
     safe_int,
 )
@@ -42,31 +41,6 @@ def evaluate_close_advice(inp: CloseAdviceInput) -> dict[str, Any]:
     from domain.domain.position_advice.policy import evaluate_close_advice as _evaluate
 
     return _evaluate(inp)
-
-
-def evaluate_user_provided_close_advice(inp: UserProvidedCloseAdviceInput) -> dict[str, Any]:
-    """Account-free close scenario through the built-in policy's shared economics."""
-    from domain.domain.position_advice.policy import (
-        evaluate_user_provided_close_advice as _evaluate,
-    )
-
-    return _evaluate(inp)
-
-
-def evaluate_user_provided_short_put_roll(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    from domain.domain.position_advice.short_put_roll import (
-        evaluate_user_provided_short_put_roll as _evaluate,
-    )
-
-    return _evaluate(*args, **kwargs)
-
-
-def evaluate_conditional_covered_call_roll(*args: Any, **kwargs: Any) -> dict[str, Any]:
-    from domain.domain.position_advice.covered_call_roll import (
-        evaluate_conditional_covered_call_roll as _evaluate,
-    )
-
-    return _evaluate(*args, **kwargs)
 
 
 def sort_advice_rows(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:

@@ -973,51 +973,6 @@ def get_plugins_spec(plugin_names: tuple[str, ...] = ()) -> CommandGroupSpec:
     )
 
 
-def get_group_query_bot_spec() -> CommandGroupSpec:
-    return CommandGroupSpec(
-        name="group-query-bot",
-        kind="resource_group",
-        description="可选群查询bot：接入验证与业务入口",
-        help="可选群查询bot：接入验证与业务入口",
-        subparser_dest="group_query_bot_command",
-        public=False,
-        actions=(
-            ActionSpec(
-                name="preflight",
-                command="om group-query-bot preflight",
-                description="默认只校验配置；--confirm 才连接指定新飞书应用",
-                help="默认只校验配置；--confirm 才连接指定新飞书应用",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="预检专用 JSON 配置路径"),
-                    ParamSpec("confirm", ("--confirm",), "boolean", action="store_true"),
-                ),
-            ),
-            ActionSpec(
-                name="serve",
-                command="om group-query-bot serve",
-                description="运行群查询bot进程（飞书、模型与会话存储）",
-                help="运行群查询bot进程（飞书、模型与会话存储）",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="bot 专用 JSON 配置路径"),
-                    ParamSpec("confirm", ("--confirm",), "boolean", action="store_true", help="确认使用专用凭据连接真实飞书与模型"),
-                ),
-            ),
-            ActionSpec(
-                name="api-serve",
-                command="om group-query-bot api-serve",
-                description="运行群查询只读业务 API 进程",
-                help="运行群查询只读业务 API 进程",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="API 专用 JSON 配置路径"),
-                ),
-            ),
-        ),
-    )
-
-
 def get_feishu_transport_actions(*, event_name: str = "feishu", serve_name: str = "feishu-ws") -> tuple[ActionSpec, ActionSpec]:
     return (
         ActionSpec(
@@ -1082,7 +1037,6 @@ def get_inbound_spec() -> CommandGroupSpec:
 __all__ = [
     "get_analysis_spec",
     "get_feishu_transport_actions",
-    "get_group_query_bot_spec",
     "get_inbound_spec",
     "get_multiplier_cache_spec",
     "get_plugins_spec",

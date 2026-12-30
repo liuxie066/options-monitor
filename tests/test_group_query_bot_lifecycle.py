@@ -300,3 +300,25 @@ def test_finding_09_independent_group_query_units_excluded_from_drift_and_legacy
     assert set(installed) == set(expected_units)
     assert profile["service_provider"] == "systemd"
 
+
+@pytest.mark.parametrize("kind", ["managed_dir", "managed_symlink", "source_dir", "source_symlink"])
+def test_legacy_group_query_plugin_install_blocks_upgrade_and_rollback_selection(tmp_path, kind):
+    from src.application.plugin_runtime import plugin_store, source_plugin_store
+
+    release_dir = tmp_path / "releases" / "4.6.122"
+    release_dir.mkdir(parents=True)
+    (release_dir / "VERSION").write_text("4.6.122\n", encoding="utf-8")
+    assert upgrade._managed_plugin_selection(release_dir) == []
+
+    store = plugin_store(release_dir) if kind.startswith("managed_") else source_plugin_store(release_dir)
+    store.mkdir(parents=True, exist_ok=True)
+    target = store / "group-query-bot"
+    if kind.endswith("_dir"):
+        target.mkdir()
+    else:
+        target.symlink_to(tmp_path / "dangling-target")
+
+    with pytest.raises(upgrade.ServiceTransitionError, match=deploy.GROUP_QUERY_REVIEW) as exc_info:
+        upgrade._managed_plugin_selection(release_dir)
+    assert exc_info.value.status == deploy.GROUP_QUERY_REVIEW
+

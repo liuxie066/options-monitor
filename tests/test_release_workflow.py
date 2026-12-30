@@ -376,7 +376,7 @@ def test_guardrails_plan_script_emits_tag_only_for_workflow_call(tmp_path):
     assert parsed == {"tag": TAG}
 
 
-def test_core_publication_verifies_all_13_assets_and_finalizes_ready_or_failed():
+def test_core_publication_verifies_all_core_assets_and_finalizes_ready_or_failed():
     jobs = workflows()['_release-reusable.yml']['jobs']
     core = jobs['release']
     assert 'needs' not in core

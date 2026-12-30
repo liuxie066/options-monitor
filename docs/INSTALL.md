@@ -189,7 +189,7 @@ PM 默认关闭，仅保留出金预留/核对现金流与非富途估值两类�
 
 **内置不等于业务启用**：新配置中 `close_advice.enabled` 默认为 `false`，需在 `config.yaml` 或 `om close-advice configure` 中显式开启后才会执行止盈与移仓评估及通知；核心持仓风险监测由运行层独立开关 `core_risk_enabled`（默认 `true`）控制，与 `close_advice.enabled` 解耦。
 
-安装器保留 `--with-position-advice` 作为兼容空操作（不触发额外安装，不要求 `--source`，也不修改 `close_advice.enabled`；仅在显式 `--source` 安装仍含旧包的历史版本时才走旧安装路径）。从旧插件化版本首次迁移到内置版本时，必须使用含本次迁移逻辑的新升级控制器执行 `om update apply`（预览无副作用后再 `--confirm`），详见[升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
+安装器保留 `--with-position-advice` 作为兼容空操作（不触发额外安装，不要求 `--source`，也不修改 `close_advice.enabled`；仅在显式 `--source` 安装仍含旧包的历史版本时才走旧安装路径）。从旧插件化版本首次跨界迁移到内置版本时，同 `--prefix` 直接重跑 `scripts/install.sh` 会在切换 `current` 前安全拒绝（此时既有 `om` 仍指向旧版本，且 `./om` 会优先从当前工作目录解析 `src`）；须先 `cd` 到已核验的新版本目录再执行 `cd <abs-new-release-dir> && ./om update apply --repo-root <abs-current-symlink> --runtime-root <abs-runtime-root> --target-version <version>`（旧 `current` 软链与运行根均传绝对路径；默认预览不切换 `current`、不修改业务配置，可能按既有协议记录预览状态，核对后再加 `--confirm`；该路径要求可用的 Git/源码升级缓存前提）。无源码升级缓存的纯 `uv` 个人部署若需并行体验或切换，请使用独立 `--prefix <abs-new-prefix>` 并显式附加 `--no-install-cli`（避免覆盖共享的 `$HOME/.local/bin/om`），先 `cd <abs-new-prefix>/current` 再执行 `./om` 并配合独立绝对路径 `--runtime-root` / `OM_RUNTIME_ROOT`（勿从含旧 `src/` 的工作目录直接用绝对路径调用，也勿在核对并重建 `close_advice.enabled` 前复用旧运行根或 `~/.config/options-monitor/runtime-root`），详见[升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
 
 ## 可选消息渠道
 
@@ -398,7 +398,7 @@ $HOME/.local/bin/
 
 默认 `uv` 安装与 `--source` 安装共用 `.venv/` 及 wrapper 布局（历史已安装的遗留 `om.runtime.json` 运行包仍由解释器选择逻辑兼容识别）。解释器选择先检查显式 `OM_PYTHON`，再检查遗留声明运行包，然后是已有 `.venv` 和系统候选。
 
-初装不接管活动受管服务实例：检测到活动服务 profile 时，请使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)（`om update apply`），不要用安装命令代替服务升级。需要长期运行服务与 `om update apply` 受控升级的部署（如阿里云 Linux systemd 生产环境）请使用 `--source` 安装（或已初始化 Git 升级缓存）；非受管个人本机 `uv` 安装直接重新运行 `scripts/install.sh` 即可升级到新版本。长期运行服务应使用 `current` 作为 repo root。
+初装不接管活动受管服务实例：检测到活动服务 profile 时，请使用[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)（`om update apply`），不要用安装命令代替服务升级。需要长期运行服务与 `om update apply` 受控升级的部署（如阿里云 Linux systemd 生产环境）请使用 `--source` 安装（或已初始化 Git 升级缓存）；非受管个人本机 `uv` 安装在同一代内置版之间可直接重新运行 `scripts/install.sh` 升级，但从旧外置 `position-advice` 版本同 `--prefix` 首次跨界到内置版时，`scripts/install.sh` 会在切换 `current` 前拒绝（原有 `om` 仍指向旧版），请先 `cd` 到已核验的新版本目录再执行 `cd <abs-new-release-dir> && ./om update apply --repo-root <abs-current-symlink> --runtime-root <abs-runtime-root> --target-version <version>`（旧 `current` 软链与运行根均传绝对路径，需具备源码/Git 升级缓存前提）；无该前提的纯 `uv` 个人部署请使用独立 `--prefix <abs-new-prefix> --no-install-cli` 安装，先 `cd <abs-new-prefix>/current` 再执行 `./om` 并指定独立绝对路径 `--runtime-root` / `OM_RUNTIME_ROOT`，勿从含旧 `src/` 的工作目录直接运行，在确认并重建 `close_advice.enabled` 前不要复用旧运行根或覆盖共享 `$HOME/.local/bin/om`。长期运行服务应使用 `current` 作为 repo root。
 用户级 `om` wrapper 指向 `current`，所以升级后 `om` 会自动跟随新的 release。受管服务实例经 `om update apply` 从旧版本首次跨入 Stage 3+ 后，升级器不修改 `$HOME/.local/bin`；待确认不再回滚旧版本后，可由操作者手动移除已失效的 `$HOME/.local/bin/om-agent`。首次跨入 Stage 3+ 的新控制器迁移流程见[发布与升级流程](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md#远端自动升级)。
 
 在 `current` 实际切换前发生可恢复失败或收到 INT/TERM，安装器会恢复原有 wrapper，原本没有入口则移除本次新建入口；切换完成后保留新入口。恢复或清理失败会非零退出，并报告尚存备份的路径。已发布的失败 release 保留，普通重试仍拒绝已有 inactive target；确认后可沿用 `--force` 重建，活动 release 仍拒绝 `--force`。
