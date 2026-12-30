@@ -43,6 +43,13 @@ from src.application.positions.auto_close_schedule import MARKET_CLOCKS
 ServiceTarget = Literal["systemd", "launchd"]
 ServiceProvider = Literal["systemd", "launchd", "manual"]
 SecretCredentialDelivery = Literal["load-credential-encrypted", "runtime-files"]
+ManagedSystemdUnitRole = Literal[
+    "resident",
+    "timer_triggered",
+    "on_failure_oneshot",
+    "boot_oneshot",
+    "timer",
+]
 _SYSTEMD_STATUS_FIELDS = "Id,ActiveState,UnitFileState,Result,ExecMainStatus"
 _STATUS_RUNNER = subprocess.run
 _systemd_status_reads: ContextVar[dict[str, dict[str, str]] | None] = ContextVar(
@@ -60,14 +67,21 @@ def _service_status_read_scope():
 
 
 def _systemd_properties(
-    names: list[str], *, run_cmd: Callable[..., Any] = _STATUS_RUNNER, timeout: float = 1.0,
+    names: list[str],
+    *,
+    run_cmd: Callable[..., Any] = _STATUS_RUNNER,
+    timeout: float = 1.0,
+    cached_only: bool = False,
+    use_cache: bool = True,
 ) -> dict[str, dict[str, str]]:
-    snapshot = _systemd_status_reads.get()
+    snapshot = _systemd_status_reads.get() if use_cache else None
     if snapshot is None:
+        if cached_only:
+            return {}
         snapshot = {}
     unique_names = list(dict.fromkeys(names))
     pending = [name for name in unique_names if name not in snapshot]
-    if len(unique_names) > 1 and pending:
+    if not cached_only and pending:
         fields_by_name = {}
         try:
             result = run_cmd(
@@ -77,11 +91,12 @@ def _systemd_properties(
         except (OSError, subprocess.TimeoutExpired):
             pass
         else:
-            for section in re.split(r"\n\s*\n", str(result.stdout or "").strip()):
-                fields = dict(line.split("=", 1) for line in section.splitlines() if "=" in line)
-                name = fields.get("Id")
-                if name in pending:
-                    fields_by_name[name] = fields
+            if int(getattr(result, "returncode", 1)) == 0:
+                for section in re.split(r"\n\s*\n", str(result.stdout or "").strip()):
+                    fields = dict(line.split("=", 1) for line in section.splitlines() if "=" in line)
+                    name = fields.get("Id")
+                    if name in pending:
+                        fields_by_name[name] = fields
         # A failed/unrecognized response cannot assert active or enabled state.
         snapshot.update({name: fields_by_name.get(name, {}) for name in pending})
     return {name: snapshot[name] for name in unique_names if name in snapshot}
@@ -89,7 +104,7 @@ def _systemd_properties(
 
 def _systemd_status_payload(name: str, fields: dict[str, str], *, enabled: bool = False) -> dict[str, Any]:
     command = ["systemctl", "is-enabled" if enabled else "is-active", name]
-    value = fields.get("UnitFileState" if enabled else "ActiveState", "")
+    value = str(fields.get("UnitFileState" if enabled else "ActiveState", "") or "").strip()
     if not value:
         return {"status": "unknown", "command": command, "reason": "probe_failed"}
     if enabled:
@@ -98,11 +113,49 @@ def _systemd_status_payload(name: str, fields: dict[str, str], *, enabled: bool 
             "static", "indirect", "generated", "transient",
         }
         rc = 0 if ok else 1
-    else:
-        ok = value in {"active", "reloading", "refreshing"}
+        return {
+            "status": "ok" if ok else "warn",
+            "command": command,
+            "returncode": rc,
+            "stdout": value,
+            "stderr": "",
+        }
+    unit_result = str(fields.get("Result") or "").strip()
+    exec_main_status = str(fields.get("ExecMainStatus") or "").strip()
+    is_service_unit = str(name or "").strip().endswith(".service")
+    if value in {"active", "reloading", "refreshing"}:
+        if is_service_unit and not unit_result:
+            payload = {
+                "status": "unknown",
+                "command": command,
+                "reason": "probe_failed",
+                "stdout": value,
+                "stderr": "",
+            }
+            if exec_main_status:
+                payload["exec_main_status"] = exec_main_status
+            return payload
+        ok = (
+            (unit_result == "success" and (not exec_main_status or exec_main_status == "0"))
+            if is_service_unit
+            else True
+        )
         rc = 0 if ok else 3
-    return {"status": "ok" if ok else "warn", "command": command, "returncode": rc,
-            "stdout": value, "stderr": ""}
+    else:
+        ok = False
+        rc = 3
+    payload = {
+        "status": "ok" if ok else "warn",
+        "command": command,
+        "returncode": rc,
+        "stdout": value,
+        "stderr": "",
+    }
+    if unit_result:
+        payload["result"] = unit_result
+    if exec_main_status:
+        payload["exec_main_status"] = exec_main_status
+    return payload
 
 _MARKET_TIMER_RE = re.compile(
     r"^options-monitor-(?:tick|auto-close|quality-day-end)-(us|hk)\.timer$"
@@ -377,26 +430,57 @@ def has_group_query_deployment(profile: dict[str, Any]) -> bool:
 
 
 
-def managed_systemd_unit_names(*, accounts: list[str],
-                               group_query_bot_instance_ids: list[str] | tuple[str, ...] = ()) -> set[str]:
-    """Reserved product names, including retired units; never a prefix wildcard."""
-    timers = set(_SHARED_TIMER_NAMES) | {
+_MANAGED_SYSTEMD_TIMERS: frozenset[str] = frozenset(
+    set(_SHARED_TIMER_NAMES)
+    | {
         f"options-monitor-{task}-{market}.timer"
         for task in ("tick", "auto-close", "quality-day-end")
         for market in DEFAULT_MARKETS
-    } | {
+    }
+    | {
         "options-monitor-position-advice-promotion.timer",
         "options-monitor-ai-evidence-collector.timer",
     }
-    return timers | {name.removesuffix(".timer") + ".service" for name in timers} | {
-        "options-monitor-trade-intake.service",
-        "options-monitor-trade-intake-alert.service",
-        "options-monitor-feishu-ws.service",
-        "options-monitor-wechat-clawbot.service",
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
-        "options-monitor-opend.service",
-        "options-monitor-quality-http.service",
-    } | {
+)
+MANAGED_SYSTEMD_UNIT_ROLES: dict[str, ManagedSystemdUnitRole] = {
+    **{name: "timer" for name in sorted(_MANAGED_SYSTEMD_TIMERS)},
+    **{
+        f"{name.removesuffix('.timer')}.service": "timer_triggered"
+        for name in sorted(_MANAGED_SYSTEMD_TIMERS)
+    },
+    "options-monitor-trade-intake.service": "resident",
+    "options-monitor-trade-intake-alert.service": "on_failure_oneshot",
+    "options-monitor-feishu-ws.service": "resident",
+    "options-monitor-wechat-clawbot.service": "resident",
+    FEISHU_AGENT_CREDENTIAL_SERVICE: "boot_oneshot",
+    "options-monitor-opend.service": "resident",
+    "options-monitor-quality-http.service": "resident",
+}
+_OPEND_ACCOUNT_SERVICE_RE = re.compile(r"^options-monitor-opend-[a-z0-9-]+\.service$")
+
+
+def is_registered_managed_systemd_unit(name: str) -> bool:
+    unit = str(name or "").strip()
+    return unit in MANAGED_SYSTEMD_UNIT_ROLES or bool(
+        _OPEND_ACCOUNT_SERVICE_RE.fullmatch(unit)
+    )
+
+
+def managed_systemd_unit_role(name: str) -> ManagedSystemdUnitRole:
+    """Return the static role for a managed systemd unit; unknown units fail closed as resident."""
+    unit = str(name or "").strip()
+    role = MANAGED_SYSTEMD_UNIT_ROLES.get(unit)
+    if role is not None:
+        return role
+    if _OPEND_ACCOUNT_SERVICE_RE.fullmatch(unit):
+        return "resident"
+    return "resident"
+
+
+def managed_systemd_unit_names(*, accounts: list[str],
+                               group_query_bot_instance_ids: list[str] | tuple[str, ...] = ()) -> set[str]:
+    """Reserved product names, including retired units; never a prefix wildcard."""
+    return set(MANAGED_SYSTEMD_UNIT_ROLES) | {
         f"options-monitor-opend-{_service_slug(account)}.service"
         for account in accounts if isinstance(account, str) and account.strip()
     }
@@ -1073,14 +1157,8 @@ def build_service_profile(
         for name in service_names
         if (
             str(name).endswith(".service")
-            and not str(name).endswith("-alert.service")
-            and not str(name).endswith("-heartbeat.service")
-            and (
-                "opend" in str(name)
-                or "trade-intake" in str(name)
-                or "feishu-ws" in str(name)
-                or "wechat-clawbot" in str(name)
-            )
+            and is_registered_managed_systemd_unit(str(name))
+            and managed_systemd_unit_role(str(name)) == "resident"
         )
     ]
     profile: dict[str, Any] = {
@@ -2473,29 +2551,36 @@ def _install_commands(target: ServiceTarget, *, files: list[RenderedServiceFile]
             for item in files
             if item.kind == "systemd_timer"
         ]
-        service_names = [
+        enable_services = [
             Path(item.install_path).name
             for item in files
             if item.kind == "systemd_service"
-            and not Path(item.install_path).name.endswith("-alert.service")
-            and (
-                "opend" in item.install_path
-                or "trade-intake" in item.install_path
-                or "feishu-ws" in item.install_path
-                or "wechat-clawbot" in item.install_path
-                or Path(item.install_path).name == FEISHU_AGENT_CREDENTIAL_SERVICE
-            )
+            and managed_systemd_unit_role(Path(item.install_path).name)
+            in {"resident", "boot_oneshot"}
+            and "[Install]" in item.content.splitlines()
         ]
-        installable_services = {
+        status_services = [
             Path(item.install_path).name
             for item in files
-            if item.kind == "systemd_service" and "[Install]" in item.content.splitlines()
-        }
+            if item.kind == "systemd_service"
+            and (
+                managed_systemd_unit_role(Path(item.install_path).name)
+                in {"resident", "boot_oneshot"}
+                or Path(item.install_path).name
+                == "options-monitor-trade-intake-heartbeat.service"
+            )
+        ]
         return {
             "prepare": mkdirs,
             "reload": ["systemctl daemon-reload"],
-            "enable": [*(f"systemctl enable --now {name}" for name in timer_names), *(f"systemctl enable --now {name}" for name in service_names if name in installable_services)],
-            "status": [*(f"systemctl status {name}" for name in service_names), "systemctl list-timers 'options-monitor*'"],
+            "enable": [
+                *(f"systemctl enable --now {name}" for name in timer_names),
+                *(f"systemctl enable --now {name}" for name in enable_services),
+            ],
+            "status": [
+                *(f"systemctl status {name}" for name in status_services),
+                "systemctl list-timers 'options-monitor*'",
+            ],
         }
     labels = [
         Path(item.install_path).name.removesuffix(".plist")
@@ -2680,13 +2765,14 @@ def service_status_from_profile(
     *,
     include_status: bool = False,
     include_enabled: bool = False,
-    run_cmd: Callable[..., Any] = subprocess.run,
+    run_cmd: Callable[..., Any] | None = None,
     deadline_monotonic: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     per_probe_timeout_sec: float = 1.0,
     query_timeout_sec: float = 10.0,
     monotonic: Callable[[], float] = time.monotonic,
 ) -> dict[str, Any]:
+    effective_run_cmd = _STATUS_RUNNER if run_cmd is None else run_cmd
     provider = str(profile.get("service_provider") or profile.get("provider") or "manual").strip().lower()
     services_raw = profile.get("services")
     services = services_raw if isinstance(services_raw, list) else []
@@ -2738,11 +2824,13 @@ def service_status_from_profile(
     if deadline_monotonic is not None:
         local_deadline = min(local_deadline, float(deadline_monotonic))
     properties = {}
-    if (provider == "systemd" and run_cmd is _STATUS_RUNNER
+    if (provider == "systemd"
             and not _service_probe_stop_reason(deadline_monotonic=local_deadline, cancelled=cancelled, monotonic=monotonic)):
         properties = _systemd_properties(
             [item["name"] for item in normalized_services],
-            run_cmd=run_cmd, timeout=min(per_probe_timeout_sec, max(0.001, local_deadline - monotonic())),
+            run_cmd=effective_run_cmd,
+            timeout=min(per_probe_timeout_sec, max(0.001, local_deadline - monotonic())),
+            use_cache=(effective_run_cmd is _STATUS_RUNNER),
         )
     checked: list[dict[str, Any]] = []
     for service in normalized_services:
@@ -2760,7 +2848,7 @@ def service_status_from_profile(
             else _check_one_service(
                 provider=provider,
                 name=name,
-                run_cmd=run_cmd,
+                run_cmd=effective_run_cmd,
                 timeout_sec=min(per_probe_timeout_sec, max(0.001, local_deadline - monotonic())),
             )
         )
@@ -2779,7 +2867,7 @@ def service_status_from_profile(
                 else _check_one_service_enabled(
                     provider=provider,
                     name=name,
-                    run_cmd=run_cmd,
+                    run_cmd=effective_run_cmd,
                     timeout_sec=min(per_probe_timeout_sec, max(0.001, local_deadline - monotonic())),
                 )
             )
@@ -2811,9 +2899,8 @@ def _check_one_service(
     *, provider: str, name: str, run_cmd: Callable[..., Any], timeout_sec: float = 1.0
 ) -> dict[str, Any]:
     if provider == "systemd":
-        return _run_status_command(
-            ["systemctl", "is-active", name], run_cmd=run_cmd, timeout_sec=timeout_sec
-        )
+        props = _systemd_properties([name], run_cmd=run_cmd, timeout=timeout_sec, use_cache=False)
+        return _systemd_status_payload(name, props.get(name, {}))
     if provider == "launchd":
         return _run_status_command(
             ["launchctl", "print", f"gui/{os.getuid()}/{name}"],
@@ -2827,9 +2914,8 @@ def _check_one_service_enabled(
     *, provider: str, name: str, run_cmd: Callable[..., Any], timeout_sec: float = 1.0
 ) -> dict[str, Any]:
     if provider == "systemd":
-        return _run_status_command(
-            ["systemctl", "is-enabled", name], run_cmd=run_cmd, timeout_sec=timeout_sec
-        )
+        props = _systemd_properties([name], run_cmd=run_cmd, timeout=timeout_sec, use_cache=False)
+        return _systemd_status_payload(name, props.get(name, {}), enabled=True)
     if provider == "launchd":
         return {"status": "skipped", "message": "launchd enabled state is managed by installed plist presence"}
     return {"status": "skipped", "message": f"service provider does not support enabled checks: {provider}"}
@@ -3037,9 +3123,14 @@ __all__ = [
     "DEFAULT_SECRET_CREDENTIAL_DELIVERY",
     "DEFAULT_SECRET_CREDENTIAL_HELPER",
     "DEFAULT_SECRET_CREDENTIAL_RUNTIME_ROOT",
+    "MANAGED_SYSTEMD_UNIT_ROLES",
+    "ManagedSystemdUnitRole",
     "build_service_profile",
     "default_runtime_root",
+    "is_registered_managed_systemd_unit",
     "load_service_profile",
+    "managed_systemd_unit_names",
+    "managed_systemd_unit_role",
     "normalize_accounts",
     "normalize_markets",
     "normalize_secret_credential_delivery",
@@ -3083,12 +3174,19 @@ def render_service_bundle_from_profile(
     secret_credentials = secret_credentials_raw if isinstance(secret_credentials_raw, dict) else {}
     services = _service_names_from_profile(profile)
     opend_upgrade = profile.get("opend_upgrade") or {}
-    include_auto_upgrade = bool(
-        isinstance(profile.get("auto_upgrade"), dict)
-        and profile["auto_upgrade"].get("enabled")
-        or "options-monitor-upgrade.timer" in services
-        or "com.options-monitor.upgrade" in services
+    auto_upgrade_raw = profile.get("auto_upgrade")
+    auto_upgrade_explicit = (
+        auto_upgrade_raw.get("enabled")
+        if isinstance(auto_upgrade_raw, dict) and "enabled" in auto_upgrade_raw
+        else None
     )
+    if auto_upgrade_explicit is not None:
+        include_auto_upgrade = bool(auto_upgrade_explicit)
+    else:
+        include_auto_upgrade = bool(
+            "options-monitor-upgrade.timer" in services
+            or "com.options-monitor.upgrade" in services
+        )
     include_feishu_ws = bool(
         feishu_ws.get("enabled")
         or "options-monitor-feishu-ws.service" in services

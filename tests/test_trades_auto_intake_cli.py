@@ -616,8 +616,8 @@ def test_listener_main_owns_exactly_one_lifecycle_batch_dispatcher(
         )
         return 0
 
-    def _run_sources(sources, *, run_source):
-        stop_event = threading.Event()
+    def _run_sources(sources, *, run_source, stop_event=None):
+        stop_event = stop_event or threading.Event()
         return max(run_source(source, stop_event) for source in sources)
 
     monkeypatch.setattr(auto_intake, "load_config", lambda **_kwargs: {})

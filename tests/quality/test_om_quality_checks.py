@@ -1559,6 +1559,8 @@ def test_runtime_service_check_accepts_inactive_timer_triggered_oneshot() -> Non
                 "status": "warn",
                 "returncode": 3,
                 "stdout": "inactive",
+                "result": "success",
+                "exec_main_status": "0",
             },
             {
                 "name": "options-monitor-quality-refresh.timer",
@@ -1571,6 +1573,8 @@ def test_runtime_service_check_accepts_inactive_timer_triggered_oneshot() -> Non
                 "status": "ok",
                 "returncode": 0,
                 "stdout": "active",
+                "result": "success",
+                "exec_main_status": "0",
             },
         ]
     )
@@ -1581,7 +1585,7 @@ def test_runtime_service_check_accepts_inactive_timer_triggered_oneshot() -> Non
     assert by_id["RT-OM-001"]["observed"] == {
         "service_count": 2,
         "statuses": ["ok"],
-        "normally_inactive_timer_service_count": 1,
+        "normally_inactive_oneshot_service_count": 1,
     }
     assert by_id["RT-OM-003"]["status"] == "pass"
 
@@ -1594,6 +1598,7 @@ def test_runtime_service_check_rejects_failed_timer_triggered_oneshot() -> None:
                 "status": "warn",
                 "returncode": 3,
                 "stdout": "failed",
+                "result": "exit-code",
             },
             {
                 "name": "options-monitor-quality-refresh.timer",
@@ -1617,6 +1622,8 @@ def test_runtime_service_check_accepts_activating_timer_triggered_oneshot() -> N
                 "status": "warn",
                 "returncode": 3,
                 "stdout": "activating",
+                "result": "success",
+                "exec_main_status": "0",
             },
             {
                 "name": "options-monitor-quality-refresh.timer",
@@ -1630,6 +1637,317 @@ def test_runtime_service_check_accepts_activating_timer_triggered_oneshot() -> N
     by_id = {item["check_id"]: item for item in checks}
     assert by_id["RT-OM-001"]["status"] == "pass"
     assert by_id["RT-OM-001"]["reason_code"] == "OM_SERVICES_ACTIVE"
+
+
+def test_runtime_service_check_accepts_nonfailed_on_failure_and_boot_oneshots() -> None:
+    checks = _runtime_checks(
+        [
+            {
+                "name": "options-monitor-trade-intake.service",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+                "result": "success",
+            },
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "success",
+                "exec_main_status": "0",
+            },
+            {
+                "name": "options-monitor-feishu-agent-credential.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "success",
+                "exec_main_status": "0",
+            },
+            {
+                "name": "options-monitor-tick-us.timer",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+            },
+        ]
+    )
+
+    by_id = {item["check_id"]: item for item in checks}
+    assert by_id["RT-OM-001"]["status"] == "pass"
+    assert by_id["RT-OM-001"]["reason_code"] == "OM_SERVICES_ACTIVE"
+    assert by_id["RT-OM-001"]["observed"] == {
+        "service_count": 3,
+        "statuses": ["ok"],
+        "normally_inactive_oneshot_service_count": 2,
+    }
+
+
+@pytest.mark.parametrize(
+    "service_row,expected_status,expected_reason,expected_inactive",
+    [
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+                "result": "exit-code",
+                "exec_main_status": "1",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-active-with-failed-result",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+            },
+            "unknown",
+            "OM_SERVICE_STATUS_UNAVAILABLE",
+            None,
+            id="alert-active-missing-result",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "success",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-inactive-missing-exec-main-status",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "SUCCESS",
+                "exec_main_status": "0",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-inactive-uppercase-result",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "failed",
+                "result": "exit-code",
+                "exec_main_status": "1",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-failed",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "exit-code",
+                "exec_main_status": "1",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-result-exit-code",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "unknown",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-result-unknown",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake-alert.service"],
+            id="alert-result-missing",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake-alert.service",
+                "status": "unknown",
+                "reason": "probe_failed",
+            },
+            "unknown",
+            "OM_SERVICE_STATUS_UNAVAILABLE",
+            None,
+            id="alert-probe-unknown",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-tick-hk.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "failed",
+                "result": "exit-code",
+                "exec_main_status": "1",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-tick-hk.service"],
+            id="tick-hk-failed",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-trade-intake.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "success",
+                "exec_main_status": "0",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-trade-intake.service"],
+            id="resident-inactive-fail-closed",
+        ),
+        pytest.param(
+            {
+                "name": "options-monitor-unregistered.service",
+                "status": "warn",
+                "returncode": 3,
+                "stdout": "inactive",
+                "result": "success",
+                "exec_main_status": "0",
+            },
+            "fail",
+            "OM_SERVICE_INACTIVE",
+            ["options-monitor-unregistered.service"],
+            id="unregistered-inactive-fail-closed",
+        ),
+    ],
+)
+def test_runtime_service_check_fails_closed_for_failed_unknown_or_resident_units(
+    service_row: dict[str, object],
+    expected_status: str,
+    expected_reason: str,
+    expected_inactive: list[str] | None,
+) -> None:
+    checks = _runtime_checks(
+        [
+            service_row,
+            {
+                "name": "options-monitor-tick-hk.timer",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+            },
+            {
+                "name": "options-monitor-unregistered.timer",
+                "status": "ok",
+                "returncode": 0,
+                "stdout": "active",
+            },
+        ]
+    )
+
+    by_id = {item["check_id"]: item for item in checks}
+    assert by_id["RT-OM-001"]["status"] == expected_status
+    assert by_id["RT-OM-001"]["reason_code"] == expected_reason
+    if expected_inactive is not None:
+        assert by_id["RT-OM-001"]["observed"]["inactive_services"] == expected_inactive
+    else:
+        assert runtime_verdict(checks) == "unknown"
+
+
+def test_runtime_service_check_end_to_end_rejects_nonzero_systemctl_show_with_stale_stdout() -> None:
+    import subprocess
+
+    from src.application.service_deploy import service_status_from_profile
+
+    def failing_show(command, **_kwargs):
+        return subprocess.CompletedProcess(
+            command,
+            1,
+            stdout=(
+                "Id=options-monitor-trade-intake-alert.service\n"
+                "ActiveState=inactive\n"
+                "UnitFileState=static\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            ),
+            stderr="Failed to get properties",
+        )
+
+    probed = service_status_from_profile(
+        {
+            "service_provider": "systemd",
+            "services": [{"name": "options-monitor-trade-intake-alert.service"}],
+        },
+        include_status=True,
+        run_cmd=failing_show,
+    )
+    assert probed["services"][0]["status"] == "unknown"
+    assert probed["services"][0]["reason"] == "probe_failed"
+
+    checks = _runtime_checks(probed["services"])
+    by_id = {item["check_id"]: item for item in checks}
+    assert by_id["RT-OM-001"]["status"] == "unknown"
+    assert by_id["RT-OM-001"]["reason_code"] == "OM_SERVICE_STATUS_UNAVAILABLE"
+
+
+def test_runtime_service_check_does_not_regress_launchd_active_rows() -> None:
+    now = datetime(2026, 7, 13, 10, tzinfo=timezone.utc)
+    checks = build_runtime_checks(
+        runtime_statuses=[
+            {
+                "service_profile": {
+                    "loaded": True,
+                    "status_checked": True,
+                    "provider": "launchd",
+                    "services": [
+                        {
+                            "name": "com.options-monitor.trade-intake",
+                            "status": "ok",
+                            "stdout": "state = running\npid = 4242",
+                        },
+                        {
+                            "name": "options-monitor-tick-us.timer",
+                            "status": "ok",
+                            "stdout": "active",
+                        },
+                    ],
+                },
+                "trade_intake": {"enabled": False},
+            }
+        ],
+        observed_at_utc=now.isoformat(),
+        now=now,
+    )
+    by_id = {item["check_id"]: item for item in checks}
+    assert by_id["RT-OM-001"]["status"] == "pass"
+    assert by_id["RT-OM-003"]["status"] == "pass"
 
 
 def _trade_intake_datasets(

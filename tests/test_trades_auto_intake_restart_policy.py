@@ -499,6 +499,148 @@ def test_multi_source_joins_share_one_deadline(monkeypatch) -> None:
     assert waits == ([0.2] * 3 if auto_intake.os.name == "nt" else [None, 0.5, 0.5])
 
 
+def test_multi_source_external_stop_event_wakes_coordinator_and_enforces_deadline(
+    monkeypatch,
+) -> None:
+    logs: list[str] = []
+    monkeypatch.setattr(auto_intake, "_log", logs.append)
+    started = threading.Event()
+    release = threading.Event()
+    stop_event = threading.Event()
+
+    def _stubborn_source(_source: dict, _stop: threading.Event) -> int:
+        started.set()
+        release.wait(10)
+        return 0
+
+    def _trigger_stop() -> None:
+        started.wait(2)
+        time.sleep(0.05)
+        stop_event.set()
+
+    trigger = threading.Thread(target=_trigger_stop, daemon=True)
+    trigger.start()
+    started_at = time.monotonic()
+    try:
+        rc = auto_intake._coordinate_listener_sources(
+            [{"id": "lx"}, {"id": "sy"}],
+            run_source=_stubborn_source,
+            shutdown_timeout_sec=0.15,
+            stop_event=stop_event,
+        )
+        elapsed = time.monotonic() - started_at
+    finally:
+        release.set()
+        trigger.join(timeout=2)
+
+    assert rc == 1
+    assert elapsed < 2.0
+    assert any("shutdown incomplete" in line for line in logs)
+
+
+def test_multi_source_real_sigterm_deadline_starts_at_signal_without_polling_slop(
+    monkeypatch,
+) -> None:
+    import os
+    import signal
+
+    if not hasattr(signal, "SIGTERM"):
+        pytest.skip("SIGTERM unavailable on this platform")
+
+    logs: list[str] = []
+    monkeypatch.setattr(auto_intake, "_log", logs.append)
+    started_count = 0
+    started_lock = threading.Lock()
+    both_started = threading.Event()
+    release = threading.Event()
+    stop_event = auto_intake._SignalSafeStopEvent()
+    signal_sent_at: list[float] = []
+
+    def _stubborn_source(_source: dict, _stop: threading.Event) -> int:
+        nonlocal started_count
+        with started_lock:
+            started_count += 1
+            if started_count == 2:
+                both_started.set()
+        release.wait(5)
+        return 0
+
+    prev_handler = signal.getsignal(signal.SIGTERM)
+    signal.signal(signal.SIGTERM, lambda _signum, _frame: stop_event.set())
+
+    def _send_sigterm() -> None:
+        both_started.wait(2)
+        time.sleep(0.008)
+        signal_sent_at.append(time.monotonic())
+        os.kill(os.getpid(), signal.SIGTERM)
+
+    sender = threading.Thread(target=_send_sigterm, daemon=True)
+    sender.start()
+    try:
+        rc = auto_intake._coordinate_listener_sources(
+            [{"id": "lx"}, {"id": "sy"}],
+            run_source=_stubborn_source,
+            shutdown_timeout_sec=0.15,
+            stop_event=stop_event,
+        )
+        finished_at = time.monotonic()
+    finally:
+        signal.signal(signal.SIGTERM, prev_handler)
+        release.set()
+        sender.join(timeout=2)
+
+    assert rc == 1
+    assert signal_sent_at
+    assert stop_event.set_at_monotonic is not None
+    elapsed_from_signal = finished_at - signal_sent_at[0]
+    # Must enforce the 0.15s budget directly from signal delivery rather than waiting
+    # an extra 0.2s polling slice (~0.30s).
+    assert elapsed_from_signal < 0.24
+    assert any("shutdown incomplete" in line for line in logs)
+
+
+def test_multi_source_rejects_late_zero_result_after_shutdown_deadline(
+    monkeypatch,
+) -> None:
+    logs: list[str] = []
+    monkeypatch.setattr(auto_intake, "_log", logs.append)
+    started_count = 0
+    started_lock = threading.Lock()
+    both_started = threading.Event()
+    stop_event = auto_intake._SignalSafeStopEvent()
+
+    def _slow_zero_source(_source: dict, stop: threading.Event) -> int:
+        nonlocal started_count
+        with started_lock:
+            started_count += 1
+            if started_count == 2:
+                both_started.set()
+        stop.wait(2)
+        # Finish with 0 AFTER the 0.15s shutdown budget expires.
+        time.sleep(0.21)
+        return 0
+
+    def _trigger_stop() -> None:
+        both_started.wait(2)
+        time.sleep(0.008)
+        stop_event.set()
+
+    trigger = threading.Thread(target=_trigger_stop, daemon=True)
+    trigger.start()
+    try:
+        rc = auto_intake._coordinate_listener_sources(
+            [{"id": "lx"}, {"id": "sy"}],
+            run_source=_slow_zero_source,
+            shutdown_timeout_sec=0.15,
+            stop_event=stop_event,
+        )
+    finally:
+        trigger.join(timeout=2)
+
+    assert rc == 1
+    assert any("shutdown incomplete" in line for line in logs)
+
+
 def test_multi_source_keyboard_interrupt_preserves_clean_cancellation(monkeypatch) -> None:
     stop = threading.Event()
     joins = []
