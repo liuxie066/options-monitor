@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+## 4.6.125 - 2026-12-30
+
+### New Features
+- 新增受保护的默认只读存量压实维护命令 `om run trade-inbox-compact`（默认 `--dry-run` 只读预览，`--apply --confirm` 执行软链/冲突/权限校验、双库快照一致性核验、全编码语义 JSON 引用扫描与备份验证），安全压实历史重复的 `trade_inbox` 证据（#1652）。
+
+### Improvements
+- 升级 `source_constraints` 证据加载为两段只读 SQL（每批 400 条、`inbox_id` 级单次 JSON 解析）显著降载；将 `wheel_capacity` 统一接入共享只读预留校验与 O(1) 账本身份绑定（统一经 `ledger` 公共 API 边界导出以保持模块依赖 0 环），并在不改变外部错误码与文案前提下输出脱敏的 `cash_position_snapshot_mismatch` 内部子因诊断日志（#1652）。
+
+### Bug Fixes
+- 在 `backfill` 证据入箱路径剥离易变查询窗口字段并引入规范证据内容哈希去重，结合回滚与冷/热 WAL 全连接零写幂等短路（含旧版原始哈希与未绑定 `identity_needs_review` 行兼容），根治 5 分钟 `backfill` 重复膨胀及 `cash_position_snapshot_mismatch` 假漂移（#1652）。
+
 ## 4.6.124 - 2026-12-30
 
 ### Breaking Changes
