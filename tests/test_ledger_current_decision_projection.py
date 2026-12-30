@@ -28,6 +28,7 @@ from src.application.ledger import (
     current_decision_projection as current_projection_module,
     manual_trades,
     writer,
+    writer_lifecycle_evidence,
 )
 from src.application.ledger.current_decision_common import (
     _fact_hash,
@@ -3124,7 +3125,7 @@ def test_incremental_owner_fact_surfaces_match_the_frozen_matrix() -> None:
             "existing_evidence",
             "contract_identity",
         ),
-        writer.discover_expired_lifecycle_cases_atomically: (
+        writer_lifecycle_evidence._scan_expired_lifecycle_groups: (  # noqa: SLF001 - extracted scan owns these facts
             "position_lots",
             "existing_cases",
             "target_owner",

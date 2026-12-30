@@ -330,6 +330,7 @@ from src.application.ledger.notification_outbox import (
 )
 from src.application.ledger.repository import (
     POSITION_PROJECTION_SCHEMA,
+    SQLiteOptionPositionsRepository,
     open_wheel_activation_repository,
     with_sqlite_repo_transaction,
     with_sqlite_repo_writer_lock,
@@ -651,6 +652,7 @@ __all__ = [
     "position_projection_runtime_telemetry",
     "POSITION_PROJECTION_ACCEPTANCE_SCHEMA",
     "POSITION_PROJECTION_SCHEMA",
+    "SQLiteOptionPositionsRepository",
     "loaded_projector_implementation_fingerprint",
     "read_current_position_projection",
     "read_current_decision_projection",

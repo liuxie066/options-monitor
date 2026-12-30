@@ -33,8 +33,10 @@ import unicodedata
 
 from domain.domain.source_evidence import SOURCE_EVIDENCE_VERSION, build_source_evidence
 from domain.domain.trade_execution import structured_deal_keys_from_ledger_event
-from src.application.ledger.repository import SQLiteOptionPositionsRepository
-from src.application.ledger.repository_core import with_sqlite_repo_writer_lock
+from src.application.ledger.api import (
+    SQLiteOptionPositionsRepository,
+    with_sqlite_repo_writer_lock,
+)
 from src.application.trades.inbox import (
     _connect,
     canonical_trade_evidence_payload_hash,
