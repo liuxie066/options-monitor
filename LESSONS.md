@@ -56,6 +56,13 @@
 - 下次检查方式：用真实gateway/client、仅替换SDK传输验证方法和错误映射；用完整分母通过真实planner/collector/limiter，显式计入连接和供应商时延；验证准备阶段无请求/无claim，重放不重复采集，线上再按回执核对应采与实采。对旧实现做定向对照时核对实际失败断言：连接数不符合预期只能证明连接复用有判别力，不能据此宣称复现了deadline故障。
 - 证据：`tests/test_futu_gateway_rehab.py`、`tests/test_research_collection_window.py`，尤其是`test_full_market_roster_finishes_in_sixty_second_slot`的采集结果与连接数分别断言；适配与共享连接修复见PR #992。当前限制与修复边界见`docs/RESEARCH_WATCHLIST_SCOPE.md`的采集窗口与公司行动适配。
 
+### L007：聚合回执不得只按通知事件名合并，须核对同事件承载的不同业务事实并扁平化展示行
+
+- 触发条件：修改生命周期或批量对客回执摘要（如 `build_trade_lifecycle_notification_batch_message`），合并同类状态或省略冗余字段时。
+- 错误原因：不同生产路径均可生成 `transition_type="option_leg_closed"`——等待结算证据通常由 `domain/domain/option_close_reason.py` 直接给 `public_transition` 并经 `writer_lifecycle_state.py` 透传，而部分处理状态（`partially_resolved`，尚有未确认余量）既可在状态路径携带 `close_reason`，也可在分配路径由 `writer_lifecycle_support.py::_lifecycle_notification_transition` 与 `writer_lifecycle_allocation.py` 另带 `allocations`/`terminal_event_ids`；展示层若仅按 `transition_type` 合并并丢弃这些字段，会把部分指派/部分平仓案件与普通待结算案件错误合并成同一句摘要，掩盖逐项差异。同时未对展示行整体扁平化时，异常多行字段可能破坏 flat markdown 结构。
+- 下次检查方式：设计或修改聚合通知前，逐一核对全部 producer 的实际载荷与状态映射（`writer_lifecycle_support.py`、`writer_lifecycle_allocation.py`、`writer_lifecycle_evidence.py`、`writer_lifecycle_state.py`、`domain/domain/option_close_reason.py`），确认同一 `transition_type` 是否承载不同业务事实，同一分配载荷跨确认、更正与部分处理三分支是否保留已知数量，并分别验证缺失原因与未识别内部码/原因；用“同事件名不同事实（如部分处理中 vs 等待结算证据）”、“确认/更正指派数量与未知原因”及“异常多行字段”反例补齐回归测试。
+- 证据：`src/application/trades/receipt.py::_batch_member_effective_state` / `_batch_partial_resolution_detail` / `build_trade_lifecycle_notification_batch_message`、`src/application/ledger/writer_lifecycle_support.py::_lifecycle_notification_transition`、`src/application/ledger/writer_lifecycle_allocation.py`；回归见 `tests/test_trades_receipt.py::test_lifecycle_batch_distinguishes_partially_resolved_from_plain_option_leg_closed` 与 `test_lifecycle_batch_flattens_multiline_fields_to_preserve_flat_markdown`。
+
 ## 交付运维
 
 ### L005：官方插件目录变更时须无截断核查跨文件发布资产总数，文档优先按资产组成描述而非多处硬编码数字
