@@ -1,0 +1,120 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.123",
+  "base": {
+    "tag": "v4.6.122",
+    "commit": "4f3d76d676f592d35b6f6c5ce1c58abfbdb34219"
+  },
+  "reviewed_head": "01e923fedfb4c4eebc1941e52986a6cd9869aafd",
+  "commits": [
+    {
+      "sha": "e656a64bb72d8c55dd961cb808acfa1991f3cb18",
+      "subject": "fix(watchdog): isolate transient OpenD broker failures and harden receipt attribution"
+    },
+    {
+      "sha": "dad0bad27fde12c5cfb1b0e0c6a110cec66dc51d",
+      "subject": "test(watchdog): assert loaded om_broker_futu contents instead of editable source path"
+    },
+    {
+      "sha": "ee5953dd3f6639eae2f3e31264ae7ddd12a8f210",
+      "subject": "Merge pull request #1639 from liuxie066/cindy/cheerful-hopper"
+    },
+    {
+      "sha": "431eae7f678588ab68be66ea036949ef964370f7",
+      "subject": "feat(plugins): 统一插件管理并内置 position-advice"
+    },
+    {
+      "sha": "4484066bfdec06f12714efc8c95b26f8ff3581c9",
+      "subject": "Merge branch 'main' of https://github.com/liuxie066/options-monitor into cindy/amazing-kapitsa"
+    },
+    {
+      "sha": "f17db43e972f895af4053116d431e58571a86575",
+      "subject": "feat(plugins): 退役群查询并保护内置持仓建议首次迁移与回滚"
+    },
+    {
+      "sha": "01e923fedfb4c4eebc1941e52986a6cd9869aafd",
+      "subject": "Merge pull request #1640 from liuxie066/cindy/clever-knuth"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "退役群查询机器人 `group-query-bot` 及其专属命令和安装包。发现旧部署或安装残留时，升级会暂停并要求人工核查。普通飞书消息和私聊 `/prompt` 保留（#1640）。",
+      "commits": [
+        "f17db43e972f895af4053116d431e58571a86575",
+        "01e923fedfb4c4eebc1941e52986a6cd9869aafd"
+      ]
+    },
+    {
+      "category": "Breaking Changes",
+      "text": "持仓建议 `position-advice` 随 OM 内置，取消独立安装和卸载。新配置默认关闭。首次迁移请进入已核验的新版目录，用新版控制器预览并确认升级，旧版未安装或已关闭的实例不会自动开启（#1640）。",
+      "commits": [
+        "431eae7f678588ab68be66ea036949ef964370f7",
+        "f17db43e972f895af4053116d431e58571a86575"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "统一内置与外置插件的发现、兼容性检查及发布清单，插件列表标明交付方式。并行安装时可使用独立目录和运行根，保留原命令入口（#1640）。",
+      "commits": [
+        "431eae7f678588ab68be66ea036949ef964370f7",
+        "4484066bfdec06f12714efc8c95b26f8ff3581c9",
+        "f17db43e972f895af4053116d431e58571a86575"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复单个富途账户短暂掉线可能影响其他账户扫描的问题。OpenD 分开检查共享行情和各账户交易连接，对短暂故障限时重试，并按账户记录故障来源（#1639）。",
+      "commits": [
+        "e656a64bb72d8c55dd961cb808acfa1991f3cb18",
+        "dad0bad27fde12c5cfb1b0e0c6a110cec66dc51d",
+        "ee5953dd3f6639eae2f3e31264ae7ddd12a8f210"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "e656a64bb72d8c55dd961cb808acfa1991f3cb18",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1639"
+      ]
+    },
+    {
+      "commit": "dad0bad27fde12c5cfb1b0e0c6a110cec66dc51d",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1639"
+      ]
+    },
+    {
+      "commit": "ee5953dd3f6639eae2f3e31264ae7ddd12a8f210",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1639"
+      ]
+    },
+    {
+      "commit": "431eae7f678588ab68be66ea036949ef964370f7",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1640"
+      ]
+    },
+    {
+      "commit": "4484066bfdec06f12714efc8c95b26f8ff3581c9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1640"
+      ]
+    },
+    {
+      "commit": "f17db43e972f895af4053116d431e58571a86575",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1640"
+      ]
+    },
+    {
+      "commit": "01e923fedfb4c4eebc1941e52986a6cd9869aafd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1640"
+      ]
+    }
+  ]
+}
