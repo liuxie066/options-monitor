@@ -214,10 +214,12 @@ def test_real_position_launcher_format_and_disabled_plugin_are_isolated(launch, 
 
 
 @pytest.mark.parametrize("alias", ["bot", "agent", "assistant"])
-def test_bot_aliases_keep_read_only_question_semantics(alias):
-    args = cli.parse_args([alias, "run", "--text", "评价一下我的持仓"])
-    assert args.command == "bot" and args.bot_command == "run"
-    assert args.text == "评价一下我的持仓"
+def test_bot_aliases_map_to_bot_and_reject_retired_run(alias):
+    args = cli.parse_args([alias, "capabilities"])
+    assert args.command == "bot" and args.bot_command == "capabilities"
+    with pytest.raises(SystemExit) as exc:
+        cli.parse_args([alias, "run", "--text", "评价一下我的持仓"])
+    assert exc.value.code == 2
 
 
 @pytest.mark.parametrize("format_args", [[], ["--format", "text"], ["--format=text"], ["--format", "json"], ["--format=json"]])

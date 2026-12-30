@@ -284,16 +284,14 @@ def test_a_legacy_snapshot_cannot_leak_keys_into_the_published_payload() -> None
 
 
 def test_the_seeding_producers_do_not_write_a_legacy_fields_snapshot() -> None:
-    """§6 option (b): the two seeding producers stop copying the legacy row.
+    """§6 option (b): the seeding producer stops copying the legacy row.
 
-    ``bootstrap._bootstrap_trade_event`` and ``migration.position_lot_snapshot_to_open_event``
-    each carry a verbatim copy of the legacy position-lot row in the event payload
-    they write (``bootstrap.py:159`` / ``migration.py:143``). That copy is the open
-    set §6 warns about -- it is where ``exp`` and ``underlying_shares_locked`` were
-    reachable from -- so the converged producer writes ``contract_key`` and the
-    quantities and no snapshot.
+    ``migration.position_lot_snapshot_to_open_event`` previously carried a verbatim
+    copy of the legacy position-lot row in the event payload it wrote. That copy is
+    the open set §6 warns about -- it is where ``exp`` and
+    ``underlying_shares_locked`` were reachable from -- so the converged producer
+    writes ``contract_key`` and the quantities and no snapshot.
     """
-    from src.application.ledger.bootstrap import _bootstrap_trade_event
     from src.application.ledger.migration import position_lot_snapshot_to_open_event
 
     legacy_row = {
@@ -317,10 +315,6 @@ def test_the_seeding_producers_do_not_write_a_legacy_fields_snapshot() -> None:
             "underlying_shares_locked": 200,
         },
     }
-
-    bootstrapped = _bootstrap_trade_event(legacy_row, source_name="sqlite_position_lots")
-    assert bootstrapped is not None
-    assert "fields" not in bootstrapped.raw_payload
 
     migrated, diagnostics = position_lot_snapshot_to_open_event(
         {"lot_id": "lot_legacy-1", "fields": dict(legacy_row["fields"])},

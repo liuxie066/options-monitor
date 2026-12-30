@@ -593,35 +593,6 @@ def test_closed_window_recovery_keeps_current_delivery_pauses(policy, monkeypatc
 
 
 @pytest.mark.parametrize("policy", ["legacy"], indirect=True)
-@pytest.mark.parametrize("parent_seconds", [600.0, 0.25, None])
-def test_legacy_continuation_uses_original_recovery_sender_budget(policy, monkeypatch, parent_seconds):
-    _seed_failure(policy)
-    row = _commit_without_binding(policy, monkeypatch)
-    prepared = shared_fixtures._prepare_flow(
-        _request(policy.base, run_id="freeze-legacy-recovery", fixed=False, delivery_only=True, config=policy.config).request,
-    )
-    original = prepared.lifecycles_by_account["lx"]["envelope"]
-    frozen = _frozen_transport(policy)
-    config = deepcopy(policy.config)
-    config["notifications"]["routes"] = [
-        {"id": "legacy", "provider": "wechat_clawbot", "target": "wechat:ops", "accounts": ["lx"]},
-    ]
-    policy.clock["now"] = "2026-07-21T14:59:59+00:00"
-    bundle = _request(policy.base, run_id="continue-original-owner", fixed=False, delivery_only=True, config=config)
-    parent = None if parent_seconds is None else monotonic() + parent_seconds
-    before = len(policy.calls)
-    assert _run_flow(replace(bundle.request, deadline=parent)) == 0
-    sent = policy.calls[before:]
-    assert len(sent) == 1
-    assert 0 < sent[0]["deadline"] - monotonic() <= 1.01
-    if parent is not None:
-        assert sent[0]["deadline"] <= parent
-    assert sent[0]["idempotency_key"] == notification.build_notification_transport_key(original["delivery_key"])
-    assert _frozen_transport(policy) == frozen
-    _assert_frozen_source(policy, row)
-
-
-@pytest.mark.parametrize("policy", ["legacy"], indirect=True)
 def test_ambiguous_recovery_outside_window_keeps_exact_retry_without_pending_cutoff(policy, monkeypatch):
     _seed_failure(policy)
     row = _commit_without_binding(policy, monkeypatch)

@@ -754,12 +754,12 @@ def _build_legacy_and_new_launchd_fixture(
     return args, manager, old, new, runner, calls
 
 
-def test_real_load_manifest_confirmed_upgrade_from_legacy_bundle_to_stage3_bundle(installed, monkeypatch, tmp_path):
-    """Chain 1: Confirmed upgrade from verified legacy bundle (om-agent) -> Stage 3+ bundle (SKILL.md) using real load_manifest & _release_python."""
+def test_real_load_manifest_confirmed_upgrade_between_stage3_bundles(installed, monkeypatch, tmp_path):
+    """Chain 1: Confirmed upgrade between verified Stage 3+ bundles (SKILL.md) using real load_manifest & _release_python."""
     from src.application import runtime_bundle, service_upgrade as upgrade
 
     args, manager, old, new, runner, calls = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False,
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False,
     )
     result = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
@@ -767,21 +767,19 @@ def test_real_load_manifest_confirmed_upgrade_from_legacy_bundle_to_stage3_bundl
     )
     assert result['ok'] is True, result
     assert args['repo_root'].resolve() == new
-    # Confirmed upgrade genuinely resolved legacy previous_dir python (L4099 -> L2453) and ran native CLI checks (L4160).
     assert any(cmd[0] == str(old / runtime_bundle.PYTHON) for cmd in calls)
     assert ['./om', '--version', '--json'] in calls
     assert ['./om', '--schema'] in calls
     assert ['./om-agent', 'spec'] not in calls
 
 
-def test_real_load_manifest_confirmed_rollback_from_stage3_bundle_to_legacy_bundle(installed, monkeypatch, tmp_path):
-    """Chain 2: Confirmed rollback from Stage 3+ bundle -> verified legacy bundle using real load_manifest & _release_python."""
+def test_real_load_manifest_confirmed_rollback_between_stage3_bundles(installed, monkeypatch, tmp_path):
+    """Chain 2: Confirmed rollback between verified Stage 3+ bundles using real load_manifest & _release_python."""
     from src.application import runtime_bundle, service_upgrade as upgrade
 
     args, manager, old, new, runner, calls = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False,
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False,
     )
-    # First upgrade so current points to Stage 3+ (1.0.1) and history records 1.0.0.
     up = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
         releases_root=old.parent, target_version='1.0.1', confirm=True, run_cmd=runner,
@@ -795,17 +793,16 @@ def test_real_load_manifest_confirmed_rollback_from_stage3_bundle_to_legacy_bund
     )
     assert rb['ok'] is True, rb
     assert args['repo_root'].resolve() == old
-    # Confirmed rollback genuinely resolved legacy target_dir python through _release_python.
     assert any(cmd[0] == str(old / runtime_bundle.PYTHON) for cmd in calls)
 
 
-def test_real_load_manifest_post_switch_compensation_restores_legacy_bundle(installed, monkeypatch, tmp_path):
-    """Chain 3: Switch failure with existing service.profile.json compensates back to verified legacy bundle via real _release_python."""
+def test_real_load_manifest_post_switch_compensation_restores_previous_bundle(installed, monkeypatch, tmp_path):
+    """Chain 3: Switch failure with existing service.profile.json compensates back to verified previous bundle via real _release_python."""
     from unittest.mock import patch
     from src.application import runtime_bundle, service_upgrade as upgrade
 
     args, manager, old, new, runner, calls = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False,
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False,
     )
     original = manager.__call__
     failed_once = False
@@ -829,12 +826,12 @@ def test_real_load_manifest_post_switch_compensation_restores_legacy_bundle(inst
     assert any(cmd[0] == str(old / runtime_bundle.PYTHON) for cmd in calls)
 
 
-def test_real_load_manifest_corrupted_legacy_bundle_rejected_on_rollback(installed, monkeypatch, tmp_path):
-    """Chain 4: Corrupted historical legacy bundle fails strict checksum verification during rollback."""
+def test_real_load_manifest_corrupted_bundle_rejected_on_rollback(installed, monkeypatch, tmp_path):
+    """Chain 4: Corrupted historical bundle fails strict checksum verification during rollback."""
     from src.application import service_upgrade as upgrade
 
     args, manager, old, new, runner, _ = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False,
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False,
     )
     up = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
@@ -842,8 +839,7 @@ def test_real_load_manifest_corrupted_legacy_bundle_rejected_on_rollback(install
     )
     assert up['ok'] is True and args['repo_root'].resolve() == new
 
-    # Tamper with legacy om-agent file in old release.
-    (old / 'om-agent').write_text('#!/bin/sh\necho tampered\n')
+    (old / 'SKILL.md').write_text('# tampered\n')
     rb = upgrade.service_rollback(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
         releases_root=old.parent, to_version='1.0.0', confirm=True, run_cmd=runner,
@@ -854,11 +850,11 @@ def test_real_load_manifest_corrupted_legacy_bundle_rejected_on_rollback(install
 
 
 def test_real_load_manifest_fake_legacy_new_target_rejected_at_strict_admission(installed, monkeypatch, tmp_path):
-    """Chain 5: Forward upgrade whose new target uses legacy om-agent layout (missing SKILL.md) is strictly rejected before switch."""
+    """Chain 5: Forward upgrade whose new target uses retired legacy om-agent layout (missing SKILL.md) is strictly rejected before switch."""
     from src.application import service_upgrade as upgrade
 
     args, manager, old, new, runner, _ = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=True,
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=True,
     )
     result = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
@@ -873,11 +869,11 @@ def test_real_load_manifest_installer_v_prefixed_upgrade_and_implicit_explicit_r
     from src.application import runtime_bundle, service_upgrade as upgrade
 
     args, manager, old, new, runner, calls = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False, old_dir_name='v1.0.0',
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False, old_dir_name='v1.0.0',
     )
     assert old.name == 'v1.0.0' and (old / 'VERSION').read_text().strip() == '1.0.0'
 
-    # 1. Confirmed upgrade from installer v-prefixed legacy release -> Stage 3+ release.
+    # 1. Confirmed upgrade from installer v-prefixed release -> Stage 3+ release.
     up = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
         releases_root=old.parent, target_version='1.0.1', confirm=True, run_cmd=runner,
@@ -926,14 +922,14 @@ def test_real_load_manifest_installer_v_prefixed_upgrade_and_implicit_explicit_r
     assert any(cmd[0] == str(old / runtime_bundle.PYTHON) for cmd in calls)
 
 
-@pytest.mark.parametrize('hazard', ['ambiguous_duplicate', 'symlink_escape', 'corrupted_legacy', 'mismatched_version'])
+@pytest.mark.parametrize('hazard', ['ambiguous_duplicate', 'symlink_escape', 'corrupted_bundle', 'mismatched_version'])
 def test_real_load_manifest_v_prefixed_rollback_rejects_unsafe_targets(installed, monkeypatch, tmp_path, hazard):
     """v-prefixed rollback target resolution keeps strict ambiguity, containment, VERSION, and SHA-256 checks."""
     import shutil
     from src.application import service_upgrade as upgrade
 
     args, manager, old, new, runner, _ = _build_legacy_and_new_launchd_fixture(
-        installed, monkeypatch, tmp_path, old_legacy=True, new_legacy=False, old_dir_name='v1.0.0',
+        installed, monkeypatch, tmp_path, old_legacy=False, new_legacy=False, old_dir_name='v1.0.0',
     )
     up = upgrade.service_upgrade(
         repo_root=args['repo_root'], runtime_root=args['runtime_root'],
@@ -944,17 +940,17 @@ def test_real_load_manifest_v_prefixed_rollback_rejects_unsafe_targets(installed
     if hazard == 'ambiguous_duplicate':
         bare = old.parent / '1.0.0'
         bare.mkdir()
-        _bundle(bare, '1.0.0', legacy=True)
+        _bundle(bare, '1.0.0', legacy=False)
         expected_status = 'rollback_target_invalid'
     elif hazard == 'symlink_escape':
         outside = tmp_path / 'outside-1.0.0'
         outside.mkdir()
-        _bundle(outside, '1.0.0', legacy=True)
+        _bundle(outside, '1.0.0', legacy=False)
         shutil.rmtree(old)
         old.symlink_to(outside)
         expected_status = 'rollback_target_invalid'
-    elif hazard == 'corrupted_legacy':
-        (old / 'om-agent').write_text('#!/bin/sh\necho tampered\n')
+    elif hazard == 'corrupted_bundle':
+        (old / 'SKILL.md').write_text('# tampered\n')
         expected_status = 'invalid_runtime_bundle'
     else:
         (old / 'VERSION').write_text('1.0.9\n')

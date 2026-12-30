@@ -155,7 +155,7 @@ def _public(tool: str, config: Path) -> tuple[dict, dict]:
     return response, response
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [2, 4])
 @pytest.mark.parametrize("case", [
     "failure", "success", "unknown_reason", "missing",
     "wrong_run", "wrong_account", "wrong_market", "wrong_config",
@@ -316,7 +316,7 @@ def test_metrics_attempt_or_pipeline_is_not_result_evidence(tmp_path, monkeypatc
             assert row["usable_scan_result_source"] is None
 
 
-@pytest.mark.parametrize("version", [1, 2, 3, 4])
+@pytest.mark.parametrize("version", [2, 4])
 @pytest.mark.parametrize("states,expected", [
     (("completed",), True), (("completed", "failed"), True), (("failed",), False),
     (("unavailable",), False), (("not_applicable",), False), (("failed", "not_applicable"), False),
