@@ -63,11 +63,26 @@ def _exercise(tmp_path, monkeypatch, *, source, kind, location="top", active=Tru
     probes = []
 
     def fake_run(command, **_kwargs):
-        assert command[0] == "systemctl"
-        assert command[1] in {"is-active", "is-enabled"}
-        assert command[2] == "options-monitor-wechat-clawbot.service"
-        probes.append(command)
-        return SimpleNamespace(returncode=0 if active else 3, stdout="active" if active else "inactive", stderr="")
+        cmd = list(command)
+        assert cmd == [
+            "systemctl",
+            "show",
+            "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--",
+            "options-monitor-wechat-clawbot.service",
+        ]
+        probes.append(cmd)
+        return SimpleNamespace(
+            returncode=0,
+            stdout=(
+                "Id=options-monitor-wechat-clawbot.service\n"
+                f"ActiveState={'active' if active else 'inactive'}\n"
+                f"UnitFileState={'enabled' if active else 'disabled'}\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            ),
+            stderr="",
+        )
 
     def status_response(**kwargs):
         kwargs["environ"] = {}
@@ -105,7 +120,7 @@ def _exercise(tmp_path, monkeypatch, *, source, kind, location="top", active=Tru
     assert channel["allowed_senders_source"] == source
     assert channel["service_active"] is active
     assert channel["service_status_checked"] is (active is not None)
-    assert len(probes) == (0 if active is None else 2)
+    assert len(probes) == (0 if active is None else 1)
     rendered = json.dumps(status)
     assert "synthetic-token-private" not in rendered
     assert "wechat:synthetic-private" not in rendered

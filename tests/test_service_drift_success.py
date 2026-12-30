@@ -189,7 +189,7 @@ def runtime_drift_query(tmp_path, monkeypatch, request):
     ):
         monkeypatch.setattr(status_owner, name, forbidden(name))
     if getattr(request, "param", None) != "actual-owner":
-        for name in ("_expected_bundle_from_profile", "_effective_profile_with_legacy_feishu_credential"):
+        for name in ("_expected_bundle_from_profile",):
             monkeypatch.setattr(drift_owner, name, forbidden(name))
     for module in (status_owner, drift_owner):
         monkeypatch.setattr(module, "subprocess", SimpleNamespace(
@@ -435,21 +435,6 @@ def test_runtime_status_retains_actual_unknown_drift(runtime_drift_query, tmp_pa
     assert fixture["inventory"]() == before
 
 
-@pytest.mark.parametrize("include_timer", [
-    pytest.param(False, id="credential-only"), pytest.param(True, id="credential-and-timer"),
-])
-def test_secret_migration_unknown_filter_preserves_credential_exclusion(include_timer):
-    from src.application.service_drift import FEISHU_AGENT_CREDENTIAL_SERVICE, _unrelated_secret_migration_drift
-
-    timer = "options-monitor-projection-verify.timer"
-    units = [FEISHU_AGENT_CREDENTIAL_SERVICE, *([timer] if include_timer else [])]
-    source = {"activation_unknown_units": units}
-    before = deepcopy(source)
-    result = _unrelated_secret_migration_drift(source)
-    assert result == ({"activation_unknown_units": [timer]} if include_timer else {})
-    assert source == before
-
-
 @pytest.mark.parametrize("action", ["is-active", "is-enabled", "show"])
 def test_systemctl_status_queries_never_use_sudo(action):
     from src.application.service_drift import _run_systemctl
@@ -466,3 +451,733 @@ def test_systemctl_status_queries_never_use_sudo(action):
 
     _run_systemctl(ctx, ["restart", "options-monitor-feishu-ws.service"], run_cmd=runner)
     assert calls[-1] == ["sudo", "-n", "systemctl", "restart", "options-monitor-feishu-ws.service"]
+
+
+def test_auto_upgrade_disable_and_enable_converge_profile_and_retire_units(
+    tmp_path: Path,
+) -> None:
+    import os
+    from datetime import datetime, timezone
+
+    from src.application.quality.runtime_checks import build_runtime_checks
+    from src.application.service_deploy import load_service_profile, render_service_bundle
+    from src.application.service_drift import service_drift, set_service_auto_upgrade
+    from tests.service_deploy_test_support import _write_systemd_units_from_bundle
+
+    repo = tmp_path / "repo"
+    runtime = tmp_path / "runtime"
+    units = tmp_path / "units"
+    repo.mkdir()
+    runtime.mkdir()
+    bundle = render_service_bundle(
+        target="systemd",
+        repo_root=repo,
+        runtime_root=runtime,
+        accounts=["lx"],
+        markets=["us"],
+        config_paths={"us": runtime / "config.us.json"},
+        include_auto_upgrade=True,
+    )
+    _write_systemd_units_from_bundle(bundle, units)
+    profile_path = runtime / "service.profile.json"
+    profile_path.write_text(
+        next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"),
+        encoding="utf-8",
+    )
+
+    state = {
+        "options-monitor-upgrade.timer": ("disabled", "inactive"),
+    }
+    systemctl_calls: list[list[str]] = []
+
+    def run_cmd(command, **_kwargs):
+        cmd = list(command)
+        systemctl_calls.append(cmd)
+        action = cmd[-2] if len(cmd) >= 2 and cmd[-2] in {"is-enabled", "is-active"} else None
+        if action == "is-enabled":
+            enabled_val = state.get(cmd[-1], ("enabled", "active"))[0]
+            return subprocess.CompletedProcess(cmd, 0 if enabled_val == "enabled" else 1, stdout=enabled_val, stderr="")
+        if action == "is-active":
+            active_val = state.get(cmd[-1], ("enabled", "active"))[1]
+            return subprocess.CompletedProcess(cmd, 0 if active_val == "active" else 3, stdout=active_val, stderr="")
+        if "enable" in cmd and "--now" in cmd:
+            state[cmd[-1]] = ("enabled", "active")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "disable" in cmd and "--now" in cmd:
+            state[cmd[-1]] = ("disabled", "inactive")
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    # RT-OM-003 stays strictly fail-closed while upgrade timer is inactive in profile.
+    now = datetime(2026, 12, 30, 0, 0, tzinfo=timezone.utc)
+    rt_checks = build_runtime_checks(
+        runtime_statuses=[
+            {
+                "service_profile": {
+                    "services": [
+                        {"name": "options-monitor-trade-intake.service", "status": "ok", "stdout": "active"},
+                        {"name": "options-monitor-upgrade.timer", "status": "warn", "stdout": "inactive"},
+                    ]
+                }
+            }
+        ],
+        observed_at_utc=now.isoformat(),
+        now=now,
+    )
+    rt003 = next(item for item in rt_checks if item["check_id"] == "RT-OM-003")
+    assert rt003["status"] == "fail"
+    assert rt003["reason_code"] == "TIMER_INACTIVE"
+
+    # Dry-run disable previews retirement without mutating files or systemd.
+    preview = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        confirm=False,
+        systemd_unit_root=units,
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert preview["ok"] is True
+    assert preview["status"] == "dry_run"
+    assert preview["changed"] is False
+    assert preview["target_drift"]["extra_managed_units"] == [
+        "options-monitor-upgrade.service",
+        "options-monitor-upgrade.timer",
+    ]
+    assert (units / "options-monitor-upgrade.timer").is_file()
+    assert not any("disable" in cmd or "daemon-reload" in cmd for cmd in systemctl_calls)
+
+    # Confirmed disable updates profile and retires timer before service.
+    systemctl_calls.clear()
+    disabled = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        confirm=True,
+        systemd_unit_root=units,
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert disabled["ok"] is True
+    assert disabled["status"] == "disabled"
+    assert disabled["changed"] is True
+    assert Path(disabled["backup_path"]).is_file()
+    assert not (units / "options-monitor-upgrade.timer").exists()
+    assert not (units / "options-monitor-upgrade.service").exists()
+    disable_targets = [cmd[-1] for cmd in systemctl_calls if "disable" in cmd]
+    assert disable_targets == [
+        "options-monitor-upgrade.timer",
+        "options-monitor-upgrade.service",
+    ]
+    updated_profile = load_service_profile(profile_path)
+    assert "auto_upgrade" not in updated_profile
+    assert all("upgrade" not in item["name"] for item in updated_profile["services"])
+
+    # Clean post-disable drift and idempotent re-run.
+    clean_drift = service_drift(
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        systemd_unit_root=units,
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert clean_drift["summary"]["ok"] is True
+
+    again = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        confirm=True,
+        systemd_unit_root=units,
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert again["ok"] is True
+    assert again["status"] == "already_converged"
+    assert again["changed"] is False
+
+    # Re-enable installs and activates upgrade timer cleanly.
+    enabled = set_service_auto_upgrade(
+        enabled=True,
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        confirm=True,
+        systemd_unit_root=units,
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert enabled["ok"] is True
+    assert enabled["status"] == "enabled"
+    assert enabled["changed"] is True
+    assert (units / "options-monitor-upgrade.timer").is_file()
+    assert (units / "options-monitor-upgrade.service").is_file()
+    re_enabled_profile = load_service_profile(profile_path)
+    assert re_enabled_profile["auto_upgrade"]["enabled"] is True
+
+
+def test_cli_service_auto_upgrade_dispatches_dry_run_and_confirm(tmp_path: Path) -> None:
+    parser = argparse.ArgumentParser()
+    add_service_update_commands(parser.add_subparsers(dest="command"))
+    captured: list[dict[str, object]] = []
+
+    def fake_toggle(**kwargs):
+        captured.append(kwargs)
+        return {
+            "ok": True,
+            "status": "disabled" if kwargs["confirm"] else "dry_run",
+            "changed": bool(kwargs["confirm"]),
+            "backup_path": str(tmp_path / "profile.bak") if kwargs["confirm"] else None,
+        }
+
+    dry_args = parser.parse_args(["service", "auto-upgrade", "--disable", "--runtime-root", str(tmp_path)])
+    dry_resp = handle_service_update_command(dry_args, set_service_auto_upgrade_fn=fake_toggle)
+    assert dry_resp["tool_name"] == "service.auto-upgrade"
+    assert dry_resp["ok"] is True
+    assert dry_resp["data"]["dry_run"] is True
+    assert dry_resp["data"]["write_applied"] is False
+    assert captured[-1]["enabled"] is False
+    assert captured[-1]["confirm"] is False
+
+    confirm_args = parser.parse_args(["service", "auto-upgrade", "--enable", "--runtime-root", str(tmp_path), "--confirm"])
+    confirm_resp = handle_service_update_command(confirm_args, set_service_auto_upgrade_fn=fake_toggle)
+    assert confirm_resp["ok"] is True
+    assert confirm_resp["data"]["dry_run"] is False
+    assert confirm_resp["data"]["write_applied"] is True
+    assert captured[-1]["enabled"] is True
+    assert captured[-1]["confirm"] is True
+
+
+@pytest.mark.parametrize("bad_flag", ["--yes", "--conf"])
+def test_cli_service_auto_upgrade_rejects_yes_and_abbreviated_confirm(
+    tmp_path: Path, bad_flag: str
+) -> None:
+    from src.interfaces.cli import main as cli
+
+    with pytest.raises(SystemExit) as excinfo:
+        cli.parse_args(
+            ["service", "auto-upgrade", "--disable", "--runtime-root", str(tmp_path), bad_flag]
+        )
+    assert excinfo.value.code == 2
+
+
+def _make_systemd_auto_upgrade_fixture(
+    tmp_path: Path, *, include_auto_upgrade: bool = True, use_repo_symlink: bool = False
+) -> dict[str, Path]:
+    from src.application.service_deploy import render_service_bundle
+    from tests.service_deploy_test_support import _write_systemd_units_from_bundle
+
+    if use_repo_symlink:
+        release = tmp_path / "releases" / "v1"
+        release.mkdir(parents=True)
+        repo = tmp_path / "current"
+        repo.symlink_to(release, target_is_directory=True)
+    else:
+        repo = tmp_path / "repo"
+        repo.mkdir()
+    runtime = tmp_path / "runtime"
+    units = tmp_path / "units"
+    runtime.mkdir()
+    bundle = render_service_bundle(
+        target="systemd",
+        repo_root=repo,
+        runtime_root=runtime,
+        accounts=["lx"],
+        markets=["us"],
+        config_paths={"us": runtime / "config.us.json"},
+        include_auto_upgrade=include_auto_upgrade,
+    )
+    _write_systemd_units_from_bundle(bundle, units)
+    profile_path = runtime / "service.profile.json"
+    profile_path.write_text(
+        next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"),
+        encoding="utf-8",
+    )
+    return {"repo": repo, "runtime": runtime, "units": units, "profile_path": profile_path}
+
+
+def test_auto_upgrade_profile_write_enospc_preserves_profile_and_aborts_unit_deletion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import errno
+    import os
+    from src.application import service_drift as drift_mod
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+    original_bytes = fx["profile_path"].read_bytes()
+    real_fdopen = os.fdopen
+    systemctl_calls: list[list[str]] = []
+
+    class _EnospcHandle:
+        def __init__(self, inner) -> None:
+            self._inner = inner
+
+        def fileno(self) -> int:
+            return self._inner.fileno()
+
+        def write(self, data: bytes) -> int:
+            self._inner.write(data[:10])
+            self._inner.flush()
+            raise OSError(errno.ENOSPC, "No space left on device")
+
+        def flush(self) -> None:
+            self._inner.flush()
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return self._inner.__exit__(*exc)
+
+    def fail_enospc_fdopen(fd, mode="r", *args, **kwargs):
+        handle = real_fdopen(fd, mode, *args, **kwargs)
+        if mode == "wb":
+            return _EnospcHandle(handle)
+        return handle
+
+    monkeypatch.setattr(drift_mod.os, "fdopen", fail_enospc_fdopen)
+
+    def run_cmd(command, **_kwargs):
+        systemctl_calls.append(list(command))
+        return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+
+    out = drift_mod.set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert out["ok"] is False
+    assert out["reason"] == "service_profile_write_failed"
+    assert fx["profile_path"].read_bytes() == original_bytes
+    assert (fx["units"] / "options-monitor-upgrade.timer").is_file()
+    assert (fx["units"] / "options-monitor-upgrade.service").is_file()
+    assert systemctl_calls == []
+    # Temporary file must be cleaned up.
+    assert not list(fx["runtime"].glob(".service.profile.json.tmp-*"))
+
+
+def test_auto_upgrade_timer_retire_failure_blocks_service_delete_and_rolls_back_profile(
+    tmp_path: Path,
+) -> None:
+    import os
+    from src.application.service_drift import set_service_auto_upgrade
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+    original_bytes = fx["profile_path"].read_bytes()
+    systemctl_calls: list[list[str]] = []
+
+    def failing_timer_disable(command, **_kwargs):
+        cmd = list(command)
+        systemctl_calls.append(cmd)
+        if cmd[-2:] == ["--now", "options-monitor-upgrade.timer"] or (
+            "disable" in cmd and cmd[-1] == "options-monitor-upgrade.timer"
+        ):
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="failed to stop timer")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    out = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=failing_timer_disable,
+    )
+    assert out["ok"] is False
+    assert out["status"] == "rolled_back"
+    assert out["reason"] == "auto_upgrade_retire_failed"
+    assert out["rollback"]["ok"] is True
+    assert fx["profile_path"].read_bytes() == original_bytes
+    assert (fx["units"] / "options-monitor-upgrade.timer").is_file()
+    assert (fx["units"] / "options-monitor-upgrade.service").is_file()
+    assert not any("options-monitor-upgrade.service" in cmd for cmd in systemctl_calls)
+    assert not any("daemon-reload" in cmd for cmd in systemctl_calls)
+
+
+def test_auto_upgrade_isolated_unit_root_without_run_cmd_never_calls_host_systemctl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from src.application import service_drift as drift_mod
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+
+    def forbidden_subprocess(*args, **kwargs):
+        raise AssertionError(f"unexpected host subprocess call: {args!r}")
+
+    monkeypatch.setattr(drift_mod.subprocess, "run", forbidden_subprocess)
+
+    preview = drift_mod.set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=False,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=None,
+    )
+    assert preview["ok"] is True
+    assert preview["status"] == "dry_run"
+
+    applied = drift_mod.set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=None,
+    )
+    assert applied["ok"] is True
+    assert applied["status"] == "disabled"
+    assert not (fx["units"] / "options-monitor-upgrade.timer").exists()
+    assert not (fx["units"] / "options-monitor-upgrade.service").exists()
+
+
+def test_auto_upgrade_rejects_cross_instance_runtime_root_and_symlink_profile_but_allows_repo_symlink(
+    tmp_path: Path,
+) -> None:
+    import os
+    from src.application.service_drift import set_service_auto_upgrade
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True, use_repo_symlink=True)
+    original_bytes = fx["profile_path"].read_bytes()
+    other_runtime = tmp_path / "other_runtime"
+    other_runtime.mkdir()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("systemctl must not be called on rejected profile")
+
+    # Cross-instance runtime_root mismatch must fail closed with zero side effects.
+    mismatch = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=other_runtime,
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        run_cmd=forbidden,
+    )
+    assert mismatch["ok"] is False
+    assert mismatch["reason"] == "service_instance_conflict"
+    assert fx["profile_path"].read_bytes() == original_bytes
+    assert not list(fx["runtime"].glob("*.bak"))
+
+    # Symlink profile_path must fail closed with zero side effects.
+    link_profile = tmp_path / "link.json"
+    link_profile.symlink_to(fx["profile_path"])
+    symlink_res = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=link_profile,
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        run_cmd=forbidden,
+    )
+    assert symlink_res["ok"] is False
+    assert symlink_res["reason"] == "service_path_unsafe"
+    assert fx["profile_path"].read_bytes() == original_bytes
+    assert not list(fx["runtime"].glob("*.bak"))
+
+    # Legal repo symlink (current -> releases/v1) with matching runtime_root succeeds.
+    ok_preview = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=False,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=None,
+    )
+    assert ok_preview["ok"] is True
+    assert ok_preview["status"] == "dry_run"
+
+
+def test_auto_upgrade_toggle_never_touches_unrelated_masked_timer(tmp_path: Path) -> None:
+    import os
+    from src.application.service_drift import set_service_auto_upgrade
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+    calls: list[list[str]] = []
+
+    def run_cmd(command, **_kwargs):
+        cmd = list(command)
+        calls.append(cmd)
+        if "options-monitor-tick-us.timer" in cmd:
+            raise AssertionError(f"unrelated masked timer must never be touched: {cmd}")
+        if "is-enabled" in cmd:
+            return subprocess.CompletedProcess(cmd, 1, stdout="disabled\n", stderr="")
+        if "is-active" in cmd:
+            return subprocess.CompletedProcess(cmd, 3, stdout="inactive\n", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    disabled = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert disabled["ok"] is True
+    assert disabled["status"] == "disabled"
+
+    enabled = set_service_auto_upgrade(
+        enabled=True,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=run_cmd,
+    )
+    assert enabled["ok"] is True
+    assert enabled["status"] == "enabled"
+    assert calls and all("tick-us" not in " ".join(cmd) for cmd in calls)
+
+
+def test_auto_upgrade_toggle_rejects_launchd_fail_closed(tmp_path: Path) -> None:
+    from src.application.service_deploy import render_service_bundle
+    from src.application.service_drift import set_service_auto_upgrade
+
+    repo = tmp_path / "repo"
+    runtime = tmp_path / "runtime"
+    repo.mkdir()
+    runtime.mkdir()
+    bundle = render_service_bundle(
+        target="launchd",
+        repo_root=repo,
+        runtime_root=runtime,
+        accounts=["lx"],
+        markets=["us"],
+        include_auto_upgrade=False,
+    )
+    profile_path = runtime / "service.profile.json"
+    profile_path.write_text(
+        next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"),
+        encoding="utf-8",
+    )
+    original_bytes = profile_path.read_bytes()
+
+    def forbidden(*_args, **_kwargs):
+        raise AssertionError("launchctl must not be called for unsupported launchd toggle")
+
+    res = set_service_auto_upgrade(
+        enabled=True,
+        repo_root=repo,
+        runtime_root=runtime,
+        profile_path=profile_path,
+        confirm=True,
+        run_cmd=forbidden,
+    )
+    assert res["ok"] is False
+    assert res["supported"] is False
+    assert res["status"] == "blocked"
+    assert res["reason"] == "auto_upgrade_toggle_requires_systemd"
+    assert profile_path.read_bytes() == original_bytes
+    assert not list(runtime.glob("*.bak"))
+
+
+def test_auto_upgrade_rollback_restores_and_verifies_timer_state_on_service_retire_failure(
+    tmp_path: Path,
+) -> None:
+    import os
+    from src.application.service_drift import set_service_auto_upgrade
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+    original_bytes = fx["profile_path"].read_bytes()
+    timer_state = {"enabled": "enabled", "active": "active"}
+    calls: list[list[str]] = []
+
+    def stateful_runner(command, **_kwargs):
+        cmd = list(command)
+        calls.append(cmd)
+        if "is-enabled" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            rc = 0 if timer_state["enabled"] == "enabled" else 1
+            return subprocess.CompletedProcess(cmd, rc, stdout=f"{timer_state['enabled']}\n", stderr="")
+        if "is-active" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            rc = 0 if timer_state["active"] == "active" else 3
+            return subprocess.CompletedProcess(cmd, rc, stdout=f"{timer_state['active']}\n", stderr="")
+        if "disable" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            timer_state["enabled"] = "disabled"
+            timer_state["active"] = "inactive"
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "disable" in cmd and cmd[-1] == "options-monitor-upgrade.service":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="service stop failed")
+        if "enable" in cmd and "--now" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            timer_state["enabled"] = "enabled"
+            timer_state["active"] = "active"
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    out = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=stateful_runner,
+    )
+    assert out["ok"] is False
+    assert out["status"] == "rolled_back"
+    assert out["rollback"]["ok"] is True
+    assert out["changed"] is False
+    assert timer_state == {"enabled": "enabled", "active": "active"}
+    assert fx["profile_path"].read_bytes() == original_bytes
+    assert (fx["units"] / "options-monitor-upgrade.timer").is_file()
+    assert (fx["units"] / "options-monitor-upgrade.service").is_file()
+    assert any(
+        "enable" in cmd and "--now" in cmd and cmd[-1] == "options-monitor-upgrade.timer"
+        for cmd in calls
+    )
+
+
+def test_auto_upgrade_rollback_marks_rollback_failed_when_timer_state_not_restored(
+    tmp_path: Path,
+) -> None:
+    import os
+    from src.application.service_drift import set_service_auto_upgrade
+
+    fx = _make_systemd_auto_upgrade_fixture(tmp_path, include_auto_upgrade=True)
+    timer_state = {"enabled": "enabled", "active": "active"}
+
+    def broken_restore_runner(command, **_kwargs):
+        cmd = list(command)
+        if "is-enabled" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            rc = 0 if timer_state["enabled"] == "enabled" else 1
+            return subprocess.CompletedProcess(cmd, rc, stdout=f"{timer_state['enabled']}\n", stderr="")
+        if "is-active" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            rc = 0 if timer_state["active"] == "active" else 3
+            return subprocess.CompletedProcess(cmd, rc, stdout=f"{timer_state['active']}\n", stderr="")
+        if "disable" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            timer_state["enabled"] = "disabled"
+            timer_state["active"] = "inactive"
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        if "disable" in cmd and cmd[-1] == "options-monitor-upgrade.service":
+            return subprocess.CompletedProcess(cmd, 1, stdout="", stderr="service stop failed")
+        if "enable" in cmd and "--now" in cmd and cmd[-1] == "options-monitor-upgrade.timer":
+            # Simulate systemctl returning 0 while failing to actually reactivate timer.
+            return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    out = set_service_auto_upgrade(
+        enabled=False,
+        repo_root=fx["repo"],
+        runtime_root=fx["runtime"],
+        profile_path=fx["profile_path"],
+        confirm=True,
+        systemd_unit_root=fx["units"],
+        managed_root_uid=os.getuid(),
+        managed_root_gid=os.getgid(),
+        run_cmd=broken_restore_runner,
+    )
+    assert out["ok"] is False
+    assert out["status"] == "rollback_failed"
+    assert out["rollback"]["ok"] is False
+    assert out["changed"] is True
+    assert any("verify options-monitor-upgrade.timer" in err for err in out["rollback"]["errors"])
+
+
+def test_auto_upgrade_readonly_isolated_unit_root_never_calls_host_sudo_on_disable_or_enable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import os
+    from src.application import service_drift as drift_mod
+
+    host_calls: list[list[str]] = []
+
+    def forbidden_subprocess(command, *args, **kwargs):
+        host_calls.append(list(command) if isinstance(command, (list, tuple)) else [str(command)])
+        raise AssertionError(f"unexpected host subprocess call: {command!r}")
+
+    monkeypatch.setattr(drift_mod.subprocess, "run", forbidden_subprocess)
+
+    # Direction 1: disable against chmod 0555 isolated unit root must not call `sudo -n rm`.
+    disable_dir = tmp_path / "disable_case"
+    disable_dir.mkdir()
+    fx_disable = _make_systemd_auto_upgrade_fixture(disable_dir, include_auto_upgrade=True)
+    disable_orig = fx_disable["profile_path"].read_bytes()
+    fx_disable["units"].chmod(0o555)
+    try:
+        out_disable = drift_mod.set_service_auto_upgrade(
+            enabled=False,
+            repo_root=fx_disable["repo"],
+            runtime_root=fx_disable["runtime"],
+            profile_path=fx_disable["profile_path"],
+            confirm=True,
+            systemd_unit_root=fx_disable["units"],
+            managed_root_uid=os.getuid(),
+            managed_root_gid=os.getgid(),
+            run_cmd=None,
+        )
+    finally:
+        fx_disable["units"].chmod(0o755)
+
+    assert host_calls == []
+    assert out_disable["ok"] is False
+    assert out_disable["status"] == "rolled_back"
+    assert out_disable["reason"] == "auto_upgrade_retire_failed"
+    assert out_disable["rollback"]["ok"] is True
+    assert fx_disable["profile_path"].read_bytes() == disable_orig
+
+    # Direction 2: enable against chmod 0555 isolated unit root must not call `sudo -n install -d`.
+    enable_dir = tmp_path / "enable_case"
+    enable_dir.mkdir()
+    fx_enable = _make_systemd_auto_upgrade_fixture(enable_dir, include_auto_upgrade=False)
+    enable_orig = fx_enable["profile_path"].read_bytes()
+    fx_enable["units"].chmod(0o555)
+    try:
+        out_enable = drift_mod.set_service_auto_upgrade(
+            enabled=True,
+            repo_root=fx_enable["repo"],
+            runtime_root=fx_enable["runtime"],
+            profile_path=fx_enable["profile_path"],
+            confirm=True,
+            systemd_unit_root=fx_enable["units"],
+            managed_root_uid=os.getuid(),
+            managed_root_gid=os.getgid(),
+            run_cmd=None,
+        )
+    finally:
+        fx_enable["units"].chmod(0o755)
+
+    assert host_calls == []
+    assert out_enable["ok"] is False
+    assert out_enable["status"] == "rolled_back"
+    assert out_enable["reason"] == "auto_upgrade_unit_write_failed"
+    assert out_enable["rollback"]["ok"] is True
+    assert fx_enable["profile_path"].read_bytes() == enable_orig

@@ -103,6 +103,7 @@ _CLI_SYMBOL_MODULES = {
         "service_upgrade",
         "service_upgrade_check",
         "service_upgrade_verify",
+        "set_service_auto_upgrade",
         "write_service_bundle",
     ),
     "src.interfaces.cli.settings_ops": (
@@ -567,6 +568,7 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
                 service_status_from_profile_fn=_lazy_cli_symbol("service_status_from_profile"),
                 write_service_bundle_fn=_lazy_cli_symbol("write_service_bundle"),
                 service_drift_fn=_lazy_cli_symbol("service_drift"),
+                set_service_auto_upgrade_fn=_lazy_cli_symbol("set_service_auto_upgrade"),
                 capture_preserved_timer_activation_states_fn=_lazy_cli_symbol("capture_preserved_timer_activation_states"),
                 service_cleanup_fn=_lazy_cli_symbol("service_cleanup"),
                 service_upgrade_check_fn=_lazy_cli_symbol("service_upgrade_check"),

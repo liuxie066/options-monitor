@@ -40,6 +40,13 @@ def _generated_profile(
 
 def _state_run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
     """Report every probed unit as ``active``/``enabled``."""
+    if command[1] == "show" and "--" in command:
+        units = command[command.index("--") + 1 :]
+        sections = [
+            f"Id={unit}\nActiveState=active\nUnitFileState=enabled\nResult=success\nExecMainStatus=0"
+            for unit in units
+        ]
+        return subprocess.CompletedProcess(command, 0, stdout="\n\n".join(sections) + "\n", stderr="")
     state = "active" if command[1] == "is-active" else "enabled"
     return subprocess.CompletedProcess(command, 0, stdout=state + "\n", stderr="")
 
@@ -79,8 +86,7 @@ def test_generated_profile_drives_deduplicated_market_inventory(tmp_path: Path) 
 
     def run_cmd(command, **kwargs):  # type: ignore[no-untyped-def]
         assert kwargs["timeout"] <= 1.0
-        state = "active" if command[1] == "is-active" else "enabled"
-        return subprocess.CompletedProcess(command, 0, stdout=state + "\n", stderr="")
+        return _state_run_cmd(command, **kwargs)
 
     value = _us_inventory(profile, run_cmd=run_cmd)
 
@@ -142,6 +148,13 @@ def test_inventory_preserves_systemd_unknown_reasons_without_raw_output(tmp_path
     _runtime, profile = _generated_profile(tmp_path, markets=["us"])
 
     def run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
+        if command[1] == "show" and "--" in command:
+            units = command[command.index("--") + 1 :]
+            sections = [
+                f"Id={unit}\nActiveState=failed\nUnitFileState=masked\nResult=exit-code\nExecMainStatus=1"
+                for unit in units
+            ]
+            return subprocess.CompletedProcess(command, 0, stdout="\n\n".join(sections) + "\n", stderr="")
         if command[1] == "is-active":
             return subprocess.CompletedProcess(command, 3, stdout="failed\n", stderr="")
         return subprocess.CompletedProcess(command, 1, stdout="masked\n", stderr="")

@@ -8,11 +8,13 @@ from src.application.ledger.api import open_option_execution_preview_repo, verif
 import argparse
 from collections import Counter
 import contextlib
+from contextvars import ContextVar
 from dataclasses import replace
 import hashlib
 import json
 import os
 import queue
+import signal
 import sqlite3
 import sys
 import threading
@@ -140,6 +142,10 @@ from src.infrastructure.futu_gateway import FutuGateway, build_futu_gateway
 
 TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE = 78
 _QUERY_IDLE_SECONDS = 60
+_SUPERVISED_SIGTERM_EXIT_CODE: ContextVar[int | None] = ContextVar(
+    "auto_intake_supervised_sigterm_exit_code",
+    default=None,
+)
 
 
 def _append_evidence_ref(value: Any, evidence_ref: str) -> Any:
@@ -898,14 +904,88 @@ def _bind_push_payload_to_source(
     return out
 
 
+_STOP_SENTINEL = object()
+
+
+class _SignalSafeStopEvent(threading.Event):
+    """Event using an RLock so a SIGTERM handler on the main thread cannot deadlock,
+    recording the exact monotonic timestamp of first set() and waking coordinators."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._cond = threading.Condition(threading.RLock())
+        self._set_at_monotonic: float | None = None
+        self._on_set_callbacks: list[Callable[[], None]] = []
+
+    @property
+    def set_at_monotonic(self) -> float | None:
+        return self._set_at_monotonic
+
+    def register_on_set(self, callback: Callable[[], None]) -> None:
+        with self._cond:
+            if self.is_set():
+                fire_now = True
+            else:
+                self._on_set_callbacks.append(callback)
+                fire_now = False
+        if fire_now:
+            callback()
+
+    def set(self) -> None:
+        callbacks: list[Callable[[], None]] = []
+        with self._cond:
+            if self._set_at_monotonic is None:
+                self._set_at_monotonic = time.monotonic()
+            super().set()
+            if self._on_set_callbacks:
+                callbacks = list(self._on_set_callbacks)
+                self._on_set_callbacks.clear()
+        for callback in callbacks:
+            callback()
+
+
 def _coordinate_listener_sources(
     sources: list[dict[str, Any]],
     *,
     run_source: Callable[[dict[str, Any], threading.Event], int],
     shutdown_timeout_sec: float = 5.0,
+    stop_event: threading.Event | None = None,
 ) -> int:
-    stop_event = threading.Event()
-    results: queue.Queue[int] = queue.Queue()
+    external_stop = stop_event is not None
+    stop_event = stop_event or threading.Event()
+    results: Any = queue.SimpleQueue() if external_stop else queue.Queue()
+
+    watcher_cancel = threading.Event()
+    watcher_thread: threading.Thread | None = None
+    plain_stop_at: list[float] = []
+
+    def _stop_timestamp() -> float:
+        if (
+            isinstance(stop_event, _SignalSafeStopEvent)
+            and stop_event.set_at_monotonic is not None
+        ):
+            return stop_event.set_at_monotonic
+        if plain_stop_at:
+            return plain_stop_at[0]
+        return time.monotonic()
+
+    if external_stop:
+        if isinstance(stop_event, _SignalSafeStopEvent):
+            stop_event.register_on_set(lambda: results.put(_STOP_SENTINEL))
+        else:
+            def _watch_plain_stop() -> None:
+                while not watcher_cancel.is_set():
+                    if stop_event.wait(0.01):
+                        plain_stop_at.append(time.monotonic())
+                        results.put(_STOP_SENTINEL)
+                        return
+
+            watcher_thread = threading.Thread(
+                target=_watch_plain_stop,
+                name="trade-intake-stop-watcher",
+                daemon=True,
+            )
+            watcher_thread.start()
 
     def _worker(source: dict[str, Any]) -> None:
         try:
@@ -925,6 +1005,7 @@ def _coordinate_listener_sources(
     exit_code = 0
     completed = 0
     shutdown_deadline: float | None = None
+    timed_out = False
     timeout_sec = max(0.0, float(shutdown_timeout_sec))
 
     def _record_result(source_code: int) -> None:
@@ -937,35 +1018,58 @@ def _coordinate_listener_sources(
         for thread in threads:
             thread.start()
         while completed < len(threads):
-            # Results wake the coordinator directly. Keep a finite wait on
-            # Windows so Ctrl+C can interrupt an otherwise idle queue.
-            wait_timeout = 0.2 if os.name == "nt" else None
+            if stop_event.is_set() and shutdown_deadline is None:
+                shutdown_deadline = _stop_timestamp() + timeout_sec
+            # Results and external stop sentinels wake the coordinator directly.
+            # Keep a finite wait on Windows so Ctrl+C can interrupt an idle queue.
+            wait_timeout: float | None = 0.2 if os.name == "nt" else None
             if shutdown_deadline is not None:
                 remaining = shutdown_deadline - time.monotonic()
                 if remaining <= 0:
+                    if timeout_sec > 0 or time.monotonic() > shutdown_deadline:
+                        timed_out = True
                     break
                 wait_timeout = remaining if wait_timeout is None else min(wait_timeout, remaining)
             try:
-                source_code = results.get(timeout=wait_timeout)
+                item = results.get(timeout=wait_timeout)
             except queue.Empty:
+                if shutdown_deadline is not None and time.monotonic() >= shutdown_deadline:
+                    timed_out = True
+                    break
                 continue
-            _record_result(source_code)
+            if item is _STOP_SENTINEL:
+                if shutdown_deadline is None:
+                    shutdown_deadline = _stop_timestamp() + timeout_sec
+                continue
+            if shutdown_deadline is not None and time.monotonic() > shutdown_deadline:
+                timed_out = True
+                if item != 0:
+                    _record_result(item)
+                break
+            _record_result(item)
             if shutdown_deadline is None:
                 shutdown_deadline = time.monotonic() + timeout_sec
         for thread in threads:
             remaining = None if shutdown_deadline is None else max(0.0, shutdown_deadline - time.monotonic())
             thread.join(timeout=remaining)
+        if timed_out and exit_code == 0:
+            exit_code = 1
         # A worker can publish its result during the final join. Consume only
-        # results already available; the shared shutdown budget is not extended.
+        # results already available; never accept a late 0 after timeout.
         while completed < len(threads):
             try:
-                _record_result(results.get_nowait())
+                item = results.get_nowait()
             except queue.Empty:
                 break
+            if item is _STOP_SENTINEL:
+                continue
+            if timed_out and item == 0:
+                continue
+            _record_result(item)
         alive_threads = [thread for thread in threads if thread.is_alive()]
         for thread in alive_threads:
             _log(f"[ERROR] listener thread={thread.name} did not stop within {timeout_sec:g} sec")
-        if completed != len(threads) or alive_threads:
+        if timed_out or completed != len(threads) or alive_threads:
             _log(f"[ERROR] listener shutdown incomplete: results={completed}/{len(threads)} alive={len(alive_threads)}")
             if exit_code == 0:
                 exit_code = 1
@@ -974,6 +1078,10 @@ def _coordinate_listener_sources(
         for thread in threads:
             thread.join(timeout=timeout_sec)
         return 0
+    finally:
+        watcher_cancel.set()
+        if watcher_thread is not None:
+            watcher_thread.join(timeout=0.5)
     return exit_code
 
 def main(argv: list[str] | None = None) -> int:
@@ -1444,6 +1552,22 @@ def main(argv: list[str] | None = None) -> int:
     lifecycle_receipt_dispatcher: (
         LifecycleReceiptBatchDispatcher | None
     ) = None
+    stop_event = _SignalSafeStopEvent()
+    previous_sigterm = None
+    installed_sigterm = False
+    sigterm_handled = False
+
+    def _handle_sigterm(_signum: int, _frame: object) -> None:
+        nonlocal sigterm_handled
+        if not sigterm_handled:
+            sigterm_handled = True
+            stop_event.set()
+
+    try:
+        previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
+        installed_sigterm = True
+    except ValueError:
+        pass
     try:
         (
             lifecycle_receipt_dispatcher,
@@ -1463,29 +1587,8 @@ def main(argv: list[str] | None = None) -> int:
             else None
         )
         if len(sources) == 1:
-            return _run_listener_source_loop(
+            rc = _run_listener_source_loop(
                 source=sources[0],
-                repo=repo,
-                cfg=cfg,
-                cfg_path=cfg_path,
-                runtime_root=runtime_root,
-                runtime_root_source=runtime_resolution.source,
-                intake_cfg=intake_cfg,
-                apply_changes=apply_changes,
-                receipt_callback=receipt_callback,
-                process_lock=process_lock,
-                lifecycle_dispatcher_status_fn=(
-                    lifecycle_dispatcher_status_fn
-                ),
-                lifecycle_dispatcher_wakeup_fn=(
-                    lifecycle_dispatcher_wakeup_fn
-                ),
-            )
-
-        return _coordinate_listener_sources(
-            sources,
-            run_source=lambda source, stop_event: _run_listener_source_loop(
-                source=source,
                 repo=repo,
                 cfg=cfg,
                 cfg_path=cfg_path,
@@ -1502,9 +1605,39 @@ def main(argv: list[str] | None = None) -> int:
                 lifecycle_dispatcher_wakeup_fn=(
                     lifecycle_dispatcher_wakeup_fn
                 ),
-            ),
-        )
+            )
+        else:
+            rc = _coordinate_listener_sources(
+                sources,
+                stop_event=stop_event,
+                run_source=lambda source, stop_event: _run_listener_source_loop(
+                    source=source,
+                    repo=repo,
+                    cfg=cfg,
+                    cfg_path=cfg_path,
+                    runtime_root=runtime_root,
+                    runtime_root_source=runtime_resolution.source,
+                    intake_cfg=intake_cfg,
+                    apply_changes=apply_changes,
+                    receipt_callback=receipt_callback,
+                    process_lock=process_lock,
+                    stop_event=stop_event,
+                    lifecycle_dispatcher_status_fn=(
+                        lifecycle_dispatcher_status_fn
+                    ),
+                    lifecycle_dispatcher_wakeup_fn=(
+                        lifecycle_dispatcher_wakeup_fn
+                    ),
+                ),
+            )
+        if rc == 0 and sigterm_handled:
+            supervised_code = _SUPERVISED_SIGTERM_EXIT_CODE.get()
+            if supervised_code is not None:
+                return supervised_code
+        return rc
     finally:
+        if installed_sigterm:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         if lifecycle_receipt_dispatcher is not None:
             lifecycle_receipt_dispatcher.close()
 
@@ -2985,7 +3118,9 @@ def _run_listener_source_loop(
                     )
                     _write_listener_status(status_path, status_state, status="listening", stage="heartbeat", restart_count=restart_count)
                     last_heartbeat_monotonic = now_mono
-                inbox_wakeup.wait(1)
+                if stop.is_set():
+                    break
+                inbox_wakeup.wait(0.2)
                 if stop.wait(0):
                     break
         except KeyboardInterrupt:

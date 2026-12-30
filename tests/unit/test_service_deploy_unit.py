@@ -2602,3 +2602,250 @@ def test_failed_compensation_never_restores_or_starts_incompatible_runtime(
     assert out["runtime_readiness"] == {}
     assert out["config_restore"]["status"] == "skipped"
     assert current.resolve() == target
+
+
+def test_managed_systemd_unit_roles_cover_rendered_units_and_fail_closed(tmp_path: Path) -> None:
+    from src.application.service_deploy import (
+        is_registered_managed_systemd_unit,
+        managed_systemd_unit_role,
+    )
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    config = _write_service_account_config(
+        repo / "config.us.json", _two_futu_service_accounts(tmp_path),
+    )
+    bundle = _render_bundle(
+        repo,
+        tmp_path / "runtime",
+        accounts=["lx", "sy"],
+        markets=["us", "hk"],
+        config_paths={"us": config, "hk": config},
+        include_opend=True,
+        include_auto_upgrade=True,
+        include_quality_monitoring=True,
+        include_feishu_ws=True,
+        feishu_ws_config_key="us",
+        include_wechat_clawbot=True,
+        wechat_clawbot_config_key="us",
+        wechat_clawbot_allowed_senders="fixture-sender",
+        include_secret_credentials=True,
+        deploy_user="liuxie",
+    )
+    files = {item["relative_path"]: item for item in bundle["files"]}
+    profile = json.loads(files["service.profile.json"]["content"])
+
+    rendered_units = {
+        Path(item["install_path"]).name
+        for item in bundle["files"]
+        if item["kind"] in {"systemd_service", "systemd_timer"}
+    }
+    assert rendered_units
+    assert all(is_registered_managed_systemd_unit(name) for name in rendered_units)
+
+    assert managed_systemd_unit_role("options-monitor-trade-intake-alert.service") == "on_failure_oneshot"
+    assert managed_systemd_unit_role("options-monitor-tick-hk.service") == "timer_triggered"
+    assert managed_systemd_unit_role("options-monitor-upgrade.service") == "timer_triggered"
+    assert managed_systemd_unit_role("options-monitor-upgrade.timer") == "timer"
+    assert managed_systemd_unit_role("options-monitor-trade-intake.service") == "resident"
+    assert managed_systemd_unit_role("options-monitor-opend-lx.service") == "resident"
+    assert managed_systemd_unit_role("options-monitor-unregistered.service") == "resident"
+
+    # Never add broad SuccessExitStatus=143 to trade-intake unit.
+    intake = files["systemd/options-monitor-trade-intake.service"]["content"]
+    assert "SuccessExitStatus=" not in intake
+
+    # Preserve alert drop-in binding while keeping alert out of restart/enable lists.
+    assert "systemd/options-monitor-trade-intake-alert.service.d/zzzz-secret-credentials.conf" in files
+    assert "options-monitor-trade-intake-alert.service" not in profile["restart"]["services"]
+    assert all("trade-intake-alert" not in cmd for cmd in bundle["commands"]["enable"])
+
+
+def test_single_service_status_uses_systemctl_show_and_forwards_result(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from src.application import service_deploy
+
+    calls: list[list[str]] = []
+
+    def fake_runner(command, **_kwargs):
+        calls.append(list(command))
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "Id=options-monitor-trade-intake-alert.service\n"
+                "ActiveState=inactive\n"
+                "UnitFileState=static\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            ),
+            stderr="",
+        )
+
+    monkeypatch.setattr(service_deploy, "_STATUS_RUNNER", fake_runner)
+    profile = {
+        "service_provider": "systemd",
+        "services": [{"name": "options-monitor-trade-intake-alert.service"}],
+    }
+    status = service_deploy.service_status_from_profile(profile, include_status=True)
+    assert len(calls) == 1
+    assert calls[0][:3] == [
+        "systemctl",
+        "show",
+        "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+    ]
+    assert calls[0][-1] == "options-monitor-trade-intake-alert.service"
+    row = status["services"][0]
+    assert row["status"] == "warn"
+    assert row["stdout"] == "inactive"
+    assert row["result"] == "success"
+    assert row["exec_main_status"] == "0"
+
+
+@pytest.mark.parametrize(
+    "unit_names",
+    [
+        pytest.param(["options-monitor-trade-intake-alert.service"], id="single-service"),
+        pytest.param(
+            [
+                "options-monitor-trade-intake.service",
+                "options-monitor-trade-intake-alert.service",
+            ],
+            id="multi-service",
+        ),
+    ],
+)
+def test_injected_run_cmd_uses_systemctl_show_and_preserves_result_and_exit_status(
+    unit_names: list[str],
+) -> None:
+    from src.application import service_deploy
+
+    calls: list[list[str]] = []
+
+    def injected_runner(command, **_kwargs):
+        calls.append(list(command))
+        sections = [
+            (
+                f"Id={name}\n"
+                f"ActiveState={'inactive' if name.endswith('-alert.service') else 'active'}\n"
+                f"UnitFileState={'static' if name.endswith('-alert.service') else 'enabled'}\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            )
+            for name in unit_names
+        ]
+        return subprocess.CompletedProcess(command, 0, stdout="\n\n".join(sections), stderr="")
+
+    profile = {
+        "service_provider": "systemd",
+        "services": [{"name": name} for name in unit_names],
+    }
+    status = service_deploy.service_status_from_profile(
+        profile,
+        include_status=True,
+        include_enabled=True,
+        run_cmd=injected_runner,
+    )
+    assert len(calls) == 1
+    assert calls[0][:4] == [
+        "systemctl",
+        "show",
+        "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+        "--",
+    ]
+    assert calls[0][4:] == unit_names
+    for row in status["services"]:
+        assert row["result"] == "success"
+        assert row["exec_main_status"] == "0"
+
+
+def test_systemd_status_payload_rejects_active_service_with_failed_or_missing_result() -> None:
+    from src.application.service_deploy import _systemd_status_payload
+
+    failed = _systemd_status_payload(
+        "options-monitor-trade-intake-alert.service",
+        {"ActiveState": "active", "Result": "exit-code", "ExecMainStatus": "1"},
+    )
+    assert failed["status"] == "warn"
+    assert failed["result"] == "exit-code"
+    assert failed["exec_main_status"] == "1"
+
+    missing = _systemd_status_payload(
+        "options-monitor-trade-intake-alert.service",
+        {"ActiveState": "active"},
+    )
+    assert missing["status"] == "unknown"
+    assert missing["reason"] == "probe_failed"
+
+
+@pytest.mark.parametrize(
+    ("target", "upgrade_unit"),
+    [
+        ("systemd", "options-monitor-upgrade.timer"),
+        ("launchd", "com.options-monitor.upgrade"),
+    ],
+)
+def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false(
+    tmp_path: Path, target: str, upgrade_unit: str
+) -> None:
+    from src.application.service_deploy import render_service_bundle_from_profile
+
+    repo = tmp_path / "repo"
+    runtime = tmp_path / "runtime"
+    repo.mkdir()
+    runtime.mkdir()
+    initial = _render_bundle(
+        repo,
+        runtime,
+        target=target,
+        accounts=["lx"],
+        markets=["us"],
+        include_auto_upgrade=True,
+    )
+    profile = json.loads(
+        next(
+            item["content"]
+            for item in initial["files"]
+            if item["kind"] == "service_profile"
+        )
+    )
+    assert any(item["name"] == upgrade_unit for item in profile["services"])
+
+    # Explicit enabled=False must NOT be pulled back to True by stale services list.
+    profile["auto_upgrade"] = {"enabled": False}
+    rebuilt = render_service_bundle_from_profile(
+        profile,
+        provider=target,
+        repo_root=repo,
+        runtime_root=runtime,
+    )
+    rebuilt_profile = json.loads(
+        next(
+            item["content"]
+            for item in rebuilt["files"]
+            if item["kind"] == "service_profile"
+        )
+    )
+    assert "auto_upgrade" not in rebuilt_profile
+    assert all(item["name"] != upgrade_unit for item in rebuilt_profile["services"])
+    assert all(upgrade_unit not in item["install_path"] for item in rebuilt["files"])
+
+    # Legacy profile with omitted auto_upgrade key keeps legacy inference from services.
+    legacy_profile = dict(profile)
+    legacy_profile.pop("auto_upgrade", None)
+    legacy_rebuilt = render_service_bundle_from_profile(
+        legacy_profile,
+        provider=target,
+        repo_root=repo,
+        runtime_root=runtime,
+    )
+    legacy_rebuilt_profile = json.loads(
+        next(
+            item["content"]
+            for item in legacy_rebuilt["files"]
+            if item["kind"] == "service_profile"
+        )
+    )
+    assert legacy_rebuilt_profile["auto_upgrade"]["enabled"] is True
+    assert any(item["name"] == upgrade_unit for item in legacy_rebuilt_profile["services"])

@@ -7,8 +7,13 @@ from domain.domain.incidents import sanitize_unit_name
 from src.application.quality.intake_checks import trade_intake_runtime_evidence_available
 from src.application.quality.model import check_result, evidence_ref
 from src.application.payload_helpers import parse_utc as _parse_utc
+from src.application.service_deploy import managed_systemd_unit_role
 from src.application.trades.listener_status import (
     NONWORKING_LISTENER_STATUSES, attribution_observation_health, DEFAULT_LISTENER_HEARTBEAT_SECONDS,
+)
+
+_NORMALLY_INACTIVE_UNIT_ROLES = frozenset(
+    {"timer_triggered", "on_failure_oneshot", "boot_oneshot"}
 )
 
 
@@ -21,38 +26,37 @@ def build_runtime_checks(
     runtime_status_errors: list[dict[str, str]] | None = None,
 ) -> list[dict[str, Any]]:
     checks: list[dict[str, Any]] = []
-    service_rows: list[dict[str, Any]] = []
+    service_rows: list[tuple[dict[str, Any], str]] = []
     timer_rows: list[dict[str, Any]] = []
     manual_review = False
     for item in runtime_statuses:
         profile = item.get("service_profile") if isinstance(item.get("service_profile"), dict) else {}
+        provider = str(profile.get("provider") or profile.get("service_provider") or "").strip().lower()
         manual_review = manual_review or bool(profile.get("manual_review_required"))
         for row in profile.get("services") or []:
             if not isinstance(row, dict):
                 continue
             name = str(row.get("name") or "").strip()
-            (timer_rows if name.endswith(".timer") else service_rows).append(row)
+            if name.endswith(".timer"):
+                timer_rows.append(row)
+            else:
+                service_rows.append((row, provider))
 
-    timer_names = {
-        str(item.get("name") or "").strip()
-        for item in timer_rows
-        if str(item.get("name") or "").strip()
-    }
     inactive_oneshot_rows = [
-        item
-        for item in service_rows
-        if _is_nonfailed_timer_triggered_service(item, timer_names=timer_names)
+        row
+        for row, provider in service_rows
+        if _is_normally_inactive_oneshot_service(row, provider=provider)
     ]
     service_statuses = {
-        _effective_service_status(item, timer_names=timer_names)
-        for item in service_rows
+        _effective_service_status(row, provider=provider)
+        for row, provider in service_rows
     }
     inactive_services = sorted(
         {
             safe_name
-            for item in service_rows
-            if _effective_service_status(item, timer_names=timer_names) == "warn"
-            for safe_name in (sanitize_unit_name(item.get("name")),)
+            for row, provider in service_rows
+            if _effective_service_status(row, provider=provider) == "warn"
+            for safe_name in (sanitize_unit_name(row.get("name")),)
             if safe_name is not None
         }
     )
@@ -86,7 +90,7 @@ def build_runtime_checks(
                 "service_count": len(service_rows),
                 **({"manual_review_required": True} if manual_review else {}),
                 "statuses": sorted(service_statuses),
-                "normally_inactive_timer_service_count": len(inactive_oneshot_rows),
+                "normally_inactive_oneshot_service_count": len(inactive_oneshot_rows),
                 **({"inactive_services": inactive_services} if inactive_services else {}),
             },
             expected={"statuses": ["ok"]},
@@ -303,30 +307,59 @@ def build_runtime_checks(
     return checks
 
 
-def _is_nonfailed_timer_triggered_service(
+def _has_systemd_probe_evidence(row: dict[str, Any], *, provider: str = "") -> bool:
+    name = str(row.get("name") or "").strip()
+    if not name.endswith(".service"):
+        return False
+    if provider and provider != "systemd":
+        return False
+    return provider == "systemd" or any(
+        key in row for key in ("stdout", "command", "result", "exec_main_status")
+    )
+
+
+def _is_normally_inactive_oneshot_service(
     row: dict[str, Any],
     *,
-    timer_names: set[str],
+    provider: str = "",
 ) -> bool:
     name = str(row.get("name") or "").strip()
     if not name.endswith(".service"):
         return False
-    paired_timer = f"{name.removesuffix('.service')}.timer"
-    return (
-        paired_timer in timer_names
-        and str(row.get("status") or "").strip().lower() == "warn"
-        and str(row.get("stdout") or "").strip().lower() in {"activating", "inactive"}
-    )
+    if provider and provider != "systemd":
+        return False
+    if managed_systemd_unit_role(name) not in _NORMALLY_INACTIVE_UNIT_ROLES:
+        return False
+    if str(row.get("status") or "").strip().lower() != "warn":
+        return False
+    raw_stdout = row.get("stdout")
+    if not isinstance(raw_stdout, str) or raw_stdout.strip() not in {"activating", "inactive"}:
+        return False
+    raw_result = row.get("result")
+    if not isinstance(raw_result, str) or raw_result.strip() != "success":
+        return False
+    raw_exec_status = row.get("exec_main_status")
+    if not isinstance(raw_exec_status, str) or raw_exec_status.strip() != "0":
+        return False
+    return True
 
 
-def _effective_service_status(
-    row: dict[str, Any],
-    *,
-    timer_names: set[str],
-) -> str:
-    if _is_nonfailed_timer_triggered_service(row, timer_names=timer_names):
+def _effective_service_status(row: dict[str, Any], *, provider: str = "") -> str:
+    if _is_normally_inactive_oneshot_service(row, provider=provider):
         return "ok"
-    return str(row.get("status") or "").strip().lower()
+    raw_status = str(row.get("status") or "").strip().lower()
+    if raw_status == "ok" and _has_systemd_probe_evidence(row, provider=provider):
+        raw_result = row.get("result")
+        unit_result = raw_result.strip() if isinstance(raw_result, str) else ""
+        raw_exec_status = row.get("exec_main_status")
+        exec_main_status = raw_exec_status.strip() if isinstance(raw_exec_status, str) else ""
+        if not unit_result:
+            return "unknown"
+        if unit_result != "success":
+            return "warn"
+        if exec_main_status and exec_main_status != "0":
+            return "warn"
+    return raw_status
 
 
 def runtime_verdict(checks: list[dict[str, Any]]) -> str:

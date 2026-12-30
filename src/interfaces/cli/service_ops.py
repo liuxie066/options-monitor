@@ -24,6 +24,7 @@ from src.application.service_drift import (
     SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
     service_drift,
     export_service_drift,
+    set_service_auto_upgrade,
 )
 from src.application.service_upgrade import (
     ServiceTransitionError,
@@ -85,6 +86,7 @@ def handle_service_update_command(
     service_status_from_profile_fn: Callable[..., dict[str, Any]] = service_status_from_profile,
     write_service_bundle_fn: Callable[..., list[str]] = write_service_bundle,
     service_drift_fn: Callable[..., dict[str, Any]] = service_drift,
+    set_service_auto_upgrade_fn: Callable[..., dict[str, Any]] = set_service_auto_upgrade,
     capture_preserved_timer_activation_states_fn: Callable[..., dict[str, dict[str, str]]] = capture_preserved_timer_activation_states,
     service_cleanup_fn: Callable[..., dict[str, Any]] = service_cleanup,
     service_lifecycle_fn: Callable[..., dict[str, Any]] = service_lifecycle,
@@ -269,6 +271,27 @@ def handle_service_update_command(
         ok = data.get("summary", {}).get("ok") is True
         return build_response(tool_name="service.drift", ok=ok, data=data)
 
+    if args.command == "service" and args.service_command == "auto-upgrade":
+        confirmed = bool(getattr(args, "confirm", False))
+        data = set_service_auto_upgrade_fn(
+            enabled=bool(args.enable),
+            repo_root=args.repo_root or repo_base_fn(),
+            runtime_root=args.runtime_root,
+            profile_path=args.profile_path,
+            confirm=confirmed,
+        )
+        data = _service_write_contract(
+            data,
+            confirmed=confirmed,
+            rollback_hint=(
+                "restore the reported service.profile.json backup and run service drift --confirm"
+            ),
+        )
+        return build_response(
+            tool_name="service.auto-upgrade",
+            ok=bool(data.get("ok")),
+            data=data,
+        )
     if args.command == "service" and args.service_command == "cleanup":
         confirmed = _confirmed(args)
         data = service_cleanup_fn(

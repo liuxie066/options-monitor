@@ -211,6 +211,23 @@ def get_service_spec() -> CommandGroupSpec:
                 ),
             ),
             ActionSpec(
+                name="auto-upgrade",
+                command="om service auto-upgrade",
+                description="Preview or converge opt-in automatic release upgrade units and profile.",
+                help="preview or converge opt-in automatic release upgrade units and profile",
+                public=False,
+                allow_abbrev=False,
+                mutex_groups=(MutexGroupSpec("toggle", required=True),),
+                parameters=(
+                    ParamSpec("enable", ("--enable",), "boolean", action="store_true", mutex_group="toggle", help="enable daily auto-upgrade unit/timer in profile and host"),
+                    ParamSpec("disable", ("--disable",), "boolean", action="store_true", mutex_group="toggle", help="disable and retire auto-upgrade unit/timer from profile and host"),
+                    ParamSpec("repo_root", ("--repo-root",), default=None),
+                    ParamSpec("runtime_root", ("--runtime-root",), default="/var/lib/options-monitor"),
+                    ParamSpec("profile_path", ("--profile-path",), default=None),
+                    ParamSpec("confirm", ("--confirm",), "boolean", action="store_true", help="update service.profile.json and reconcile auto-upgrade units; dry-run by default"),
+                ),
+            ),
+            ActionSpec(
                 name="backup-layout",
                 command="om service backup-layout",
                 description="Show canonical backup paths without writing.",
