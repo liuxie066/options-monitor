@@ -116,7 +116,6 @@ allowlists are not supported runtime controls.
 ./om bot commands
 ./om bot capabilities
 ./om bot llm-check
-./om bot run --text "当前期权风险主要集中在哪里" --config-key us
 ```
 
 Real-model Bot runs can send private OM evidence to the configured provider

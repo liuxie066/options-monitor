@@ -303,7 +303,7 @@ Feishu long-connection、WeChat ClawBot 和本地 Bot 共享 Control/Bot 安全�
 
 简报的 `notifications.daily_brief.max_total_items` 默认 `40`，严格接受整数 `1..40`，限制单账户、单市场、单份报告完整展开的卡片总数。`max_close_items`、`max_roll_up_items`、`max_roll_down_items` 分别控制平仓、CC 上移、Put 下移，默认分别为 `5`、`3`、`3`，严格接受整数 `0..20`；`0` 只取消对应分区条数上限，整份和正文／渠道大小限制继续生效。三个分区彼此独立，不借名额；各开仓策略沿用 `max_candidates_per_strategy` 默认 `3`、整数 `1..20`，不消耗持仓分区额度。上述整数均拒绝布尔、浮点、字符串和 `null`。
 
-旧 `notifications.daily_brief.max_items_per_account`（整数 `0..20`）及 `max_actions_per_priority`（整数 `1..20`）继续校验并提示弃用，但不再分配名额；使用 `om config migrate-switches` 显式删除，不自动复制旧值到新键。`close_advice.max_items_per_account` 保留给独立 Close Advice，Daily Brief 使用全部领域合格平仓行生成来源与 action，再按独立 `max_close_items` 展示。每个有效固定批次仍需报告，包括正常无变化与真实空态，额度不控制报告频率。迁移步骤、建议与卡片计数区别见[通知简报条数与配置迁移](docs/NOTIFICATION_BRIEF_SELECTION.md)。
+旧 `notifications.daily_brief.max_items_per_account`（整数 `0..20`）及 `max_actions_per_priority`（整数 `1..20`）继续校验并提示弃用，但不再分配名额；请从 `config.yaml` 中显式删除，不自动复制旧值到新键。`close_advice.max_items_per_account` 保留给独立 Close Advice，Daily Brief 使用全部领域合格平仓行生成来源与 action，再按独立 `max_close_items` 展示。每个有效固定批次仍需报告，包括正常无变化与真实空态，额度不控制报告频率。字段规则与卡片计数区别见[通知简报条数与配置迁移](docs/NOTIFICATION_BRIEF_SELECTION.md)。
 
 发送前先检查：
 
@@ -440,38 +440,17 @@ service profile 应记录这些显式路径。升级时缺少 YAML authoring sou
 ## 配置开关迁移
 
 新配置的 `notifications.enabled` 默认 `false`，只有显式开启才允许主动通知。
-旧配置升级前先运行 `om config migrate-switches --config-yaml <path> --runtime-root <root>`。
-预览会删除无效的 `bot.toolsets`、`bot.tool_loading_mode`、
-`notifications.daily_brief.enabled`、`features.wheel.enabled` 和
-`trade_intake.combo_reconciliation.default_mode`，以及根层和市场层已弃用的
-`notifications.daily_brief.max_items_per_account`、`notifications.daily_brief.max_actions_per_priority`。
-旧展示键先按原范围严格校验；非法值使迁移冲突，不会自动修正。已有新分区／总额键和
-`close_advice.max_items_per_account` 保留，不复制旧混合额度。账户级组合归因模式和 Wheel 激活历史仍保留。
-新键缺省时平仓默认五条，上移与下移各三条，消息可能比旧混合五条更长，迁移前须核对展示量。
-旧通知总开关缺省时，预览会明确补为 `true` 以保留原意；市场级显式关闭仍然关闭。
-
-核对 `changes`、目标路径及两个哈希后，使用同一命令加上 `--apply --confirm`、
-`--expected-source-sha256 <before_sha256>` 和 `--expected-preview-sha256 <preview_sha256>`。
-发布使用现有配置事务，备份 YAML、重建所有已配置市场及 Bot，并读回校验。
-发生冲突时不会猜测 `holdings_account` 的账户映射，也不会代替 `om bot migrate` 迁移旧存储。
-重复使用旧预览会因源内容变化被拒绝；需重新预览。新建配置无需运行迁移。
+一次性 `om config migrate-switches` 迁移入口已随生产配置收敛退役；若历史 `config.yaml` 仍包含无效旧键（`bot.toolsets`、`bot.tool_loading_mode`、`notifications.daily_brief.enabled`、`features.wheel.enabled`、`trade_intake.combo_reconciliation`、`assistant` 或已弃用的 `notifications.daily_brief.max_items_per_account` / `max_actions_per_priority`），请在 `config.yaml` 中显式清理后使用 `om config validate` 与 `om config build` 重新生成运行配置。
 
 Wheel 使用 `om wheel activation` 管理账户窗口；配置字段删除不会开启或关闭账本窗口。
 组合归因未列出的账户固定为 `off`，仅配置实际需要的账户模式。
 
 ### 配置意图与实际就绪
 
-`bot.enabled` 是 Bot 唯一启用开关，默认关闭，统一控制新入站命令处理和模型对话。
+`bot.enabled` 是 Bot 唯一启用开关，默认关闭，统一控制新入站确定性命令处理。
 已受理分析的可信取消通道保留，关闭 Bot 后仍可停止在途分析；替代分析仍需开启 Bot。
 `om bot configure` 保存该开关；关闭后仍可使用本地配置、状态与诊断命令。保存配置不启动服务。
-本地 `bot run --model-config-json` 只覆盖模型选择，也必须存在已开启的 Bot 配置；
-无外部调用的显式 eval fixture 不受运行配置依赖影响。
-
-旧 `assistant` 配置通过 `om config migrate-switches` 显式迁移为顶层 `bot`；
-旧总开关（缺省 true）与旧 `assistant.bot.enabled`（缺省 false）都开启才迁为开启。
-模型配置、市场读权限一并保留；新旧根同时存在时拒绝迁移。
-先查看预览，再使用预览哈希确认发布；生成 `resolved/config.bot.json`，旧快照不再被加载，
-也不会自动删除。服务路径更新应在另行授权的部署流程中执行。
+旧 `bot run` / `bot eval` 本地模型入口及顶层 `assistant` 配置键均已退役。
 
 `config explain` 和 runtime status 的配置摘要只证明发布的配置意图。Bot diagnostics
 区分 `configured_enabled` 与配置就绪；`live_requested` 仅记录请求，当前诊断不执行模型探测，`live_checked=false`；
