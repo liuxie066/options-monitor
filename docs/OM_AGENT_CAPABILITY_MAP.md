@@ -11,7 +11,7 @@ and Bot design are defined in [ARCHITECTURE.md](ARCHITECTURE.md) and
 |---|---|---|
 | Native CLI (Human & External Agents) | `./om` (`--version`, `--schema`, `--json`) | `src/interfaces/cli/main.py` + `src/interfaces/cli/registry.py` + `src/interfaces/cli/specs/` (`schema_registry.py` compat facade) + root `SKILL.md` |
 | Deterministic Control | `./om bot handle` / `./om channel feishu` | explicit slash command parser, pending-operation store, and `src/application/bot/control/` |
-| Built-in Bot & Local Optional `/prompt` | free-form text / `/prompt` through `./om bot handle`, `./om bot run`, or `./om analysis` | Bot Service + Host + `om_chat` Agent (private internal `agent_tool_registry` / `agent_tools/`); `/prompt` and weekly post-analysis are local-only optional capabilities (disabled when host `codex` is absent) |
+| Built-in Bot & Local Optional `/prompt` | deterministic control & local `/prompt` through `./om bot handle` or `./om analysis` | Bot Control + Host store (private internal `agent_tool_registry` / `agent_tools/`); `/prompt` and weekly post-analysis are local-only optional capabilities (disabled when host `codex` is absent); legacy `./om bot run` / `eval` model entries are retired |
 
 The external CLI Tool Gateway (`./om tools` and `./om-agent`) has been retired.
 `om agent` and `om assistant` remain compatible aliases of `om bot`. External

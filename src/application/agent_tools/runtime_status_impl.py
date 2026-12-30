@@ -570,16 +570,9 @@ def _compatibility_notification_info(path: Path, *, base: Path, max_chars: int) 
     }
 
 
-def _deprecated_notification_alias(payload: dict[str, Any]) -> dict[str, Any]:
-    return {**payload, "deprecated_field": True}
-
-
 def _compatibility_notification_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
     canonical = payload.get("compatibility_notification")
-    if isinstance(canonical, dict):
-        return canonical
-    legacy = payload.get("notification")
-    return legacy if isinstance(legacy, dict) else {}
+    return canonical if isinstance(canonical, dict) else {}
 
 
 def _notification_authority_payload() -> dict[str, Any]:
@@ -591,45 +584,6 @@ def _notification_authority_payload() -> dict[str, Any]:
             "primary_renderer": "compact",
             "authority": "compatibility_only",
             "delivery_evidence": False,
-        },
-        "legacy_renderer": {
-            "renderer": "legacy",
-            "status": "deprecated",
-            "removal_phase": "phase_c",
-        },
-        "legacy_aliases": {
-            "shared.notification": {
-                "replacement": "shared.compatibility_notification",
-                "removal_phase": "phase_c",
-            },
-            "accounts.*.notification": {
-                "replacement": "accounts.*.compatibility_notification",
-                "removal_phase": "phase_c",
-            },
-            "latest_run.accounts.*.notification": {
-                "replacement": "latest_run.accounts.*.compatibility_notification",
-                "removal_phase": "phase_c",
-            },
-            "latest_scanned_run.accounts.*.notification": {
-                "replacement": "latest_scanned_run.accounts.*.compatibility_notification",
-                "removal_phase": "phase_c",
-            },
-            "account_summary.accounts.*.notification_exists": {
-                "replacement": "account_summary.accounts.*.compatibility_notification_exists",
-                "removal_phase": "phase_c",
-            },
-            "account_summary.accounts.*.notification_mtime_utc": {
-                "replacement": "account_summary.accounts.*.compatibility_notification_mtime_utc",
-                "removal_phase": "phase_c",
-            },
-            "account_summary.accounts_with_notification": {
-                "replacement": "account_summary.accounts_with_compatibility_notification",
-                "removal_phase": "phase_c",
-            },
-            "analysis.runtime_tick_status.notification_exists": {
-                "replacement": "analysis.runtime_tick_status.compatibility_notification_exists",
-                "removal_phase": "phase_c",
-            },
         },
     }
 
@@ -1076,7 +1030,7 @@ def _bot_audit_latest(row: dict[str, Any]) -> dict[str, Any]:
     except Exception:
         response = {}
     meta = response.get("meta")
-    bot_config = meta.get("bot", meta.get("assistant")) if isinstance(meta, dict) else None
+    bot_config = meta.get("bot") if isinstance(meta, dict) else None
     bot_payload = bot_config if isinstance(bot_config, dict) else {}
     llm = bot_payload.get("llm")
     llm_payload = llm if isinstance(llm, dict) else {}
@@ -1648,11 +1602,9 @@ def _account_summary(data: dict[str, Any]) -> dict[str, Any]:
         rows[str(account)] = {
             "last_run_exists": bool(last_run.get("exists")),
             "compatibility_notification_exists": exists,
-            "notification_exists": exists,
             "last_status": last_run_json.get("status") or last_run_json.get("last_status"),
             "last_run_mtime_utc": last_run.get("mtime_utc"),
             "compatibility_notification_mtime_utc": mtime_utc,
-            "notification_mtime_utc": mtime_utc,
         }
     return {
         "accounts": rows,
@@ -1661,7 +1613,6 @@ def _account_summary(data: dict[str, Any]) -> dict[str, Any]:
         "accounts_with_compatibility_notification": sum(
             1 for item in rows.values() if item.get("compatibility_notification_exists")
         ),
-        "accounts_with_notification": sum(1 for item in rows.values() if item.get("notification_exists")),
     }
 
 
@@ -2087,7 +2038,6 @@ def _run_payload(
             "expired_position_maintenance": expired_position_maintenance,
             "auto_close_receipt": _auto_close_receipt_summary(expired_position_maintenance.get("json")),
             "compatibility_notification": compatibility_notification,
-            "notification": _deprecated_notification_alias(compatibility_notification),
             "required_data_prefetch": read_file_info(
                 run_account_root / "state" / "required_data_prefetch_summary.json",
             ),
@@ -2700,7 +2650,6 @@ def private_runtime_status_tool(
                 read_json_object_or_empty=read_json_object_or_empty,
             ),
             "compatibility_notification": account_compatibility_notification,
-            "notification": _deprecated_notification_alias(account_compatibility_notification),
         }
 
     history_files: dict[Path, dict[str, Any]] = {}
@@ -2965,7 +2914,6 @@ def private_runtime_status_tool(
             "last_run": shared_last_run,
             "last_run_dir": _path_pointer_file_info(pointer_path, base=base),
             "compatibility_notification": compatibility_notification,
-            "notification": _deprecated_notification_alias(compatibility_notification),
         },
         "trade_intake": trade_intake,
         "option_positions_context": {
@@ -3399,7 +3347,6 @@ def _status_safe_file_info(value: Any) -> dict[str, Any]:
             "may_include",
             "authority",
             "delivery_evidence",
-            "deprecated_field",
         },
     )
     if source.get("read_error"):
@@ -3414,7 +3361,6 @@ def _status_safe_shared(value: Any) -> dict[str, Any]:
         "last_run": _status_safe_file_info(source.get("last_run")),
         "last_run_dir": _status_safe_file_info(source.get("last_run_dir")),
         "compatibility_notification": compatibility,
-        "notification": {**compatibility, "deprecated_field": True},
     }
 
 
@@ -3490,7 +3436,6 @@ def _status_safe_accounts(value: Any) -> dict[str, Any]:
             "last_run": _status_safe_file_info(item.get("last_run")),
             "option_positions_context": _status_safe_file_info(item.get("option_positions_context")),
             "compatibility_notification": compatibility,
-            "notification": {**compatibility, "deprecated_field": True},
         }
     return out
 
@@ -3516,7 +3461,6 @@ def _status_safe_run(value: Any) -> dict[str, Any]:
                 {"status", "delivery_confirmed", "attempt_count", "updated_at"},
             ),
             "compatibility_notification": compatibility,
-            "notification": {**compatibility, "deprecated_field": True},
             "required_data_prefetch": _status_safe_file_info(item.get("required_data_prefetch")),
         }
     return {
@@ -3593,11 +3537,9 @@ def _status_safe_account_summary(value: Any) -> dict[str, Any]:
     row_fields = {
         "last_run_exists",
         "compatibility_notification_exists",
-        "notification_exists",
         "last_status",
         "last_run_mtime_utc",
         "compatibility_notification_mtime_utc",
-        "notification_mtime_utc",
     }
     for account, item in _dict(source.get("accounts")).items():
         rows[str(account)] = _pick(item, row_fields)
@@ -3608,7 +3550,6 @@ def _status_safe_account_summary(value: Any) -> dict[str, Any]:
                 "account_count",
                 "accounts_with_last_run",
                 "accounts_with_compatibility_notification",
-                "accounts_with_notification",
             },
         ),
         "accounts": rows,

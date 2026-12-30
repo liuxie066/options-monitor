@@ -27,7 +27,7 @@ def _forbid_legacy_execution(monkeypatch):
         pytest.fail("unexpected legacy channel or model invocation")
 
     monkeypatch.setattr(runtime, "request_model", forbidden)
-    monkeypatch.setattr(channel_facade, "run_channel_request", forbidden)
+    assert not hasattr(channel_facade, "run_channel_request")
 
 
 def _bot_config(tmp_path: Path, provider_url: str) -> Path:

@@ -106,9 +106,7 @@ def test_pr0a_static_import_boundaries() -> None:
 
     inbound_control_top = _imported_modules(REPO_ROOT / "src/application/bot/control/inbound_control.py", top_level_only=True)
     assert "src.application.bot.control.model_operations" not in inbound_control_top
-
-    model_ops_top = _imported_modules(REPO_ROOT / "src/application/bot/control/model_operations.py", top_level_only=True)
-    assert "src.application.bot.control.llm_model_profiles" not in model_ops_top
+    assert not (REPO_ROOT / "src/application/bot/control/model_operations.py").exists()
 
 
 def test_pr0a_isolated_diagnostics_timeline_healthcheck_and_close_advice_dto(tmp_path: Path) -> None:
@@ -714,41 +712,12 @@ print(json.dumps({{
     assert isolation["model_ops_loaded"] is False
     assert isolation["loaded_blocked"] == []
 
-    # 1b. Importing model_operations itself does not eagerly load llm_model_profiles or config_authoring_transaction.
-    model_ops_import = _run_isolated_python(
-        """
-import src.application.bot.control.model_operations  # noqa: F401
-print(json.dumps({
-    "llm_profiles_loaded": "src.application.bot.control.llm_model_profiles" in sys.modules,
-    "authoring_tx_loaded": "src.application.config_authoring_transaction" in sys.modules,
-    "loaded_blocked": sorted(m for m in sys.modules if m in BLOCKED),
-}))
-"""
-    )
-    assert model_ops_import["llm_profiles_loaded"] is False
-    assert model_ops_import["authoring_tx_loaded"] is False
-    assert model_ops_import["loaded_blocked"] == []
-
     # 2. Stage 0b: /model commands and model confirmation entries are retired.
     from src.application.bot.control.command_parser import parse_bot_control_command
-    from src.application.bot.control.contracts import BotInboundRequest
-    from src.application.bot.control.model_operations import handle_model_operation
-    from src.application.bot.control.operation_store import InboundOperationStore
 
     for retired in ("/model", "/model list", "/model current", "/model use fast-model", "/confirm model", "/cancel model"):
         with pytest.raises(AgentToolError):
             parse_bot_control_command(retired)
-
-    store = InboundOperationStore(tmp_path / "ops.sqlite3")
-    req = BotInboundRequest(channel="local", sender_id="op", conversation_id="conv", text="/model")
-    with pytest.raises(AgentToolError) as caught:
-        handle_model_operation(
-            SimpleNamespace(intent_name="model_list", arguments={"view": "list"}),
-            req,
-            command_id="cmd_model_retired",
-            store=store,
-        )
-    assert caught.value.code == "UNSUPPORTED_OPERATION"
 
 
 def test_pr0a_legacy_bot_memory_initializes_lazily_without_model_config(tmp_path: Path) -> None:
@@ -812,14 +781,7 @@ after_model_settings = {{
 }}
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.bot.model_config import load_bot_read_scope as compat_load_bot_read_scope
 from src.application.bot.control.config_loader import load_bot_read_scope as canonical_load_bot_read_scope
-
-compat_dup = None
-try:
-    compat_load_bot_read_scope(config_path=Path({str(bot_cfg)!r}), primary_market="us")
-except AgentToolError as exc:
-    compat_dup = {{"code": exc.code, "error": exc.details.get("error"), "hint": exc.hint}}
 
 canonical_dup = None
 try:
@@ -829,15 +791,14 @@ except AgentToolError as exc:
 
 missing_err = None
 try:
-    compat_load_bot_read_scope(config_path=Path({str(missing_cfg)!r}), primary_market="us")
+    canonical_load_bot_read_scope(config_path=Path({str(missing_cfg)!r}), primary_market="us")
 except AgentToolError as exc:
     missing_err = {{"code": exc.code, "error": exc.details.get("error")}}
 
-markets, gen = compat_load_bot_read_scope(config_path=Path({str(valid_cfg)!r}), primary_market="us")
+markets, gen = canonical_load_bot_read_scope(config_path=Path({str(valid_cfg)!r}), primary_market="us")
 print(json.dumps({{
     "max_output_tokens": settings.process_payload()["max_output_tokens"],
     "after_model_settings": after_model_settings,
-    "compat_dup": compat_dup,
     "canonical_dup": canonical_dup,
     "missing_err": missing_err,
     "valid_markets": sorted(markets),
@@ -854,7 +815,6 @@ print(json.dumps({{
         "pandas": False,
         "config_loader": False,
     }
-    assert result["compat_dup"] == {"code": "CONFIG_ERROR", "error": "invalid_bot_config", "hint": None}
     assert result["canonical_dup"] == {"code": "CONFIG_ERROR", "error": "invalid_bot_config", "hint": None}
     assert result["missing_err"] == {"code": "CONFIG_ERROR", "error": "bot_config_not_found"}
     assert result["valid_markets"] == ["hk", "us"]

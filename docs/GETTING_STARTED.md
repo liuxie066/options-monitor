@@ -90,7 +90,7 @@ om bot model catalog --format text
 om bot model check --active --format text
 ```
 
-表单选择已有模型配置或填写受支持的 provider/model，分别预览并保存模型与凭证。模型检查是静态配置与凭证状态检查，不调用远端模型。对话命令 `om bot run` 保持只读问答语义；`om bot handle` 保留 Control 的写入权限与确认规则。
+表单选择已有模型配置或填写受支持的 provider/model，分别预览并保存模型与凭证。模型检查是静态配置与凭证状态检查，不调用远端模型。`om bot handle` 保留确定性斜杠命令与 Control 的写入权限与确认规则。
 
 推荐名称统一为 `om bot`；旧 `om assistant` 仍兼容。Feishu 传输的推荐入口为 `om channel feishu event` / `serve`，旧 `om inbound feishu` / `feishu-ws` 仍可用。不会因为名称合并而开放写权限。
 

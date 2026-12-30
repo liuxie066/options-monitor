@@ -4,8 +4,6 @@ import argparse
 import json
 from typing import Any
 
-from src.application.bot.contracts import AppResult, new_id, to_payload
-from src.application.analysis_routing import PROMPT_NOT_OPEN_TEXT
 from src.application.bot.host_store import BotHostStore
 
 
@@ -23,19 +21,6 @@ def handle_bot_command(args: argparse.Namespace) -> dict[str, Any] | int:
     if args.bot_command == "configure":
         from src.interfaces.cli.feature_ops import run_feature_configure
         return run_feature_configure(args)
-    if args.bot_command == "run":
-        request_id = new_id("req")
-        return to_payload(
-            AppResult(
-                status="not_ready",
-                ok=False,
-                error={"code": "LEGACY_MODEL_PATH_DISABLED", "reason": "legacy_cli_bot_run_disabled"},
-                user_response=PROMPT_NOT_OPEN_TEXT,
-                request_id=request_id,
-                decision_trace={"legacy_model_disabled": True},
-            ),
-            include_events=bool(args.include_events),
-        )
 
     if args.bot_command == "runs":
         store = BotHostStore(args.host_db)
@@ -75,20 +60,6 @@ def handle_bot_command(args: argparse.Namespace) -> dict[str, Any] | int:
             "status": "answered",
             "replies": [_reply_summary(item) for item in BotHostStore(args.host_db).list_replies(limit=args.limit)],
         }
-
-    if args.bot_command == "eval":
-        request_id = new_id("req")
-        return to_payload(
-            AppResult(
-                status="not_ready",
-                ok=False,
-                error={"code": "LEGACY_MODEL_PATH_DISABLED", "reason": "legacy_cli_bot_eval_disabled"},
-                user_response=PROMPT_NOT_OPEN_TEXT,
-                request_id=request_id,
-                decision_trace={"legacy_model_disabled": True},
-            ),
-            include_events=bool(args.include_events),
-        )
 
     return {
         "ok": False,

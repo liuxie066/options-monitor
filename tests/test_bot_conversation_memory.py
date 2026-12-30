@@ -18,38 +18,6 @@ from src.interfaces.cli.bot_ops import add_bot_commands, handle_bot_command
 from src.application.conversation_scope import derive_session_id
 
 
-def _bot_run_namespace(**overrides) -> Namespace:
-    """CLI Namespace for ``bot run``; defaults are the repeated flag set."""
-    base = {
-        "bot_command": "run",
-        "text": "检查运行状态",
-        "config_key": None,
-        "config_path": None,
-        "symbol": None,
-        "month": None,
-        "include_events": False,
-        "host_db": None,
-        "session_key": None,
-        "model_config_json": None,
-        "bot_config": None,
-    }
-    base.update(overrides)
-    return Namespace(**base)
-
-
-def _run_channel(**overrides):
-    """Call the channel facade with this module's repeated request envelope."""
-    base = {
-        "user_message": "检查运行状态",
-        "config_key": None,
-        "channel": "feishu",
-        "sender_id": "ou_1",
-        "conversation_id": "group_1",
-    }
-    base.update(overrides)
-    return channel_facade.run_channel_request(**base)
-
-
 def _store(tmp_path, run_id: str) -> BotHostStore:
     """Fresh host store already holding one started run for ``run_id``."""
     store = BotHostStore(tmp_path / "bot.sqlite3")
@@ -57,17 +25,13 @@ def _store(tmp_path, run_id: str) -> BotHostStore:
     return store
 
 
-def test_successful_channel_answer_uses_opaque_host_session_without_legacy_write(
+def test_channel_session_key_uses_opaque_host_session_and_retires_legacy_facade(
     monkeypatch, tmp_path, example_config_path
 ) -> None:
     database = tmp_path / "bot.sqlite3"
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
 
-    result = _run_channel(config_key="us", conversation_id="chat_1", host_db_path=str(database))
-
-    assert result.status == "not_ready"
-    assert not result.ok
-    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert not hasattr(channel_facade, "run_channel_request")
     assert channel_facade._channel_session_key(
         channel="feishu",
         sender_id="ou_1",
@@ -142,63 +106,18 @@ def test_channel_key_and_path_resolve_to_the_same_internal_config(
     assert key_scope[2] != path_scope[2]
 
 
-def test_bot_run_cli_allows_no_config_or_one_explicit_reference() -> None:
+def test_bot_cli_rejects_retired_run_eval_and_resume_subcommands() -> None:
     parser = ArgumentParser()
     add_bot_commands(parser.add_subparsers(dest="command", required=True))
 
-    parsed = parser.parse_args(
-        ["bot", "run", "--text", "检查运行状态", "--config-key", "us"]
-    )
-    assert parsed.config_key == "us" and parsed.config_path is None
-    no_scope = parser.parse_args(["bot", "run", "--text", "介绍一下自己"])
-    assert no_scope.config_key is None and no_scope.config_path is None
-    with pytest.raises(SystemExit):
-        parser.parse_args(["bot", "resume", "--host-db", "host.db", "--run-id", "old"])
-    with pytest.raises(SystemExit):
-        parser.parse_args(
-            [
-                "bot",
-                "run",
-                "--text",
-                "检查运行状态",
-                "--config-key",
-                "us",
-                "--config-path",
-                "config.us.json",
-            ]
-        )
-
-
-def test_bot_run_cli_passes_normalized_market_and_path(
-    example_config_path,
-) -> None:
     assert not hasattr(bot_ops, "_run_local_request")
-    payload = handle_bot_command(_bot_run_namespace(config_path=str(example_config_path)))
-
-    assert payload["status"] == "not_ready"
-    assert payload["ok"] is False
-    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
-    assert str(example_config_path) not in payload["user_response"]
-
-
-def test_bot_run_cli_preserves_conceptual_request_without_config() -> None:
-    payload = handle_bot_command(_bot_run_namespace(text="介绍一下自己"))
-
-    assert payload["status"] == "not_ready"
-    assert payload["ok"] is False
-    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
-
-
-def test_bot_run_cli_config_failure_is_safe_and_precedes_model(
-    tmp_path,
-) -> None:
-    missing = tmp_path / "private-runtime-config.json"
-    payload = handle_bot_command(_bot_run_namespace(config_path=str(missing)))
-
-    assert payload["status"] == "not_ready"
-    assert payload["ok"] is False
-    assert payload["error"]["code"] == "LEGACY_MODEL_PATH_DISABLED"
-    assert str(missing) not in payload["user_response"]
+    for argv in (
+        ["bot", "run", "--text", "检查运行状态"],
+        ["bot", "eval", "--fixture", "f.json"],
+        ["bot", "resume", "--host-db", "host.db", "--run-id", "old"],
+    ):
+        with pytest.raises(SystemExit):
+            parser.parse_args(argv)
 
 
 def test_invalid_channel_identity_or_scope_fails_before_model_gate(
@@ -218,8 +137,6 @@ def test_invalid_channel_identity_or_scope_fails_before_model_gate(
         with pytest.raises(channel_facade.BotConfigScopeError) as exc_info:
             channel_facade.resolve_trusted_config_scope(**case)
         assert exc_info.value.reason == reason
-        result = _run_channel(**case)
-        assert result.status == "not_ready" and result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
     with pytest.raises(ValueError, match="authenticated channel identity"):
         channel_facade._channel_session_key(
@@ -257,22 +174,9 @@ def test_channel_config_readiness_failures_are_safe_and_precede_model_gate(
             channel_facade.resolve_trusted_config_scope(config_key=None, config_path=str(config_path))
         assert exc_info.value.reason == reason
         assert str(config_path) not in channel_facade.config_scope_error_message(reason)
-        result = _run_channel(config_path=str(config_path))
-        assert result.status == "not_ready"
-        assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
-        assert str(config_path) not in result.user_response
-        assert str(config_path) not in json.dumps(result.error, ensure_ascii=False)
 
 
-def test_valid_channel_config_still_requires_the_model_gate(example_config_path) -> None:
-    result = _run_channel(config_path=str(example_config_path))
-
-    assert result.status == "not_ready"
-    assert not result.ok
-    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
-
-
-def test_channel_config_path_stays_out_of_model_visible_context(
+def test_channel_config_path_stays_out_of_session_key(
     tmp_path, example_config_path
 ) -> None:
     config_path = example_config_path
@@ -288,10 +192,6 @@ def test_channel_config_path_stays_out_of_model_visible_context(
     assert market == "us"
     assert canonical == str(config_path.resolve())
     assert canonical not in session_key
-    result = _run_channel(config_path=str(config_path), host_db_path=str(tmp_path / "audit.sqlite3"))
-    assert result.status == "not_ready"
-    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
-    assert canonical not in result.user_response
 
 
 def test_host_store_migrates_existing_session_schema(tmp_path) -> None:
@@ -509,30 +409,6 @@ def test_lane_limit_and_expired_lease_recovery(tmp_path) -> None:
             "UPDATE bot_lane_leases SET expires_at = '2000-01-01T00:00:00+00:00' WHERE lease_id = 'lease_2'"
         )
     assert store.acquire_lane("chat_read", "lease_3", limit=1, ttl_seconds=60)
-
-
-def test_channel_capacity_exhaustion_does_not_invoke_model_runtime(
-    monkeypatch, tmp_path, example_config_path
-) -> None:
-    database = tmp_path / "bot.sqlite3"
-    store = BotHostStore(database)
-    assert store.acquire_lane("chat_read", "occupied_1", limit=2, ttl_seconds=60)
-    assert store.acquire_lane("chat_read", "occupied_2", limit=2, ttl_seconds=60)
-    assert not store.acquire_lane("chat_read", "occupied_3", limit=2, ttl_seconds=60)
-    monkeypatch.setenv("OM_RUNTIME_ROOT", str(example_config_path.parent))
-
-    result = _run_channel(
-        user_message="7月收益",
-        config_key="us",
-        channel="wechat",
-        sender_id="user_1",
-        conversation_id="chat_1",
-        host_db_path=str(database),
-    )
-
-    assert result.status == "not_ready"
-    assert not result.ok
-    assert result.error["code"] == "LEGACY_MODEL_PATH_DISABLED"
 
 
 def _contract(text: str):

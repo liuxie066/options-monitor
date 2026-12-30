@@ -66,7 +66,6 @@ from src.application.daily_decision_brief_repository import (
     read_confirmed_fanout_attribution_context,
     read_daily_brief_fanout_recovery_source,
     record_daily_brief_fanout_plan,
-    list_pending_legacy_daily_brief_deliveries,
 )
 from src.application.tick_brief_preparation import TickBriefPreparation
 from src.infrastructure.futu_gateway import _FetchControlTimeout, check_fetch_control, wait_fetch_control
@@ -139,7 +138,6 @@ class DailyBriefNotificationPreparation:
     blocked_error_code: str | None = None
     blocked_accounts: tuple[str, ...] = ()
     fanout_ids: tuple[str, ...] = ()
-    legacy_deliveries: tuple[dict[str, Any], ...] = ()
     skipped_prepare_accounts: tuple[str, ...] = ()
 
 
@@ -552,96 +550,6 @@ def _prepare_daily_brief_fanout_recoveries(request, account, market, market_date
             deliveries=[spec], retry_policy=FanoutRetryPolicy(2, (1000,)), now_ms=now_ms)
 
 
-def _continue_legacy_daily_brief_deliveries(request, deliveries):
-    """Resume the original owner so transport keys, retry budget and facts stay intact."""
-    from src.application.channels.plugins import channel_plugin_installed
-
-    result = {"sent_accounts": [], "failures": [], "attempt_count": 0, "confirmed_count": 0, "blocked": []}
-    dnd = evaluate_dnd_quiet_hours(
-        quiet_hours=(request.base_cfg.get("notifications") or {}).get("quiet_hours_beijing"),
-        no_send=request.no_send, now_bj_time=datetime.now(timezone.utc).astimezone(request.bj_tz).time(),
-        parse_hhmm_fn=parse_hhmm)
-    if request.no_send or dnd.get("is_quiet") or not notifications_enabled(request.base_cfg):
-        return result
-    for lifecycle in deliveries:
-        account = lifecycle["account"]
-        envelope = lifecycle["envelope"]
-        if classify_retryable_daily_decision_brief_payload(base=request.base, account=account,
-                market=lifecycle["market"], market_trading_date=lifecycle["market_trading_date"],
-                envelope=envelope) != "clean":
-            result["failures"].append({"account": account, "error_code": "legacy_ai_payload_retired"})
-            continue
-        identity = (envelope.get("render_context") or {}).get("attribution_route_key")
-        routes = resolve_notification_delivery_routes(config=request.base_cfg, account=account,
-            base=(request.repo_root or request.base).resolve())
-        route = next((route for route in routes if identity and route["identity_key"] == identity), None)
-        if route is None:
-            result["blocked"].append({"account": account, "delivery_key": envelope["delivery_key"],
-                "reason": "legacy_route_unproven" if not identity else "route_disabled_or_changed"})
-            if not identity and routes:
-                result["failures"].append({"account": account, "delivery_key": envelope["delivery_key"],
-                    "error_code": "LEGACY_ROUTE_UNPROVEN"})
-            continue
-        if not channel_plugin_installed(route["provider"]):
-            result["failures"].append({"account": account, "error_code": "CHANNEL_PLUGIN_NOT_INSTALLED"})
-            continue
-        adapter = select_notification_delivery_adapter(route["provider"])
-        delivery_deadline = _daily_brief_recovery_send_deadline(request, envelope)
-        common = {"base": request.base, "account": account, "market": lifecycle["market"],
-            "market_trading_date": lifecycle["market_trading_date"], "delivery_key": envelope["delivery_key"],
-            "source_digest": envelope["source_digest"], "message_sha256": envelope["message_sha256"],
-            "transport_idempotency_key": build_notification_transport_key(envelope["delivery_key"])}
-
-        def send(**kwargs):
-            check_fetch_control(request.deadline, request.cancelled)
-            if envelope["delivery_kind"] == "fixed_recovery_report":
-                started = begin_daily_decision_brief_recovery_attempt(**common, attempted_at_utc=utc_now())
-                if not started.get("started"):
-                    raise RuntimeError(f"recovery delivery blocked: {started.get('reason')}")
-            check_fetch_control(delivery_deadline, request.cancelled)
-            try:
-                sent = normalize_notification_delivery_result(
-                    adapter.send_fn(**kwargs, notifications=route["notifications"], **(
-                        {"deadline": delivery_deadline, "cancelled": request.cancelled}
-                        if delivery_deadline is not None or request.cancelled is not None else {}
-                    )), normalize_fn=adapter.normalize_fn)
-            except Exception:
-                if envelope["delivery_kind"] == "fixed_recovery_report":
-                    record_daily_decision_brief_delivery_attempt(**common, attempted_at_utc=utc_now(), ambiguous=True)
-                raise
-            if sent.get("delivery_confirmed") and sent.get("attribution_route_key") != identity:
-                sent = {**sent, "delivery_confirmed": False, "ambiguous_send": True}
-            if envelope["delivery_kind"] == "fixed_recovery_report" and not sent.get("delivery_confirmed"):
-                record_daily_decision_brief_delivery_attempt(**common, attempted_at_utc=utc_now(),
-                    ambiguous=bool(sent.get("ambiguous_send") or sent.get("duplicate_risk") or sent.get("command_ok")))
-            return sent
-
-        _decision, batch, _reason = build_per_account_delivery_batch(account_messages={account: envelope["rendered_message"]},
-            channel=route["channel"], target=route["target"])
-        execution = execute_per_account_delivery(delivery_batch=batch, base=(request.repo_root or request.base).resolve(),
-            run_id=request.run_id, runlog=request.runlog, audit_fn=request.audit_helper.audit,
-            safe_data_fn=_safe_runlog_data, failure_fields_builder=build_failure_audit_fields,
-            send_fn=send, normalize_fn=adapter.normalize_fn, failure_stage=adapter.failure_stage,
-            idempotency_keys_by_account={account: envelope["delivery_key"]},
-            transport_envelopes_by_account={account: envelope["rendered_transport"]}
-                if envelope.get("rendered_transport") is not None else {},
-            **({"sleep_fn": partial(_wait_daily_brief_delivery, request, deadline=delivery_deadline)}
-               if delivery_deadline is not None or request.cancelled is not None else {}))
-        preparation = DailyBriefNotificationPreparation(
-            prepared_messages=PreparedPerAccountMessages({account: envelope["rendered_message"]}, True, False),
-            lifecycles_by_account={account: lifecycle}, delivery_keys_by_account={account: envelope["delivery_key"]},
-            markets=(lifecycle["market"],))
-        confirmed, failures = _confirm_daily_brief_execution(
-            request=request, preparation=preparation, send_results=execution.send_results,
-        )
-        result["sent_accounts"].extend(confirmed)
-        result["confirmed_count"] += len(confirmed)
-        result["failures"].extend(execution.notify_failures)
-        result["failures"].extend(failures)
-        result["attempt_count"] += sum(int(send.get("attempts", 0)) for send in execution.send_results)
-    return result
-
-
 def _daily_brief_fanout_outside_run_window(request, spec) -> bool:
     return (request.delivery_only and spec["metadata"].get("delivery_kind") != "fixed_recovery_report"
             and _daily_brief_scheduler_decision(request, spec["metadata"]["account"]).get("in_run_window") is not True)
@@ -655,7 +563,7 @@ def _deliver_daily_brief_fanouts(request, preparation) -> TickNotificationOutcom
         _record_daily_brief_multi_market_failure(request, preparation)
         code = "daily_brief_multi_market_delivery_unsupported"
         return TickNotificationOutcome(skip_reason=code, error_code=code)
-    if not preparation.fanout_ids and not preparation.legacy_deliveries:
+    if not preparation.fanout_ids:
         return TickNotificationOutcome(
             skip_reason=(
                 "no_retryable_delivery"
@@ -731,12 +639,6 @@ def _deliver_daily_brief_fanouts(request, preparation) -> TickNotificationOutcom
     failures = [{"account": item["account"], "fanout_id": item["fanout_id"],
         "status": item["status"], "has_retryable_children": item["has_retryable_children"]} for item in failed]
     failures.extend(blocked)
-    legacy = _continue_legacy_daily_brief_deliveries(request, preparation.legacy_deliveries)
-    request.tick_metrics["legacy_notification_deliveries"] = legacy
-    sent = sorted(set(sent) | set(legacy["sent_accounts"]))
-    failures.extend(legacy["failures"])
-    attempted_count += legacy["attempt_count"]
-    confirmed_count += legacy["confirmed_count"]
     request.runlog.safe_event("notify_fanout", "error" if failures else "ok", data={
         "statuses": [item["status"] for item in summaries],
         "has_retryable_children": any(item["has_retryable_children"] for item in summaries)})
@@ -1432,7 +1334,6 @@ def _prepare_daily_brief_notification(
     daily_limits = resolve_daily_brief_render_limits(_daily_brief_limits(request.base_cfg))
     explicit_routes = uses_proactive_fanout(request.base_cfg)
     fanout_ids: list[str] = []
-    legacy_deliveries: list[dict[str, Any]] = []
     skipped_prepare_accounts: list[str] = []
     request.tick_metrics["_delivery_prepare_skipped_accounts"] = skipped_prepare_accounts
 
@@ -1466,30 +1367,13 @@ def _prepare_daily_brief_notification(
                     )
                 account_fanouts = list(_daily_brief_day_fanouts(request, account, markets[0], market_date))
                 account_fanout_ids = [item["fanout_id"] for item in account_fanouts]
-                account_legacy_deliveries = [
-                    {
-                        "account": account,
-                        "market": markets[0],
-                        "market_trading_date": market_date,
-                        "envelope": envelope,
-                    }
-                    for envelope in list_pending_legacy_daily_brief_deliveries(
-                        base=request.base,
-                        account=account,
-                        market=markets[0],
-                        market_trading_date=market_date,
-                        now_utc=utc_now(),
-                    )
-                    if in_run_window or envelope["delivery_kind"] == "fixed_recovery_report"
-                ]
                 if first_prepare_error is None:
                     fanout_ids.extend(account_fanout_ids)
-                    legacy_deliveries.extend(account_legacy_deliveries)
                 all_fanouts_confirmed = all(
                     isinstance(item, dict) and item.get("delivery_confirmed") is True
                     for item in account_fanouts
                 )
-                if not has_pending_fanout_recovery and all_fanouts_confirmed and not account_legacy_deliveries:
+                if not has_pending_fanout_recovery and all_fanouts_confirmed:
                     skipped_prepare_accounts.append(account)
             except _FetchControlTimeout:
                 raise
@@ -1503,7 +1387,6 @@ def _prepare_daily_brief_notification(
             prepared_messages=PreparedPerAccountMessages({}, False, False),
             lifecycles_by_account={}, delivery_keys_by_account={}, markets=markets,
             fanout_ids=tuple(fanout_ids),
-            legacy_deliveries=tuple(legacy_deliveries),
             skipped_prepare_accounts=tuple(dict.fromkeys(skipped_prepare_accounts)),
         )
 
@@ -1857,10 +1740,6 @@ def _prepare_daily_brief_notification(
                             )
                             fanout_ids.extend(item["fanout_id"] for item in _daily_brief_day_fanouts(
                                 request, account, market, str(brief["market_trading_date"])))
-                            legacy_deliveries.extend({"account": account, "market": market,
-                                "market_trading_date": str(brief["market_trading_date"]), "envelope": envelope}
-                                for envelope in list_pending_legacy_daily_brief_deliveries(base=request.base,
-                                    account=account, market=market, market_trading_date=str(brief["market_trading_date"]), now_utc=utc_now()))
                         lifecycle_audit.append({"account": account, "market": market,
                             "market_trading_date": str(brief["market_trading_date"]),
                             "pipeline_reliable": pipeline_reliable, "fanout": True})
@@ -2086,7 +1965,6 @@ def _prepare_daily_brief_notification(
         blocked_error_code=blocked_error_code,
         blocked_accounts=tuple(dict.fromkeys(blocked_accounts)),
         fanout_ids=tuple(dict.fromkeys(fanout_ids)),
-        legacy_deliveries=tuple(legacy_deliveries),
         skipped_prepare_accounts=tuple(dict.fromkeys(skipped_prepare_accounts)),
     )
 

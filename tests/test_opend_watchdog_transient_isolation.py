@@ -755,7 +755,6 @@ def test_dual_account_partial_broker_isolation_end_to_end_tick_cron_and_incident
     monkeypatch.setattr(multi_account_tick, "prepare_tick_briefs", _fake_prepare_briefs)
     monkeypatch.setattr(multi_account_tick, "_prepare_daily_brief_notification", lambda *_a, **_k: {})
     monkeypatch.setattr(multi_account_tick, "run_tick_notification_flow", _fake_notify)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     def _run_child_in_process(command, **kwargs):
         child_env = kwargs["env"]
@@ -889,7 +888,6 @@ def test_dual_account_partial_isolation_no_send_keeps_lx_last_run_clean_and_exit
         "run_tick_notification_flow",
         lambda _req: TickNotificationOutcome(skip_reason="no_daily_brief_delivery"),
     )
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     rc = multi_account_tick.main(
         ["--config", str(cfg_path), "--accounts", "lx", "sy", "--market-config", "us", "--no-send"]
@@ -1105,7 +1103,6 @@ def test_p1_1_partial_broker_isolation_never_trips_project_guard_across_four_rou
             target="test_target",
         ),
     )
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     from src.application import tick_run_context
 
@@ -1238,7 +1235,6 @@ def test_p1_2_phone_verify_scoped_by_port_and_same_port_distinct_identity(
             target="test_target",
         ),
     )
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     from datetime import datetime, timedelta, timezone
     from src.application import tick_run_context
@@ -1512,7 +1508,6 @@ def test_p1_3_tick_cron_preserves_failed_account_attribution_for_no_send_force_a
             )
         ),
     )
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     def _run_child(command, **kwargs):
         for k, v in kwargs["env"].items():
@@ -1644,7 +1639,6 @@ def test_p1_4_unscanned_healthy_account_is_skipped_and_same_bucket_replay_keeps_
         "run_tick_notification_flow",
         lambda _req: TickNotificationOutcome(skip_reason="no_daily_brief_delivery"),
     )
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     from datetime import datetime, timezone
     from src.application import tick_run_context
@@ -2010,7 +2004,6 @@ def test_p2_2_nonstandard_terminals_and_same_bucket_replays_preserve_rc_counts_a
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_experience_request", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
 
     orig_build_ctx = tick_run_context.build_tick_idempotency_context
     t0 = datetime(2026, 12, 29, 11, 0, tzinfo=timezone.utc)
@@ -2450,7 +2443,6 @@ def test_r2_p1_4_real_cli_first_run_and_same_bucket_replay_consistent_receipts_a
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(
         system_alerts,
         "select_notification_delivery_adapter",
@@ -2664,7 +2656,6 @@ def test_r2_p1_5_scoped_phone_verify_marker_consumers_and_shared_broker_owners(
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     orig_build_ctx = tick_run_context.build_tick_idempotency_context
     t0 = datetime(2026, 12, 29, 14, 0, tzinfo=timezone.utc)
     monkeypatch.setattr(
@@ -3234,7 +3225,6 @@ def test_r3_p1_3_half_open_load_shed_skips_sy_and_keeps_consistent_receipts_and_
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_schedule_matches_market", lambda *a, **k: {"market": "us"})
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(
         system_alerts,
         "select_notification_delivery_adapter",
@@ -3715,7 +3705,6 @@ def test_r4_p1_2_half_open_scheduler_failure_emits_consistent_receipt_rc_and_inc
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_schedule_matches_market", lambda *a, **k: {"market": "us"})
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -3891,7 +3880,6 @@ def test_r5_p1_2_prepare_notification_and_blocked_delivery_attribute_exact_faile
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_schedule_matches_market", lambda *a, **k: {"market": "us"})
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(
         system_alerts,
         "select_notification_delivery_adapter",
@@ -4183,7 +4171,6 @@ def test_r5_p2_1_mixed_unsupported_failed_retry_preserves_rc_1_and_account_attri
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -4354,7 +4341,6 @@ def test_r5_p2_2_completion_receipt_oserror_keeps_rc_2_consistent_across_first_r
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_schedule_matches_market", lambda *a, **k: {"market": "us"})
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -4508,7 +4494,6 @@ def test_r6_p1_1_normal_scan_prepare_error_does_not_blame_scheduler_skipped_acco
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(
         system_alerts,
         "select_notification_delivery_adapter",
@@ -5048,7 +5033,6 @@ def test_r6_p2_2_tick_cron_sets_opend_login_state_only_for_matching_pending_acco
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_schedule_matches_market", lambda *a, **k: {"market": "us"})
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -5159,7 +5143,6 @@ def test_r7_p1_1_delivery_only_prepare_error_excludes_already_skipped_account(
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -5320,7 +5303,6 @@ def test_r7_p1_2_truncated_utf8_marker_fails_closed_and_does_not_crash_tick_cron
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(
         system_alerts,
         "select_notification_delivery_adapter",
@@ -5431,7 +5413,6 @@ def test_r8_p1_explicit_routes_delivery_only_skips_clean_empty_account_and_attri
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -5479,9 +5460,7 @@ def test_r8_p1_explicit_routes_delivery_only_skips_clean_empty_account_and_attri
     monkeypatch.setattr(multi_account_tick, "build_tick_scheduler_context", _sched_delivery_only)
 
     orig_day_fanouts = tnf._daily_brief_day_fanouts
-    orig_legacy = tnf.list_pending_legacy_daily_brief_deliveries
     day_fanout_calls: list[str] = []
-    legacy_calls: list[str] = []
 
     def _day_fanouts_fail_sy(req, account, market, market_date):
         day_fanout_calls.append(str(account))
@@ -5491,14 +5470,7 @@ def test_r8_p1_explicit_routes_delivery_only_skips_clean_empty_account_and_attri
         assert res == []
         return res
 
-    def _legacy_spy(**kwargs):
-        legacy_calls.append(str(kwargs.get("account")))
-        res = orig_legacy(**kwargs)
-        assert res == []
-        return res
-
     monkeypatch.setattr(tnf, "_daily_brief_day_fanouts", _day_fanouts_fail_sy)
-    monkeypatch.setattr(tnf, "list_pending_legacy_daily_brief_deliveries", _legacy_spy)
 
     orig_build_ctx = tick_run_context.build_tick_idempotency_context
     t0 = datetime(2026, 12, 29, 23, 30, tzinfo=timezone.utc)
@@ -5546,18 +5518,17 @@ def test_r8_p1_explicit_routes_delivery_only_skips_clean_empty_account_and_attri
         assert not any(r["account"] == "lx" for r in rows)
 
     assert day_fanout_calls == ["lx", "sy"]
-    assert legacy_calls == ["lx"]
     # Verify no internal scratch key leaked into any persisted runtime state/artifact.
     for artifact in rt.rglob("*.json*"):
         if artifact.is_file():
             assert "_delivery_prepare_skipped_accounts" not in artifact.read_text(encoding="utf-8", errors="ignore")
 
 
-@pytest.mark.parametrize("mode", ["lx_has_pending_fanout", "lx_fails_legacy_read"])
+@pytest.mark.parametrize("mode", ["lx_has_pending_fanout"])
 def test_r8_p1_explicit_routes_delivery_only_preserves_attribution_when_pending_or_incomplete(
     monkeypatch, tmp_path: Path, mode: str
 ) -> None:
-    """Explicit routes delivery_only: if lx actually has a pending fanout or fails its second (legacy) read, lx is NOT marked skipped and keeps failure attribution."""
+    """Explicit routes delivery_only: if lx actually has a pending fanout, lx is NOT marked skipped and keeps failure attribution."""
     from datetime import datetime, timezone
     from src.application import tick_notification_flow as tnf
     from src.application import tick_run_context
@@ -5588,7 +5559,6 @@ def test_r8_p1_explicit_routes_delivery_only_preserves_attribution_when_pending_
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -5642,13 +5612,7 @@ def test_r8_p1_explicit_routes_delivery_only_preserves_attribution_when_pending_
             raise RuntimeError("sy fanout read exploded")
         return []
 
-    def _fake_legacy(**kwargs):
-        if str(kwargs.get("account")) == "lx" and mode == "lx_fails_legacy_read":
-            raise RuntimeError("lx legacy read exploded")
-        return []
-
     monkeypatch.setattr(tnf, "_daily_brief_day_fanouts", _fake_day_fanouts)
-    monkeypatch.setattr(tnf, "list_pending_legacy_daily_brief_deliveries", _fake_legacy)
 
     orig_build_ctx = tick_run_context.build_tick_idempotency_context
     t0 = datetime(2026, 12, 29, 23, 45, tzinfo=timezone.utc)
@@ -5794,7 +5758,6 @@ def test_r9_p1_explicit_routes_delivery_only_confirmed_snapshot_skipped_while_un
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -6008,7 +5971,6 @@ def test_r10_p1_1_explicit_routes_delivery_only_order_independent(
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -6148,7 +6110,6 @@ def test_r10_p1_1_non_explicit_routes_delivery_only_order_independent(
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
@@ -6669,7 +6630,6 @@ def test_r11_p1_1_non_explicit_delivery_only_preserves_pending_recovery_file_byt
     monkeypatch.setattr(multi_account_tick, "ensure_runtime_config_freshness", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "validate_retired_symbol_worker_config", lambda *a, **k: None)
     monkeypatch.setattr(multi_account_tick, "admit_project_run", lambda *a, **k: {"allowed": True})
-    monkeypatch.setattr(multi_account_tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_k: None)
     monkeypatch.setattr(multi_account_tick, "run_opend_watchdog", lambda **_kw: {"ok": True})
     monkeypatch.setattr(
         system_alerts,
