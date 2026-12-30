@@ -345,9 +345,13 @@ def run_history_backfill(
     for payload, inbox_id in sorted(queued, key=lambda row: execution_chronology_key(row[0])):
         deal_id = payload_deal_id(payload)
         deal_key = broker_deal_key_from_payload(payload, account_mapping=account_mapping)
+        inbox_row: dict[str, Any] | None = None
         if inbox_id:
-            inbox_row = read_trade_payload(inbox_path or state_path.with_name("trade_intake_inbox.sqlite3"),
-                                          inbox_id=inbox_id)
+            inbox_row = read_trade_payload(
+                inbox_path or state_path.with_name("trade_intake_inbox.sqlite3"),
+                inbox_id=inbox_id,
+                read_only=True,
+            )
             if (inbox_row or {}).get("status") == "conflict":
                 unresolved_count += 1
                 last_result = {"status": "unresolved", "reason": "inbox_conflict", "deal_id": deal_id}
@@ -434,7 +438,7 @@ def run_history_backfill(
                     "deal_id": deal_id or None,
                     "account": None,
                 }
-                if inbox_id:
+                if inbox_id and (inbox_row or {}).get("status") == "pending":
                     mark_trade_payload_handled(
                         inbox_path
                         or state_path.with_name("trade_intake_inbox.sqlite3"),
@@ -934,7 +938,32 @@ def _record_ledger_duplicate_state(
 
 
 def _ledger_recorded_deal_keys(repo: Any) -> set[str]:
+    readonly_conn_fn = getattr(repo, "_readonly_conn", None)
+    db_path = getattr(repo, "db_path", None)
     list_trade_events = getattr(repo, "list_trade_events", None)
+    list_assigned_stock = getattr(repo, "list_assigned_stock_events", None)
+    if (
+        callable(readonly_conn_fn)
+        and db_path is not None
+        and Path(db_path).is_file()
+        and callable(list_trade_events)
+    ):
+        with readonly_conn_fn() as ro_conn:
+            keys = completed_ledger_deal_keys(
+                item for item in list_trade_events(conn=ro_conn) if isinstance(item, dict)
+            )
+            if callable(list_assigned_stock):
+                try:
+                    assigned_events = list_assigned_stock(conn=ro_conn)
+                except Exception:
+                    assigned_events = ()
+                for event in assigned_events or ():
+                    if (
+                        isinstance(event, dict)
+                        and str(event.get("event_type") or "").strip().lower() == "sale"
+                    ):
+                        keys.update(structured_deal_keys_from_assigned_stock_event(event))
+        return keys
     keys = completed_ledger_deal_keys(
         item for item in list_trade_events() if isinstance(item, dict)
     ) if callable(list_trade_events) else set()
@@ -952,8 +981,9 @@ def _bind_backfill_payload_to_source(
     host: str,
     port: int,
     observed_at_utc: str,
-    diagnostics: dict[str, Any],
+    diagnostics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
+    _ = diagnostics
     out = dict(payload)
     visible_account_ids = {
         str(out.get(key) or "").strip()
@@ -988,8 +1018,6 @@ def _bind_backfill_payload_to_source(
         "opend_host": str(host),
         "opend_port": int(port),
         "received_at_utc": str(observed_at_utc),
-        "query_start_utc": diagnostics.get("window_start_utc"),
-        "query_end_utc": diagnostics.get("window_end_utc"),
     }
     return out
 

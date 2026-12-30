@@ -78,6 +78,17 @@ def open_position_ledger(
     )
 
 
+def validate_position_ledger_schema_readonly(ledger_path: str | Path) -> None:
+    """Validate that an existing ledger SQLite file matches the final supported schema.
+
+    Strictly read-only: performs zero initialization, zero schema mutation, and
+    creates no cold-WAL sidecar files.
+    """
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+
+    SQLiteOptionPositionsRepository(Path(ledger_path), initialize=False)
+
+
 def open_position_ledger_from_data_config(*, base: Path, data_config: str | Path | None) -> tuple[Path, Any]:
     from src.application.ledger.read_model import resolve_position_repo as _impl
 

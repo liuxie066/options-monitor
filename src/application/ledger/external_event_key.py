@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import nullcontext
+from pathlib import Path
 from typing import Any, Iterable, Mapping
 
 from domain.domain.trade_execution import (
@@ -20,7 +21,12 @@ def read_execution_event_candidates(repo: Any, execution_id: str) -> tuple[Any, 
     candidate = repo
     results = []
     sqlite_repo = isinstance(candidate, RepositoryCoreMixin)
-    connection = candidate._optional_conn(None) if sqlite_repo else nullcontext(None)
+    if sqlite_repo and getattr(candidate, "db_path", None) is not None and Path(candidate.db_path).is_file():
+        connection = candidate._readonly_conn()
+    elif sqlite_repo:
+        connection = candidate._optional_conn(None)
+    else:
+        connection = nullcontext(None)
     with connection as conn:
         for name in ("list_trade_events", "list_assigned_stock_events"):
             targeted = getattr(candidate, f"{name}_for_execution", None) if sqlite_repo else None
@@ -28,7 +34,10 @@ def read_execution_event_candidates(repo: Any, execution_id: str) -> tuple[Any, 
                 results.append(targeted(execution_id, conn=conn))
             else:
                 read = getattr(candidate, name, None)
-                results.append(read() if callable(read) else None)
+                if callable(read):
+                    results.append(read(conn=conn) if sqlite_repo else read())
+                else:
+                    results.append(None)
     return results[0], results[1]
 
 

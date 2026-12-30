@@ -590,7 +590,7 @@ def _process_payload(
                 **payload,
                 "evidence_refs": _append_evidence_ref(payload.get("evidence_refs"), evidence_ref),
             }
-        stored = read_trade_payload(inbox_path, inbox_id=inbox_id)
+        stored = read_trade_payload(inbox_path, inbox_id=inbox_id, read_only=True)
         if (
             source == "push"
             and allow_external_lookup
@@ -614,7 +614,7 @@ def _process_payload(
                     repo=repo, adapter_version=TRADE_INTAKE_ADAPTER_VERSIONS["lookup"],
                 )
                 payload = checked
-                stored = read_trade_payload(inbox_path, inbox_id=inbox_id)
+                stored = read_trade_payload(inbox_path, inbox_id=inbox_id, read_only=True)
         if input_errors:
             mark_trade_payload_review(inbox_path, inbox_id=inbox_id, errors=input_errors, repo=repo)
             return {"status": "unresolved", "reason": review_reason, "inbox_id": inbox_id,

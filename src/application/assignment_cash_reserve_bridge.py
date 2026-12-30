@@ -1,11 +1,8 @@
-"""Ledger and runtime-config bridge helpers for Short Put assignment cash reserves.
-
-Separated from assignment_cash_reserve.py so ledger/wheel modules can verify local
-assignment reserves without introducing a cycle through src.application.ledger.api.
-"""
+"""Ledger and runtime-config bridge helpers for Short Put assignment cash reserves."""
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
@@ -21,14 +18,19 @@ from src.application.assignment_cash_reserve import (
 )
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings
 from src.application.ledger.api import (
-    LEDGER_DB_RELATIVE_PATH,
+    ReserveVerificationDriftError,
+    log_cash_position_snapshot_mismatch,
     read_coherent_ledger_assignment_snapshot,
     read_ledger_generation_watermark_readonly,
     resolve_position_ledger_sqlite_path,
+    verify_current_futu_reserves_readonly as _verify_current_futu_reserves_readonly_impl,
 )
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.scheduled_market_calendar import scheduled_market_day_status
 from src.application.withdrawal_reserve import verify_current_withdrawal_state_local
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def verify_current_futu_reserves_readonly(
@@ -40,144 +42,22 @@ def verify_current_futu_reserves_readonly(
     ledger_sqlite_path: str | Path | None = None,
     trade_events: Any | None = None,
 ) -> dict[str, Any] | None:
-    """Unified caller-root-authoritative mode=ro verifier for Futu assignment + withdrawal reserves.
-
-    - Strictly enforces caller runtime_root == context.reserve_runtime_root when bound.
-    - Re-reads live read-only ledger events when bound to a ledger watermark or existing ledger DB,
-      so uninitialized read-only projections (no assignment_cash_reserves.sqlite3 yet) match
-      themselves while any ledger disappearance, untrusted snapshot, new backfill, or reserve
-      confirm/undo drift fails closed immediately.
-    """
-    if context.get("portfolio_source_name") != "futu":
-        return None
-    account_norm = str(account or "").strip().lower()
-    if not account_norm:
-        raise ValueError("account is required for reserve verification")
-    live_root = Path(runtime_root).resolve()
-    bound_root = context.get("reserve_runtime_root")
-    if bound_root is not None and Path(str(bound_root)).resolve() != live_root:
-        raise ValueError("reserve runtime_root mismatch; repreview required")
-
-    withdrawal = context.get("withdrawal_reserve")
-    if isinstance(withdrawal, Mapping) and withdrawal.get("state_fingerprint"):
-        verify_current_withdrawal_state_local(
-            account=account_norm,
-            context=context,
-            runtime_root=live_root,
-        )
-
-    asgn = context.get("assignment_cash_reserve")
-    if not (bound_root is not None or (isinstance(asgn, Mapping) and asgn.get("state_fingerprint"))):
-        return None
-
-    wm = asgn.get("ledger_watermark") if isinstance(asgn, Mapping) and isinstance(asgn.get("ledger_watermark"), Mapping) else {}
-    bound_fp = str(wm.get("decision_state_fingerprint") or "").strip() or None
-    bound_sg = wm.get("source_generation")
-    bound_dg = wm.get("decision_input_generation")
-    bound_lg = wm.get("lots_generation")
-    bound_phs = wm.get("projection_head_status")
-    bound_inbox_fp = wm.get("inbox_state_fingerprint")
-    bound_persisted_fp = (
-        str(asgn.get("persisted_state_fingerprint") or "").strip() or None
-        if isinstance(asgn, Mapping)
-        else None
-    )
-    if decision_state_fingerprint and bound_fp and decision_state_fingerprint != bound_fp:
-        raise ValueError("assignment_ledger_fingerprint_drifted")
-
-    effective_events = trade_events
-    effective_fp = decision_state_fingerprint
-
-    if effective_events is None:
-        candidate_db = (
-            Path(ledger_sqlite_path).resolve()
-            if ledger_sqlite_path is not None
-            else (live_root / LEDGER_DB_RELATIVE_PATH).resolve()
-        )
-        must_read_ledger = (
-            ledger_sqlite_path is not None
-            or bound_fp is not None
-            or candidate_db.is_file()
-        )
-        if must_read_ledger:
-            if not candidate_db.is_file():
-                raise ValueError("assignment_ledger_missing_on_recheck")
-            # O(1) fast path: prove ALL mutable inputs (main ledger source/decision/lots generations,
-            # sibling trade intake inbox state, and raw persisted reserve row) are unchanged before
-            # skipping full trade_events replay. Any change in inbox, ledger, projection head, or
-            # reserve DB triggers full verification / fails closed immediately.
-            inputs_unchanged = False
-            if (
-                bound_fp is not None
-                and bound_sg is not None
-                and bound_dg is not None
-                and bound_lg is not None
-                and bound_phs is not None
-                and bound_inbox_fp is not None
-                and bound_inbox_fp != "unreadable"
-            ):
-                live_gen = read_ledger_generation_watermark_readonly(
-                    candidate_db,
-                    account=account_norm,
-                )
-                live_inbox_fp = live_gen.get("inbox_state_fingerprint")
-                inputs_unchanged = bool(
-                    live_gen.get("has_source_state")
-                    and int(live_gen["source_generation"]) == int(bound_sg)
-                    and int(live_gen["decision_input_generation"]) == int(bound_dg)
-                    and int(live_gen.get("lots_generation") or 0) == int(bound_lg)
-                    and str(live_gen.get("projection_head_status") or "") == str(bound_phs)
-                    and live_inbox_fp is not None
-                    and live_inbox_fp != "unreadable"
-                    and live_inbox_fp == bound_inbox_fp
-                )
-            if inputs_unchanged and bound_persisted_fp is not None:
-                authority = (
-                    context.get("capacity_authority")
-                    if isinstance(context.get("capacity_authority"), Mapping)
-                    else {}
-                )
-                expected_binding = str(
-                    (asgn.get("binding") if isinstance(asgn, Mapping) else "")
-                    or (
-                        f"futu:{authority.get('trd_env')}:{authority.get('futu_account_id')}"
-                        if authority.get("futu_account_id")
-                        else ""
-                    )
-                ).strip()
-                with assignment_reserve_transaction(
-                    assignment_database_path(live_root),
-                    persist=False,
-                ) as conn:
-                    stored_row = read_assignment_reserve_state(conn, account_norm)
-                if stored_row is not None and expected_binding and stored_row.get("binding") != expected_binding:
-                    raise ValueError("assignment cash reserve physical binding changed; repreview required")
-                live_persisted_fp = persisted_state_fingerprint_for_row(stored_row)
-                if live_persisted_fp == bound_persisted_fp:
-                    return dict(asgn)
-                # Raw persisted row changed (e.g. periodic sync caught up to the same projection,
-                # OR a real confirm/undo occurred): fall through to full coherent re-check so
-                # equivalent sync catch-up succeeds while genuine reserve drift still fails closed.
-            # Ledger, inbox, or persisted_state_fingerprint metadata changed/absent -> full coherent read!
-            coherent = read_coherent_ledger_assignment_snapshot(
-                candidate_db,
-                account=account_norm,
-                use_writer_lock=False,
-            )
-            if not coherent.get("trusted"):
-                raise ValueError("assignment_ledger_untrusted_on_recheck")
-            effective_events = list(coherent["trade_events"])
-            live_fp = str((coherent.get("ledger_watermark") or {}).get("decision_state_fingerprint") or "").strip() or None
-            if decision_state_fingerprint and live_fp and live_fp != decision_state_fingerprint:
-                raise ValueError("assignment_ledger_fingerprint_drifted")
-            effective_fp = live_fp or effective_fp
-
-    return verify_current_assignment_reserves_local(
-        account=account_norm,
+    """Thin public bridge wrapper delegating to ledger.api.verify_current_futu_reserves_readonly."""
+    return _verify_current_futu_reserves_readonly_impl(
+        account=account,
         context=context,
-        runtime_root=live_root,
-        trade_events=effective_events,
-        decision_state_fingerprint=effective_fp,
+        runtime_root=runtime_root,
+        decision_state_fingerprint=decision_state_fingerprint,
+        ledger_sqlite_path=ledger_sqlite_path,
+        trade_events=trade_events,
+        read_coherent_snapshot_fn=read_coherent_ledger_assignment_snapshot,
+        read_watermark_fn=read_ledger_generation_watermark_readonly,
+        assignment_reserve_transaction_fn=assignment_reserve_transaction,
+        read_assignment_reserve_state_fn=read_assignment_reserve_state,
+        assignment_database_path_fn=assignment_database_path,
+        persisted_state_fingerprint_fn=persisted_state_fingerprint_for_row,
+        verify_withdrawal_fn=verify_current_withdrawal_state_local,
+        verify_assignment_fn=verify_current_assignment_reserves_local,
     )
 
 
@@ -325,6 +205,16 @@ def attach_futu_assignment_cash_reserve(
             and live_fp
             and live_fp != str(expected_decision_state_fingerprint).strip()
         ):
+            log_cash_position_snapshot_mismatch(
+                _LOGGER,
+                consumer="attach_futu_assignment_cash_reserve",
+                account=account_norm,
+                drift_source="ledger",
+                sub_reason="attach_expected_decision_fingerprint_mismatch",
+                expected_fp=str(expected_decision_state_fingerprint).strip(),
+                observed_fp=live_fp,
+                live_inbox_fp=str((coherent.get("ledger_watermark") or {}).get("inbox_state_fingerprint") or "") or None,
+            )
             out["assignment_cash_reserve"] = {
                 "status": "unavailable",
                 "reason": "cash_position_snapshot_mismatch",
@@ -361,7 +251,9 @@ def attach_futu_assignment_cash_reserve(
 
 
 __all__ = [
+    "ReserveVerificationDriftError",
     "attach_futu_assignment_cash_reserve",
     "load_live_assignment_write_context",
+    "log_cash_position_snapshot_mismatch",
     "verify_current_futu_reserves_readonly",
 ]

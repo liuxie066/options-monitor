@@ -691,6 +691,11 @@ def handle_run_command(
 
         return int(run_trade_intake_fn(_trade_intake_argv(args)))
 
+    if args.run_command == "trade-inbox-compact":
+        from src.interfaces.cli.trade_intake_ops import handle_trade_inbox_compact_command
+
+        return int(handle_trade_inbox_compact_command(args))
+
     if args.run_command == "service-failure-alert":
         return alert_failed_service(
             unit=args.unit, market=args.market, config_path=args.config,

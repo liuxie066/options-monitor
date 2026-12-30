@@ -6,7 +6,7 @@ import logging
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterable, Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import closing, contextmanager
 from pathlib import Path
 from typing import Any
@@ -33,7 +33,11 @@ from src.application.trades.settlement_attempts import (
     SettlementAttemptOutcome,
     settlement_attempt_updates_after_outcome,
 )
-from src.infrastructure.private_storage import connect_private_sqlite
+from src.infrastructure.private_storage import (
+    connect_private_sqlite,
+    open_zero_mutation_sqlite_readonly,
+    validate_private_sqlite_target,
+)
 
 
 _LOGGER = logging.getLogger(__name__)
@@ -161,6 +165,257 @@ class SettlementAttemptUpsertResult(dict[str, Any]):
         self.write_applied = write_applied
 
 
+_TRANSIENT_TRADE_INTAKE_SOURCE_FIELDS = frozenset(
+    {
+        "received_at_utc",
+        "query_start_utc",
+        "query_end_utc",
+    }
+)
+
+
+def _canonical_evidence_payload(payload: Mapping[str, Any]) -> dict[str, Any]:
+    """Strip only transient poll/receive timestamps inside _trade_intake_source."""
+    out = dict(payload)
+    source_context = out.get("_trade_intake_source")
+    if isinstance(source_context, Mapping):
+        out["_trade_intake_source"] = {
+            key: value
+            for key, value in source_context.items()
+            if key not in _TRANSIENT_TRADE_INTAKE_SOURCE_FIELDS
+        }
+    return out
+
+
+def canonical_trade_evidence_payload_hash(payload: Mapping[str, Any] | str) -> str:
+    """Deterministic SHA-256 content hash for trade_inbox_evidence deduplication.
+
+    Ignores only transient poll/receive timestamps inside ``_trade_intake_source``
+    (``received_at_utc``, ``query_start_utc``, ``query_end_utc``) while keeping
+    all other source metadata and every broker economic, contract, fill, fee,
+    status, cancellation, account, and association field byte-sensitive.
+    """
+    parsed = json.loads(payload) if isinstance(payload, str) else payload
+    canonical = (
+        _canonical_evidence_payload(parsed)
+        if isinstance(parsed, Mapping)
+        else parsed
+    )
+    encoded = json.dumps(canonical, ensure_ascii=False, sort_keys=True)
+    return hashlib.sha256(encoded.encode()).hexdigest()
+
+
+def _evidence_rows_have_canonical_match(
+    evidence_rows: Sequence[Mapping[str, Any]],
+    *,
+    source: str,
+    target_canonical_hash: str,
+    canonical_hash_cache: dict[str, str],
+) -> bool:
+    for row in evidence_rows:
+        if (
+            str(row["source"]) == source
+            and str(row["payload_hash"]) == target_canonical_hash
+        ):
+            return True
+    for row in evidence_rows:
+        if str(row["source"]) != source:
+            continue
+        raw_json = str(row["payload_json"])
+        cached = canonical_hash_cache.get(raw_json)
+        if cached is None:
+            cached = canonical_trade_evidence_payload_hash(raw_json)
+            canonical_hash_cache[raw_json] = cached
+        if cached == target_canonical_hash:
+            return True
+    return False
+
+
+def _resolve_existing_unbound_inbox_id(
+    inbox_path: Path,
+    *,
+    source_text: str,
+    canonical_inbox_id: str,
+    raw_inbox_id: str,
+    canonical_payload_hash: str,
+) -> str | None:
+    """Reuse an existing identity_needs_review row (including pre-upgrade raw-hashed IDs)."""
+    if not inbox_path.is_file():
+        return None
+    try:
+        validate_private_sqlite_target(inbox_path)
+    except OSError:
+        return None
+    try:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            if not _is_schema_ready_for_read(conn):
+                return None
+            for candidate_id in dict.fromkeys((canonical_inbox_id, raw_inbox_id)):
+                if (
+                    conn.execute(
+                        "SELECT 1 FROM trade_inbox WHERE inbox_id = ? LIMIT 1",
+                        (candidate_id,),
+                    ).fetchone()
+                    is not None
+                ):
+                    return candidate_id
+            for row in conn.execute(
+                """SELECT inbox_id, payload_json
+                FROM trade_inbox
+                WHERE identity_status = 'identity_needs_review'
+                  AND COALESCE(broker_deal_key, '') = ''
+                  AND source = ?
+                ORDER BY received_at_ms ASC, rowid ASC""",
+                (source_text,),
+            ).fetchall():
+                try:
+                    if (
+                        canonical_trade_evidence_payload_hash(str(row["payload_json"]))
+                        == canonical_payload_hash
+                    ):
+                        return str(row["inbox_id"])
+                except (ValueError, TypeError):
+                    continue
+    except (sqlite3.Error, OSError):
+        return None
+    return None
+
+
+def _can_short_circuit_duplicate_enqueue(
+    inbox_path: Path,
+    *,
+    inbox_id: str,
+    source_text: str,
+    payload: dict[str, Any],
+    payload_json: str,
+    canonical_payload_hash: str,
+    canonical_key: str,
+    content: dict[str, Any],
+    repo: Any,
+    underlying_conflict_errors: list[str] | None,
+) -> bool:
+    """Return True iff re-enqueuing this payload is a strict zero-write no-op.
+
+    Uses zero-mutation read-only SQLite access (handling rollback, cold WAL without
+    sidecars, and hot WAL with uncheckpointed commits) so semantically identical replays
+    never open a write transaction, create sidecars, increment ``file_change_counter``,
+    or touch WAL.
+    """
+    if underlying_conflict_errors or not inbox_path.is_file():
+        return False
+    try:
+        validate_private_sqlite_target(inbox_path)
+    except OSError:
+        return False
+    try:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            if not _is_schema_ready_for_read(conn):
+                return False
+            row = conn.execute(
+                "SELECT * FROM trade_inbox WHERE inbox_id = ?",
+                (inbox_id,),
+            ).fetchone()
+            if row is None:
+                return False
+            evidence_rows = conn.execute(
+                "SELECT source, payload_hash, payload_json "
+                "FROM trade_inbox_evidence WHERE inbox_id = ?",
+                (inbox_id,),
+            ).fetchall()
+    except (sqlite3.Error, OSError):
+        return False
+
+    canonical_hash_cache: dict[str, str] = {payload_json: canonical_payload_hash}
+    if not _evidence_rows_have_canonical_match(
+        evidence_rows,
+        source=source_text,
+        target_canonical_hash=canonical_payload_hash,
+        canonical_hash_cache=canonical_hash_cache,
+    ):
+        return False
+
+    original_json = str(row["payload_json"])
+    original_canonical_hash = canonical_hash_cache.get(original_json)
+    if original_canonical_hash is None:
+        original_canonical_hash = canonical_trade_evidence_payload_hash(original_json)
+        canonical_hash_cache[original_json] = original_canonical_hash
+    if not _evidence_rows_have_canonical_match(
+        evidence_rows,
+        source=str(row["source"]),
+        target_canonical_hash=original_canonical_hash,
+        canonical_hash_cache=canonical_hash_cache,
+    ):
+        return False
+
+    if (
+        row["status"] == "identity_needs_review"
+        and row["result_reason"] == "broker_underlying_symbol_conflict"
+    ):
+        return True
+    if not canonical_key:
+        return True
+
+    from domain.domain.trade_execution import conflicting_execution_associations
+
+    original_content = (
+        content
+        if original_canonical_hash == canonical_payload_hash
+        else _inbox_execution_content(canonical_key, json.loads(original_json))
+    )
+    original_hash = _execution_content_hash(original_content)
+    if str(row["economic_payload_hash"] or "") != original_hash:
+        return False
+
+    distinct_payloads: dict[str, dict[str, Any]] = {canonical_payload_hash: payload}
+    distinct_contents: dict[str, dict[str, Any]] = {canonical_payload_hash: content}
+    for ev in evidence_rows:
+        ev_json = str(ev["payload_json"])
+        ev_hash = canonical_hash_cache.get(ev_json)
+        if ev_hash is None:
+            ev_hash = canonical_trade_evidence_payload_hash(ev_json)
+            canonical_hash_cache[ev_json] = ev_hash
+        if ev_hash not in distinct_payloads:
+            parsed_ev = json.loads(ev_json)
+            distinct_payloads[ev_hash] = parsed_ev
+            distinct_contents[ev_hash] = _inbox_execution_content(
+                canonical_key, parsed_ev
+            )
+
+    evidence_content = list(distinct_contents.values())
+    source_identity_conflict = _has_source_identity_conflict(evidence_content)
+    incoming_revision = execution_source_revision(payload)
+    stale_revision = incoming_revision is not None and any(
+        prior_revision is not None and prior_revision > incoming_revision
+        for prior_revision in (
+            execution_source_revision(item) for item in distinct_payloads.values()
+        )
+    )
+    conflict = _has_source_economic_conflict(evidence_content) or any(
+        _economic_values_conflict(item.get("economic"), content.get("economic"))
+        or conflicting_execution_associations(item, content)
+        for item in evidence_content
+    )
+    applied_conflicts = applied_execution_association_conflicts(
+        repo, canonical_key, content
+    )
+    if source_identity_conflict or conflict or applied_conflicts or stale_revision:
+        reason = (
+            "broker_source_identity_conflict"
+            if source_identity_conflict
+            else "broker_economic_payload_conflict"
+            if conflict
+            else "broker_applied_association_conflict"
+            if applied_conflicts
+            else "broker_deal_revision_stale"
+        )
+        return row["status"] == "conflict" and row["result_reason"] == reason
+    return True
+
+
 def enqueue_trade_payload(
     path: str | Path,
     *,
@@ -186,9 +441,8 @@ def enqueue_trade_payload(
         inbox_path = resolve_execution_inbox_path(repo, path)
     else:
         inbox_path = Path(path)
-    inbox_path.parent.mkdir(parents=True, exist_ok=True)
     payload_json = json.dumps(payload, ensure_ascii=False, sort_keys=True)
-    payload_hash = hashlib.sha256(payload_json.encode()).hexdigest()
+    payload_hash = canonical_trade_evidence_payload_hash(payload)
     deal_id = _payload_deal_id(payload)
     source_text = str(source or "unknown").strip().lower() or "unknown"
     canonical_key = str(broker_deal_key or "").strip()
@@ -206,182 +460,211 @@ def enqueue_trade_payload(
     purpose = delivery_purpose or ("historical" if source_text == "file" else "live")
     if purpose not in {"historical", "live"}:
         raise ValueError("invalid trade delivery purpose")
-    now_ms = int(time.time() * 1000)
-    with with_sqlite_repo_writer_lock(repo), closing(_connect(inbox_path)) as conn, conn:
-        _ensure_schema(conn)
-        existing = conn.execute("SELECT inbox_id FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
-        # Grant recovery only when this durable reception precedes the economic effect.
-        # Existing rows (including migrated rows with 0) never gain permission on replay.
-        receipt_recovery_allowed = int(
-            existing is None and _has_persisted_execution(repo, canonical_key, payload) is False
-        )
-        conn.execute(
-            """INSERT INTO trade_inbox (
-                inbox_id, source, deal_id, broker_deal_key, identity_status,
-                payload_json, economic_payload_hash, status, attempt_count,
-                received_at_ms, updated_at_ms, last_error, result_status,
-                result_reason, delivery_purpose, receipt_recovery_allowed
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
-            ON CONFLICT(inbox_id) DO NOTHING""",
-            (inbox_id, source_text, deal_id or None, canonical_key or None,
-             "bound" if canonical_key else "identity_needs_review", payload_json,
-             economic_hash, "pending" if canonical_key else "identity_needs_review",
-             now_ms, now_ms, None if canonical_key else "canonical_broker_identity_missing",
-             None, None, purpose, receipt_recovery_allowed),
-        )
-        row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
-        assert row is not None
-        # Retain the pre-migration payload too; an old hash is not a new-contract fingerprint.
-        original_json = str(row["payload_json"])
-        prior_evidence = conn.execute(
-            "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ?", (inbox_id,)
-        ).fetchall()
-        known_before = {
-            name: value for raw_json in (original_json, *(item[0] for item in prior_evidence))
-            for name, value in execution_content(raw_json).get("associations", {}).items()
-            if value is not None
-        } if canonical_key else {}
-        new_evidence = False
-        for raw_json, raw_source, raw_received_at_ms, raw_adapter_version in (
-            (
-                original_json,
-                str(row["source"]),
-                int(row["received_at_ms"]),
-                adapter_version if existing is None else LEGACY_ADAPTER_VERSION,
-            ),
-            (payload_json, source_text, now_ms, adapter_version),
-        ):
-            new_evidence = _insert_trade_payload_evidence(
-                conn,
-                inbox_id=inbox_id,
-                source=raw_source,
-                payload_json=raw_json,
-                received_at_ms=raw_received_at_ms,
-                broker_deal_key=canonical_key,
-                adapter_version=raw_adapter_version,
-            ) or new_evidence
-        # The config-aware lookup decision is durable; later receptions retain evidence,
-        # but may not turn this review into status-missing and then reopen it on OK.
-        if (row["status"] == "identity_needs_review"
-                and row["result_reason"] == "broker_underlying_symbol_conflict"):
-            return inbox_id
-        if underlying_conflict_errors and (
-            row["status"] == "conflict" and row["result_reason"] != "broker_deal_status_missing"
+    with with_sqlite_repo_writer_lock(repo):
+        if not canonical_key:
+            raw_payload_hash = hashlib.sha256(payload_json.encode()).hexdigest()
+            raw_inbox_id = hashlib.sha256(
+                f"identity-needs-review|{source_text}|{raw_payload_hash}".encode()
+            ).hexdigest()
+            existing_unbound_id = _resolve_existing_unbound_inbox_id(
+                inbox_path,
+                source_text=source_text,
+                canonical_inbox_id=inbox_id,
+                raw_inbox_id=raw_inbox_id,
+                canonical_payload_hash=payload_hash,
+            )
+            if existing_unbound_id is not None:
+                inbox_id = existing_unbound_id
+        if _can_short_circuit_duplicate_enqueue(
+            inbox_path,
+            inbox_id=inbox_id,
+            source_text=source_text,
+            payload=payload,
+            payload_json=payload_json,
+            canonical_payload_hash=payload_hash,
+            canonical_key=canonical_key,
+            content=content,
+            repo=repo,
+            underlying_conflict_errors=underlying_conflict_errors,
         ):
             return inbox_id
-        if canonical_key:
-            from domain.domain.trade_execution import conflicting_execution_associations
-            original_content = execution_content(original_json)
-            original_hash = _execution_content_hash(original_content)
-            # Missing associations may be enriched, but every known value remains evidence.
-            evidence = conn.execute(
+        inbox_path.parent.mkdir(parents=True, exist_ok=True)
+        now_ms = int(time.time() * 1000)
+        with closing(_connect(inbox_path)) as conn, conn:
+            _ensure_schema(conn)
+            existing = conn.execute("SELECT inbox_id FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
+            # Grant recovery only when this durable reception precedes the economic effect.
+            # Existing rows (including migrated rows with 0) never gain permission on replay.
+            receipt_recovery_allowed = int(
+                existing is None and _has_persisted_execution(repo, canonical_key, payload) is False
+            )
+            conn.execute(
+                """INSERT INTO trade_inbox (
+                    inbox_id, source, deal_id, broker_deal_key, identity_status,
+                    payload_json, economic_payload_hash, status, attempt_count,
+                    received_at_ms, updated_at_ms, last_error, result_status,
+                    result_reason, delivery_purpose, receipt_recovery_allowed
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(inbox_id) DO NOTHING""",
+                (inbox_id, source_text, deal_id or None, canonical_key or None,
+                 "bound" if canonical_key else "identity_needs_review", payload_json,
+                 economic_hash, "pending" if canonical_key else "identity_needs_review",
+                 now_ms, now_ms, None if canonical_key else "canonical_broker_identity_missing",
+                 None, None, purpose, receipt_recovery_allowed),
+            )
+            row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
+            assert row is not None
+            # Retain the pre-migration payload too; an old hash is not a new-contract fingerprint.
+            original_json = str(row["payload_json"])
+            prior_evidence = conn.execute(
                 "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ?", (inbox_id,)
             ).fetchall()
-            evidence_content = [
-                execution_content(item[0]) for item in evidence
-            ]
-            source_identity_conflict = _has_source_identity_conflict(evidence_content)
-            source_status = execution_source_status(payload)
-            status_conflict = new_evidence and (
-                source_status in {"cancelled", "changed", "unknown"} or any(
-                    prior_status not in (None, source_status)
-                    for prior_status in (
-                        execution_source_status(json.loads(item[0])) for item in evidence
+            known_before = {
+                name: value for raw_json in (original_json, *(item[0] for item in prior_evidence))
+                for name, value in execution_content(raw_json).get("associations", {}).items()
+                if value is not None
+            } if canonical_key else {}
+            new_evidence = False
+            for raw_json, raw_source, raw_received_at_ms, raw_adapter_version in (
+                (
+                    original_json,
+                    str(row["source"]),
+                    int(row["received_at_ms"]),
+                    adapter_version if existing is None else LEGACY_ADAPTER_VERSION,
+                ),
+                (payload_json, source_text, now_ms, adapter_version),
+            ):
+                new_evidence = _insert_trade_payload_evidence(
+                    conn,
+                    inbox_id=inbox_id,
+                    source=raw_source,
+                    payload_json=raw_json,
+                    received_at_ms=raw_received_at_ms,
+                    broker_deal_key=canonical_key,
+                    adapter_version=raw_adapter_version,
+                ) or new_evidence
+            # The config-aware lookup decision is durable; later receptions retain evidence,
+            # but may not turn this review into status-missing and then reopen it on OK.
+            if (row["status"] == "identity_needs_review"
+                    and row["result_reason"] == "broker_underlying_symbol_conflict"):
+                return inbox_id
+            if underlying_conflict_errors and (
+                row["status"] == "conflict" and row["result_reason"] != "broker_deal_status_missing"
+            ):
+                return inbox_id
+            if canonical_key:
+                from domain.domain.trade_execution import conflicting_execution_associations
+                original_content = execution_content(original_json)
+                original_hash = _execution_content_hash(original_content)
+                # Missing associations may be enriched, but every known value remains evidence.
+                evidence = conn.execute(
+                    "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ?", (inbox_id,)
+                ).fetchall()
+                evidence_content = [
+                    execution_content(item[0]) for item in evidence
+                ]
+                source_identity_conflict = _has_source_identity_conflict(evidence_content)
+                source_status = execution_source_status(payload)
+                status_conflict = new_evidence and (
+                    source_status in {"cancelled", "changed", "unknown"} or any(
+                        prior_status not in (None, source_status)
+                        for prior_status in (
+                            execution_source_status(json.loads(item[0])) for item in evidence
+                        )
                     )
                 )
-            )
-            status_missing = (
-                new_evidence
-                and source_status is None
-                and adapter_version in TRADE_INTAKE_ADAPTER_VERSIONS.values()
-            )
-            incoming_revision = execution_source_revision(payload)
-            stale_revision = incoming_revision is not None and any(
-                prior_revision is not None and prior_revision > incoming_revision
-                for prior_revision in (
-                    execution_source_revision(json.loads(item[0])) for item in evidence
+                status_missing = (
+                    new_evidence
+                    and source_status is None
+                    and adapter_version in TRADE_INTAKE_ADAPTER_VERSIONS.values()
                 )
-            )
-            conflict = _has_source_economic_conflict(evidence_content) or any(
-                _economic_values_conflict(item.get("economic"), content.get("economic"))
-                or conflicting_execution_associations(item, content)
-                for item in evidence_content
-            )
-            applied_conflicts = applied_execution_association_conflicts(repo, canonical_key, content)
-            if (underlying_conflict_errors and row["status"] == "handled"
-                    and not (source_identity_conflict or conflict or applied_conflicts or status_conflict or status_missing or stale_revision)):
-                return inbox_id
-            if source_identity_conflict or conflict or applied_conflicts or status_conflict or status_missing or stale_revision:
-                reason = ("broker_source_identity_conflict" if source_identity_conflict else
-                          "broker_economic_payload_conflict" if conflict else
-                          "broker_applied_association_conflict" if applied_conflicts else
-                          "broker_deal_status_conflict" if status_conflict else
-                          "broker_deal_status_missing" if status_missing else
-                          "broker_deal_revision_stale")
-                conn.execute(
-                    """UPDATE trade_inbox SET status = 'conflict',
-                    payload_version = payload_version + 1, claim_id = NULL, claim_until_ms = NULL,
-                    updated_at_ms = ?, last_error = ?,
-                    result_status = 'conflict', result_reason = ?
-                    WHERE inbox_id = ? AND (status != 'conflict' OR ? OR result_reason IS NOT ?)""",
-                    (now_ms, reason, reason, inbox_id, int(new_evidence), reason),
+                incoming_revision = execution_source_revision(payload)
+                stale_revision = incoming_revision is not None and any(
+                    prior_revision is not None and prior_revision > incoming_revision
+                    for prior_revision in (
+                        execution_source_revision(json.loads(item[0])) for item in evidence
+                    )
                 )
-            elif (
-                row["status"] == "conflict"
-                and row["result_reason"] == "broker_deal_status_missing"
-                and source_status == "ok"
-                and source_text in {"push", "backfill", "lookup"}
-                and adapter_version == TRADE_INTAKE_ADAPTER_VERSIONS[source_text]
-                and new_evidence
-                and not stale_revision
-            ):
-                conn.execute(
-                    """UPDATE trade_inbox SET payload_json = ?, source = ?,
-                    economic_payload_hash = ?, status = 'pending',
-                    payload_version = payload_version + 1, claim_id = NULL,
-                    claim_until_ms = NULL, updated_at_ms = ?, last_error = NULL,
-                    result_status = NULL, result_reason = NULL
-                    WHERE inbox_id = ? AND status = 'conflict'
-                    AND result_reason = 'broker_deal_status_missing'""",
-                    (payload_json, source_text, economic_hash, now_ms, inbox_id),
+                conflict = _has_source_economic_conflict(evidence_content) or any(
+                    _economic_values_conflict(item.get("economic"), content.get("economic"))
+                    or conflicting_execution_associations(item, content)
+                    for item in evidence_content
                 )
-            elif str(row["economic_payload_hash"] or "") != original_hash:
-                conn.execute("UPDATE trade_inbox SET economic_payload_hash = ? WHERE inbox_id = ?",
-                             (original_hash, inbox_id))
-            if (not (underlying_conflict_errors and row["status"] == "handled")
-                    and not source_identity_conflict and not conflict and not applied_conflicts
-                    and any(value is not None and name not in known_before
-                            for name, value in content.get("associations", {}).items())):
-                prior_effect = _has_persisted_execution(repo, canonical_key, payload)
-                suppress_delivery = prior_effect is not False or (
-                    row["result_status"] == "skipped" and row["result_reason"] == "not_option_deal"
-                )
-                conn.execute(
-                    """UPDATE trade_inbox SET payload_version = payload_version + 1,
-                       claim_id = NULL, claim_until_ms = NULL, updated_at_ms = ?,
-                       next_attempt_at_ms = CASE WHEN status = 'handled' THEN 0
-                           ELSE next_attempt_at_ms END,
-                       receipt_recovery_allowed = CASE
-                           WHEN status = 'handled' AND ? THEN 0
-                           ELSE receipt_recovery_allowed END,
-                       last_error = CASE WHEN status = 'handled' THEN 'execution_association_enrichment'
-                           ELSE last_error END,
-                       status = 'pending'
-                       WHERE inbox_id = ? AND status IN ('pending', 'handled')""",
-                    (now_ms, suppress_delivery, inbox_id),
-                )
-            if underlying_conflict_errors and row["status"] != "handled":
-                # This update and both raw sources are one Inbox transaction. A prior
-                # worker's claim must fail its existing commit-scope revalidation.
-                conn.execute(
-                    """UPDATE trade_inbox SET status = 'identity_needs_review',
-                       payload_version = payload_version + 1, claim_id = NULL, claim_until_ms = NULL,
-                       updated_at_ms = ?, last_error = ?, result_status = 'unresolved',
-                       result_reason = 'broker_underlying_symbol_conflict'
-                       WHERE inbox_id = ? AND (status = 'pending' OR
-                         (status = 'conflict' AND result_reason = 'broker_deal_status_missing'))""",
-                    (now_ms, json.dumps(underlying_conflict_errors, ensure_ascii=False), inbox_id),
-                )
+                applied_conflicts = applied_execution_association_conflicts(repo, canonical_key, content)
+                if (underlying_conflict_errors and row["status"] == "handled"
+                        and not (source_identity_conflict or conflict or applied_conflicts or status_conflict or status_missing or stale_revision)):
+                    return inbox_id
+                if source_identity_conflict or conflict or applied_conflicts or status_conflict or status_missing or stale_revision:
+                    reason = ("broker_source_identity_conflict" if source_identity_conflict else
+                              "broker_economic_payload_conflict" if conflict else
+                              "broker_applied_association_conflict" if applied_conflicts else
+                              "broker_deal_status_conflict" if status_conflict else
+                              "broker_deal_status_missing" if status_missing else
+                              "broker_deal_revision_stale")
+                    conn.execute(
+                        """UPDATE trade_inbox SET status = 'conflict',
+                        payload_version = payload_version + 1, claim_id = NULL, claim_until_ms = NULL,
+                        updated_at_ms = ?, last_error = ?,
+                        result_status = 'conflict', result_reason = ?
+                        WHERE inbox_id = ? AND (status != 'conflict' OR ? OR result_reason IS NOT ?)""",
+                        (now_ms, reason, reason, inbox_id, int(new_evidence), reason),
+                    )
+                elif (
+                    row["status"] == "conflict"
+                    and row["result_reason"] == "broker_deal_status_missing"
+                    and source_status == "ok"
+                    and source_text in {"push", "backfill", "lookup"}
+                    and adapter_version == TRADE_INTAKE_ADAPTER_VERSIONS[source_text]
+                    and new_evidence
+                    and not stale_revision
+                ):
+                    conn.execute(
+                        """UPDATE trade_inbox SET payload_json = ?, source = ?,
+                        economic_payload_hash = ?, status = 'pending',
+                        payload_version = payload_version + 1, claim_id = NULL,
+                        claim_until_ms = NULL, updated_at_ms = ?, last_error = NULL,
+                        result_status = NULL, result_reason = NULL
+                        WHERE inbox_id = ? AND status = 'conflict'
+                        AND result_reason = 'broker_deal_status_missing'""",
+                        (payload_json, source_text, economic_hash, now_ms, inbox_id),
+                    )
+                elif str(row["economic_payload_hash"] or "") != original_hash:
+                    conn.execute("UPDATE trade_inbox SET economic_payload_hash = ? WHERE inbox_id = ?",
+                                 (original_hash, inbox_id))
+                if (not (underlying_conflict_errors and row["status"] == "handled")
+                        and not source_identity_conflict and not conflict and not applied_conflicts
+                        and any(value is not None and name not in known_before
+                                for name, value in content.get("associations", {}).items())):
+                    prior_effect = _has_persisted_execution(repo, canonical_key, payload)
+                    suppress_delivery = prior_effect is not False or (
+                        row["result_status"] == "skipped" and row["result_reason"] == "not_option_deal"
+                    )
+                    conn.execute(
+                        """UPDATE trade_inbox SET payload_version = payload_version + 1,
+                           claim_id = NULL, claim_until_ms = NULL, updated_at_ms = ?,
+                           next_attempt_at_ms = CASE WHEN status = 'handled' THEN 0
+                               ELSE next_attempt_at_ms END,
+                           receipt_recovery_allowed = CASE
+                               WHEN status = 'handled' AND ? THEN 0
+                               ELSE receipt_recovery_allowed END,
+                           last_error = CASE WHEN status = 'handled' THEN 'execution_association_enrichment'
+                               ELSE last_error END,
+                           status = 'pending'
+                           WHERE inbox_id = ? AND status IN ('pending', 'handled')""",
+                        (now_ms, suppress_delivery, inbox_id),
+                    )
+                if underlying_conflict_errors and row["status"] != "handled":
+                    # This update and both raw sources are one Inbox transaction. A prior
+                    # worker's claim must fail its existing commit-scope revalidation.
+                    conn.execute(
+                        """UPDATE trade_inbox SET status = 'identity_needs_review',
+                           payload_version = payload_version + 1, claim_id = NULL, claim_until_ms = NULL,
+                           updated_at_ms = ?, last_error = ?, result_status = 'unresolved',
+                           result_reason = 'broker_underlying_symbol_conflict'
+                           WHERE inbox_id = ? AND (status = 'pending' OR
+                             (status = 'conflict' AND result_reason = 'broker_deal_status_missing'))""",
+                        (now_ms, json.dumps(underlying_conflict_errors, ensure_ascii=False), inbox_id),
+                    )
     return inbox_id
 
 
@@ -412,27 +695,38 @@ def read_trade_source_evidence(
         raise ValueError("unsupported trade source evidence ref")
     if not value:
         raise ValueError("trade source evidence ref is incomplete")
-    connection = (
-        sqlite3.connect(f"{inbox_path.resolve().as_uri()}?mode=ro", uri=True)
-        if read_only
-        else _connect(inbox_path)
-    )
-    connection.row_factory = sqlite3.Row
-    with closing(connection) as conn:
-        if not read_only:
+    if read_only:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(trade_inbox_evidence)")}
+            if column.endswith("evidence_id") and "evidence_id" not in columns:
+                return []
+            rows = conn.execute(
+                f"""SELECT e.*, i.broker_deal_key
+                    FROM trade_inbox_evidence e
+                    LEFT JOIN trade_inbox i ON i.inbox_id = e.inbox_id
+                    WHERE {column} = ?
+                    ORDER BY e.received_at_ms, e.source, e.payload_hash""",
+                (value,),
+            ).fetchall()
+    else:
+        connection = _connect(inbox_path)
+        connection.row_factory = sqlite3.Row
+        with closing(connection) as conn:
             _ensure_schema_for_read(conn)
             conn.commit()
-        columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(trade_inbox_evidence)")}
-        if column.endswith("evidence_id") and "evidence_id" not in columns:
-            return []
-        rows = conn.execute(
-            f"""SELECT e.*, i.broker_deal_key
-                FROM trade_inbox_evidence e
-                LEFT JOIN trade_inbox i ON i.inbox_id = e.inbox_id
-                WHERE {column} = ?
-                ORDER BY e.received_at_ms, e.source, e.payload_hash""",
-            (value,),
-        ).fetchall()
+            columns = {str(row["name"]) for row in conn.execute("PRAGMA table_info(trade_inbox_evidence)")}
+            if column.endswith("evidence_id") and "evidence_id" not in columns:
+                return []
+            rows = conn.execute(
+                f"""SELECT e.*, i.broker_deal_key
+                    FROM trade_inbox_evidence e
+                    LEFT JOIN trade_inbox i ON i.inbox_id = e.inbox_id
+                    WHERE {column} = ?
+                    ORDER BY e.received_at_ms, e.source, e.payload_hash""",
+                (value,),
+            ).fetchall()
     out = []
     for row in rows:
         payload = json.loads(row["payload_json"])
@@ -667,11 +961,30 @@ def _insert_trade_payload_evidence(
     broker_deal_key: str,
     adapter_version: str,
 ) -> bool:
-    payload_hash = hashlib.sha256(payload_json.encode()).hexdigest()
+    payload = json.loads(payload_json)
+    payload_hash = canonical_trade_evidence_payload_hash(payload)
+    if (
+        conn.execute(
+            """SELECT 1 FROM trade_inbox_evidence
+            WHERE inbox_id = ? AND source = ? AND payload_hash = ? LIMIT 1""",
+            (inbox_id, source, payload_hash),
+        ).fetchone()
+        is not None
+    ):
+        return False
+    for existing_row in conn.execute(
+        "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ? AND source = ?",
+        (inbox_id, source),
+    ).fetchall():
+        if (
+            canonical_trade_evidence_payload_hash(str(existing_row["payload_json"]))
+            == payload_hash
+        ):
+            return False
     evidence = _build_trade_source_evidence(
         inbox_id=inbox_id,
         source=source,
-        payload=json.loads(payload_json),
+        payload=payload,
         payload_hash=payload_hash,
         received_at_ms=received_at_ms,
         broker_deal_key=broker_deal_key,
@@ -838,45 +1151,88 @@ def _has_persisted_execution(repo: Any, execution_id: str, payload: dict[str, An
     return None if uncertain else False
 
 
+_CLAIM_ELIGIBILITY_WHERE_SQL = """
+    inbox_id = ? AND status = 'pending' AND attempt_count < 20
+      AND (claim_id IS NULL OR claim_until_ms <= ?)
+      AND next_attempt_at_ms <= ?
+      AND COALESCE(json_extract(result_json, '$.recovery_mode'), '') = ?
+      AND (result_json IS NULL OR json_extract(result_json, '$.receipt_kind') IS NULL
+           OR json_extract(result_json, '$.receipt_kind') = 'pending_retry'
+           OR json_extract(result_json, '$.recovery_mode') = 'skipped_stock'
+           OR (last_error = 'execution_association_enrichment'
+               AND json_extract(result_json, '$.receipt_kind') IN ('recorded', 'manual_required')))
+"""
+
+
+def _can_short_circuit_unclaimable_row(
+    inbox_path: Path,
+    *,
+    inbox_id: str,
+    now_ms: int,
+    recover_skipped: bool,
+) -> bool:
+    """Return True iff read-only inspection proves the row is not claimable (0 writes)."""
+    if not inbox_path.is_file():
+        return False
+    try:
+        validate_private_sqlite_target(inbox_path)
+    except OSError:
+        return False
+    try:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            if not _is_schema_ready_for_read(conn):
+                return False
+            row = conn.execute(
+                f"SELECT 1 FROM trade_inbox WHERE {_CLAIM_ELIGIBILITY_WHERE_SQL} LIMIT 1",
+                (inbox_id, now_ms, now_ms, "skipped_stock" if recover_skipped else ""),
+            ).fetchone()
+            return row is None
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def claim_trade_payload(path: str | Path, *, inbox_id: str, repo: Any = None,
                         lease_ms: int = 120_000, owner: str = "worker",
                         recover_skipped: bool = False) -> dict[str, Any] | None:
     now_ms = int(time.time() * 1000)
     token = uuid.uuid4().hex
-    with with_sqlite_repo_writer_lock(repo), closing(_connect(Path(path))) as conn, conn:
-        _ensure_schema(conn)
-        changed = conn.execute(
-            """UPDATE trade_inbox SET claim_id = ?, claim_until_ms = ?, claim_owner = ?,
-                attempt_count = attempt_count + 1, next_attempt_at_ms = ?
-            WHERE inbox_id = ? AND status = 'pending' AND attempt_count < 20
-              AND (claim_id IS NULL OR claim_until_ms <= ?)
-              AND next_attempt_at_ms <= ?
-              AND COALESCE(json_extract(result_json, '$.recovery_mode'), '') = ?
-              AND (result_json IS NULL OR json_extract(result_json, '$.receipt_kind') IS NULL
-                   OR json_extract(result_json, '$.receipt_kind') = 'pending_retry'
-                   OR json_extract(result_json, '$.recovery_mode') = 'skipped_stock'
-                   OR (last_error = 'execution_association_enrichment'
-                       AND json_extract(result_json, '$.receipt_kind') IN ('recorded', 'manual_required')))""",
-            (token, now_ms + max(1, int(lease_ms)), str(owner), now_ms + 60_000,
-             inbox_id, now_ms, now_ms, "skipped_stock" if recover_skipped else ""),
-        ).rowcount
-        if not changed:
+    inbox_path = Path(path)
+    with with_sqlite_repo_writer_lock(repo):
+        if _can_short_circuit_unclaimable_row(
+            inbox_path,
+            inbox_id=inbox_id,
+            now_ms=now_ms,
+            recover_skipped=recover_skipped,
+        ):
             return None
-        row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
-        evidence = conn.execute(
-            "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ?", (inbox_id,)
-        ).fetchall()
-        payload = json.loads(row["payload_json"])
-        source_key = str(row["broker_deal_key"] or "")
-        original_associations = _known_execution_associations(source_key, [payload])
-        associations = _known_execution_associations(
-            source_key, [payload, *(json.loads(item[0]) for item in evidence)],
-        )
-        return {**dict(row), "payload": payload,
-                "association_enrichment": bool(row["result_json"] and not row["receipt_recovery_allowed"]),
-                "new_associations": bool(source_key.startswith("execution:v1:")
-                                         and associations.keys() - original_associations.keys()),
-                "associations": associations}
+        with closing(_connect(inbox_path)) as conn, conn:
+            _ensure_schema(conn)
+            changed = conn.execute(
+                f"""UPDATE trade_inbox SET claim_id = ?, claim_until_ms = ?, claim_owner = ?,
+                    attempt_count = attempt_count + 1, next_attempt_at_ms = ?
+                WHERE {_CLAIM_ELIGIBILITY_WHERE_SQL}""",
+                (token, now_ms + max(1, int(lease_ms)), str(owner), now_ms + 60_000,
+                 inbox_id, now_ms, now_ms, "skipped_stock" if recover_skipped else ""),
+            ).rowcount
+            if not changed:
+                return None
+            row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
+            evidence = conn.execute(
+                "SELECT payload_json FROM trade_inbox_evidence WHERE inbox_id = ?", (inbox_id,)
+            ).fetchall()
+            payload = json.loads(row["payload_json"])
+            source_key = str(row["broker_deal_key"] or "")
+            original_associations = _known_execution_associations(source_key, [payload])
+            associations = _known_execution_associations(
+                source_key, [payload, *(json.loads(item[0]) for item in evidence)],
+            )
+            return {**dict(row), "payload": payload,
+                    "association_enrichment": bool(row["result_json"] and not row["receipt_recovery_allowed"]),
+                    "new_associations": bool(source_key.startswith("execution:v1:")
+                                             and associations.keys() - original_associations.keys()),
+                    "associations": associations}
 
 
 def mark_trade_payload_review(path: str | Path, *, inbox_id: str, errors: list[str], repo: Any = None) -> None:
@@ -933,15 +1289,20 @@ def _trade_payload_row(row: Mapping[str, Any]) -> dict[str, Any]:
 
 
 def read_trade_payload(path: str | Path, *, inbox_id: str, read_only: bool = False) -> dict[str, Any] | None:
-    if not Path(path).exists():
+    inbox_path = Path(path)
+    if not inbox_path.exists():
         return None
-    connection = (sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True)
-                  if read_only else _connect(Path(path)))
-    connection.row_factory = sqlite3.Row
-    with closing(connection) as conn, conn:
-        if not read_only:
+    if read_only:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
+    else:
+        connection = _connect(inbox_path)
+        connection.row_factory = sqlite3.Row
+        with closing(connection) as conn, conn:
             _ensure_schema_for_read(conn)
-        row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
+            row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
     return _trade_payload_row(row) if row is not None else None
 
 
@@ -953,9 +1314,9 @@ def read_trade_payloads_for_reconciliation(
     inbox_path = Path(path)
     if not keys or not inbox_path.exists():
         return []
-    with closing(sqlite3.connect(f"{inbox_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
-        conn.execute("BEGIN")
+    with open_zero_mutation_sqlite_readonly(
+        inbox_path, allow_in_place_active_wal=True, timeout=30.0
+    ) as conn:
         if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='trade_inbox'").fetchone() is None:
             raise sqlite3.DatabaseError("trade reconciliation Inbox schema unavailable")
         placeholders = ",".join("?" for _ in keys)
@@ -1501,9 +1862,44 @@ def list_retryable_trade_payloads(
     return out
 
 
+def _can_short_circuit_settle_noop(
+    inbox_path: Path,
+    *,
+    inbox_id: str,
+    claim: Mapping[str, Any] | None,
+) -> bool:
+    if not inbox_path.is_file():
+        return False
+    try:
+        validate_private_sqlite_target(inbox_path)
+    except OSError:
+        return False
+    try:
+        with open_zero_mutation_sqlite_readonly(
+            inbox_path, allow_in_place_active_wal=True, timeout=30.0
+        ) as conn:
+            if not _is_schema_ready_for_read(conn):
+                return False
+            row = conn.execute(
+                "SELECT status, claim_id, payload_version FROM trade_inbox WHERE inbox_id = ?",
+                (inbox_id,),
+            ).fetchone()
+            return bool(
+                row is None
+                or row["status"] != "pending"
+                or row["claim_id"] != (claim or {}).get("claim_id")
+                or (claim is not None and row["payload_version"] != claim.get("payload_version"))
+            )
+    except (sqlite3.Error, OSError):
+        return False
+
+
 def _settle_trade_payload(path: str | Path, *, inbox_id: str, result: dict[str, Any] | None,
                            claim: Mapping[str, Any] | None, retry: bool, error: str | None = None) -> None:
-    with closing(_connect(Path(path))) as conn, conn:
+    inbox_path = Path(path)
+    if _can_short_circuit_settle_noop(inbox_path, inbox_id=inbox_id, claim=claim):
+        return
+    with closing(_connect(inbox_path)) as conn, conn:
         _ensure_schema(conn)
         row = conn.execute("SELECT * FROM trade_inbox WHERE inbox_id = ?", (inbox_id,)).fetchone()
         if (row is None or row["status"] != "pending"
@@ -3200,8 +3596,7 @@ _READ_SCHEMA_COLUMNS = {
 }
 
 
-def _ensure_schema_for_read(conn: sqlite3.Connection) -> None:
-    """Skip the write lock only when reads need no schema migration."""
+def _is_schema_ready_for_read(conn: sqlite3.Connection) -> bool:
     try:
         objects = {
             str(row["name"]): (str(row["type"]), str(row["sql"] or ""))
@@ -3240,7 +3635,12 @@ def _ensure_schema_for_read(conn: sqlite3.Connection) -> None:
             ).fetchone() is None
     except sqlite3.Error:
         ready = False
-    if not ready:
+    return ready
+
+
+def _ensure_schema_for_read(conn: sqlite3.Connection) -> None:
+    """Skip the write lock only when reads need no schema migration."""
+    if not _is_schema_ready_for_read(conn):
         _ensure_schema(conn)
 
 
@@ -4055,6 +4455,7 @@ __all__ = [
     "SETTLEMENT_ATTEMPT_MIN_LEASE_MS",
     "TRADE_EVIDENCE_SET_REF_PREFIX",
     "SettlementAttemptClaimOwnershipLost",
+    "canonical_trade_evidence_payload_hash",
     "enqueue_trade_payload",
     "claim_settlement_provider_batch",
     "complete_settlement_attempt",

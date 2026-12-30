@@ -1164,9 +1164,11 @@ def discover_expired_lifecycle_cases_atomically(
         else datetime.now(timezone.utc).timestamp() * 1000
     )
 
-    def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
-        if conn is None:
-            raise TypeError("lifecycle discovery requires SQLite transaction authority")
+    def _scan_expired_lifecycle_groups(
+        sqlite_repo: Any,
+        conn: Any,
+    ) -> tuple[dict[str, dict[str, Any]], list[str]]:
+        """Pure read-only scan of expired open option lots eligible for lifecycle_case.v2 creation."""
         sqlite_repo.assert_foreign_keys_clean(conn=conn)
         position_lots = list(sqlite_repo.list_position_lots(conn=conn))
         existing_cases = list(
@@ -1270,6 +1272,62 @@ def discover_expired_lifecycle_cases_atomically(
             if group["multiplier"] != multiplier:
                 raise ValueError("unsupported_contract_multiplier")
             group["target_contracts_by_lot"][lot_id] = contracts_open
+
+        return eligible_groups, skipped_targeted_lot_ids
+
+    from pathlib import Path
+    from .repository_core import RepositoryCoreMixin, with_sqlite_repo_writer_lock
+
+    # Zero-write fast path under the ledger writer lock: when previewing (apply_changes=False)
+    # or when there are zero newly eligible expired lots, return directly from a read-only
+    # zero-mutation SQLite snapshot without opening BEGIN IMMEDIATE or creating WAL sidecars.
+    if (
+        isinstance(repo, RepositoryCoreMixin)
+        and getattr(repo, "db_path", None) is not None
+        and Path(repo.db_path).is_file()
+    ):
+        with with_sqlite_repo_writer_lock(repo), repo._readonly_conn() as ro_conn:
+            ro_eligible, ro_skipped = _scan_expired_lifecycle_groups(repo, ro_conn)
+            if not apply_changes or not ro_eligible:
+                ro_discovered: list[str] = []
+                ro_would_create: list[str] = []
+                for position_key, group in sorted(ro_eligible.items()):
+                    contract_key = group["contract_key"]
+                    position_side = group["position_side"]
+                    lifecycle_case = build_lifecycle_case(
+                        account=contract_key.account,
+                        broker=contract_key.broker,
+                        contract_key=position_key,
+                        position_side=position_side,
+                        expiration_ymd=contract_key.expiration_ymd,
+                        market=group["market"],
+                        target_contracts_by_lot=group["target_contracts_by_lot"],
+                    )
+                    case_id = str(lifecycle_case["case_id"])
+                    ro_discovered.append(case_id)
+                    if not apply_changes:
+                        ro_would_create.append(case_id)
+                return {
+                    "schema_version": "lifecycle_discovery_result.v2",
+                    "observed_at_ms": current_ms,
+                    "account": account_value or None,
+                    "apply_changes": bool(apply_changes),
+                    "created_case_ids": [],
+                    "would_create_case_ids": sorted(ro_would_create),
+                    "discovered_case_ids": sorted(ro_discovered),
+                    "refreshed_case_ids": [],
+                    "would_refresh_case_ids": [],
+                    "skipped_targeted_lot_ids": sorted(set(ro_skipped)),
+                    "decision_projection": None,
+                }
+
+    def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
+        if conn is None:
+            raise TypeError("lifecycle discovery requires SQLite transaction authority")
+        eligible_groups, skipped_targeted_lot_ids = _scan_expired_lifecycle_groups(
+            sqlite_repo,
+            conn,
+        )
 
         decision_accounts = sorted(
             {

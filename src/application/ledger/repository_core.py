@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from src.infrastructure.private_storage import open_zero_mutation_sqlite_readonly
 from .sqlite_row_codec import position_lots_use_lot_id, wheel_events_use_lot_id
 from .repository_wheel_policy import ensure_wheel_policy_bindings
 from .repository_trade_schema import EXECUTION_IDENTITY_INDEXES, _execution_identity_index_sql
@@ -430,6 +431,33 @@ class RepositoryCoreMixin:
                     conn.close()
                 finally:
                     secure_sqlite_artifacts(self.db_path)
+
+    @contextmanager
+    def _readonly_conn(self):
+        """Zero-mutation read-only SQLite connection (safe on cold WAL, hot WAL, and rollback).
+
+        Honors explicit ``_connect`` overrides (subclass or instance monkeypatch) so existing
+        instrumentation/forbid hooks continue to intercept repository connections.
+        """
+        if (
+            "_connect" in self.__dict__
+            or type(self)._connect is not RepositoryCoreMixin._connect
+        ):
+            conn = self._connect()
+            try:
+                conn.execute("PRAGMA query_only=ON")
+                yield conn
+            finally:
+                conn.close()
+            return
+        self._assert_final_lot_identity_shape()
+        with open_zero_mutation_sqlite_readonly(
+            self.db_path,
+            allow_in_place_active_wal=True,
+            timeout=30.0,
+            before_begin=initialize_ledger_connection,
+        ) as conn:
+            yield conn
 
     @contextmanager
     def _optional_conn(self, conn: sqlite3.Connection | None, *, commit: bool = False):
