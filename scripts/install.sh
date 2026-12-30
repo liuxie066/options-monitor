@@ -72,7 +72,7 @@ Options:
   --force-cli-wrapper   Overwrite existing non-options-monitor wrapper files.
   --with-server         Also install requirements/server.txt.
   --with-dev            Also install requirements/dev.txt (source mode only).
-  --with-position-advice Install the optional Position Advice package (source mode only; does not enable it).
+  --with-position-advice Compatibility no-op (Position Advice is now built into OM; does not enable close_advice.enabled).
   --with-feishu         Install the optional Feishu message package (source mode only; does not enable it).
   --with-wechat         Install the optional WeChat message package (source mode only; does not enable it).
   --with-broker-futu    Install the optional Futu broker package (source mode only; does not enable account access).
@@ -284,7 +284,11 @@ resolve_latest_release_tag() {
 
 install_optional_requirements() {
   release_dir="$1"
-  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$WITH_POSITION_ADVICE" -ne 1 ] && [ "$WITH_FEISHU" -ne 1 ] && [ "$WITH_WECHAT" -ne 1 ] && [ "$WITH_BROKER_FUTU" -ne 1 ] && [ "$WITH_BROKER_LONGBRIDGE" -ne 1 ]; then
+  legacy_position_advice=0
+  if [ "$WITH_POSITION_ADVICE" -eq 1 ] && [ -f "$release_dir/plugins/position-advice/pyproject.toml" ]; then
+    legacy_position_advice=1
+  fi
+  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$legacy_position_advice" -ne 1 ] && [ "$WITH_FEISHU" -ne 1 ] && [ "$WITH_WECHAT" -ne 1 ] && [ "$WITH_BROKER_FUTU" -ne 1 ] && [ "$WITH_BROKER_LONGBRIDGE" -ne 1 ]; then
     return 0
   fi
   pip_bin="${release_dir}/.venv/bin/pip"
@@ -299,7 +303,7 @@ install_optional_requirements() {
   if [ "$WITH_DEV" -eq 1 ]; then
     "$pip_bin" install -r "$release_dir/requirements/dev.txt" -c "$release_dir/constraints/dev.txt"
   else
-    if [ "$WITH_POSITION_ADVICE" -eq 1 ]; then
+    if [ "$legacy_position_advice" -eq 1 ]; then
       "$pip_bin" install ./plugins/position-advice
     fi
     if [ "$WITH_FEISHU" -eq 1 ]; then
@@ -455,6 +459,96 @@ for root in roots:
     if owner == current or owner.is_relative_to(prefix / 'releases') or owner == prefix / 'current':
         raise SystemExit(f'install.sh: managed instance detected: {profile}; use om update apply')
 PYGUARD
+}
+
+guard_cross_boundary_upgrade() {
+  staged_target="$1"
+  [ -L "$CURRENT_LINK" ] || return 0
+  "$PYTHON_BIN" - "$CURRENT_LINK" "$staged_target" "${TAG#v}" <<'PYCROSS'
+import ast, hashlib, shlex, sys
+from pathlib import Path
+
+current_link = Path(sys.argv[1])
+current_dir = current_link.resolve()
+target_dir = Path(sys.argv[2]).resolve()
+target_version = sys.argv[3]
+
+def _parse_catalog(runtime_path: Path):
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"))
+    assigns = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for t in node.targets:
+                if isinstance(t, ast.Name) and t.id in {"PLUGIN_CATALOG", "PLUGINS"}:
+                    assigns[t.id] = node.value
+    if "PLUGIN_CATALOG" in assigns:
+        raw = ast.literal_eval(assigns["PLUGIN_CATALOG"])
+        if isinstance(raw, dict) and isinstance(raw.get("plugins"), dict):
+            return raw.get("schema_version"), raw["plugins"]
+    if "PLUGINS" in assigns:
+        raw = ast.literal_eval(assigns["PLUGINS"])
+        if isinstance(raw, dict):
+            return 1, raw
+    return None, None
+
+target_runtime = target_dir / "src/application/plugin_runtime.py"
+if not target_runtime.is_file():
+    raise SystemExit(0)
+try:
+    t_ver, t_cat = _parse_catalog(target_runtime)
+except Exception:
+    raise SystemExit(0)
+if t_ver != 2 or not isinstance(t_cat, dict) or (t_cat.get("position-advice") or {}).get("delivery") != "builtin":
+    raise SystemExit(0)
+
+# Guard legacy group-query-bot plugin residue on the active release before switch.
+identity = hashlib.sha256(str(current_dir).encode()).hexdigest()[:24]
+for legacy_gq in (
+    current_dir.parent / ".om-plugins" / identity / "group-query-bot",
+    current_dir / ".om-source-plugins" / "group-query-bot",
+):
+    if legacy_gq.exists() or legacy_gq.is_symlink():
+        raise SystemExit(
+            f"install.sh: group_query_manual_review_required: legacy group-query-bot plugin detected under {legacy_gq}; "
+            "preserving current release"
+        )
+
+cur_runtime = current_dir / "src/application/plugin_runtime.py"
+is_pre_builtin = False
+if (current_dir / "plugins/position-advice/pyproject.toml").is_file():
+    is_pre_builtin = True
+elif cur_runtime.is_file():
+    try:
+        c_ver, c_cat = _parse_catalog(cur_runtime)
+    except Exception:
+        raise SystemExit(
+            f"install.sh: cannot determine plugin catalog of existing release {current_dir}; "
+            "preserving current release; use om update apply for cross-boundary migration"
+        )
+    if not isinstance(c_cat, dict):
+        is_pre_builtin = True
+    else:
+        pa = c_cat.get("position-advice")
+        if isinstance(pa, dict) and pa.get("delivery") != "builtin":
+            is_pre_builtin = True
+elif (current_dir / "domain/domain/close_advice.py").is_file():
+    is_pre_builtin = True
+
+if is_pre_builtin:
+    raise SystemExit(
+        "install.sh: cross-boundary upgrade from pre-builtin position-advice release cannot switch current directly; "
+        f"preserving {current_link} -> {current_dir} and existing wrappers/configs. "
+        "Because existing `om` still points to the old release and `./om` resolves `src` from cwd, "
+        "first `cd` into the verified NEW release directory, then run `./om update apply` with absolute paths "
+        "(requires source/Git upgrade cache prerequisites): "
+        f"cd <abs-new-release-dir> && ./om update apply --repo-root {shlex.quote(str(current_link))} --runtime-root <abs-runtime-root> "
+        f"--target-version {target_version} (preview first without switching current or business configs, then --confirm). "
+        "For pure uv personal installs without Git upgrade cache, install into a separate --prefix <abs-new-prefix> "
+        "WITH --no-install-cli (so $HOME/.local/bin/om is not replaced), then run "
+        "`cd <abs-new-prefix>/current && OM_RUNTIME_ROOT=<abs-isolated-runtime-root> ./om` "
+        "(never invoke from the old directory or share the old runtime root until close_advice.enabled is reviewed)."
+    )
+PYCROSS
 }
 
 write_cli_wrapper() {
@@ -638,10 +732,11 @@ print_next_steps() {
   printf '下一步：运行 OM（首次配置或继续使用）。\n  '
   if [ "$INSTALL_CLI" -eq 1 ]; then
     printf '%s\n' "$(quote "${BIN_DIR}/om")"
+    printf '任务帮助：om help；机器自描述：om --schema（详见 SKILL.md）；内置 Bot：om bot --help。\n'
   else
-    printf '%s\n' "$(quote "${CURRENT_LINK}/om")"
+    printf 'cd %s && export OM_RUNTIME_ROOT=%s && ./om\n' "$(quote "${CURRENT_LINK}")" "$(quote "${PREFIX}/runtime")"
+    printf '任务帮助（切到上述新版目录并设置独立运行根后）：./om help；机器自描述：./om --schema（详见 SKILL.md）；内置 Bot：./om bot --help。\n'
   fi
-  printf '任务帮助：om help；机器自描述：om --schema（详见 SKILL.md）；内置 Bot：om bot --help。\n'
 }
 
 uv_platform() {
@@ -664,7 +759,6 @@ run_uv() {
 
 preflight_uv_tools() {
   [ "$WITH_DEV" -eq 0 ] || die "--with-dev requires explicit --source mode"
-  [ "$WITH_POSITION_ADVICE" -eq 0 ] || die "--with-position-advice requires explicit --source mode"
   [ "$WITH_FEISHU" -eq 0 ] || die "--with-feishu requires explicit --source mode"
   [ "$WITH_WECHAT" -eq 0 ] || die "--with-wechat requires explicit --source mode"
   [ "$WITH_BROKER_FUTU" -eq 0 ] || die "--with-broker-futu requires explicit --source mode"
@@ -1386,6 +1480,7 @@ else
 
   run_bot_smoke "$tmp_dir"
   guard_managed_instance
+  guard_cross_boundary_upgrade "$tmp_dir"
   check_default_market_asset_dir_support "$tmp_dir"
 
   if [ "$INSTALL_CLI" -eq 1 ]; then

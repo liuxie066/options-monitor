@@ -1,6 +1,6 @@
-# 群查询bot 设计方案
+# 群查询bot 设计方案（已退役历史档案）
 
-状态：已确认设计。按 2026-11-10 用户确认的修订顺序，S1 最小接入预检和 S2 五方法 API 已完成本地实现、离线验证与复审；S3 自然语言、会话存储和可选服务生命周期已完成本地实现并进入离线审查。真实个人群接入、模型/行情真实联调、发布和部署均未验证；真实 G2 是最终联调和实际使用的前置。入口见[插件说明](https://github.com/liuxie066/options-monitor/blob/main/plugins/group-query-bot/README.md)。
+> 状态：已从当前产品与源码中退役（2026-12-29）。原可选插件 `group-query-bot`、专属 CLI 入口、专属逻辑密钥及仅服务于该插件的无账户场景计划/评估钩子已移除；其余七项官方能力（六个外置官方插件与内置 `position-advice`）、私聊 `/prompt`、普通飞书通道、公共手工评估与共享查询业务（含 `option_candidates`），以及旧版部署/遗留插件残留的 `group_query_manual_review_required` fail-closed 防护完整保留。下文保留作为历史设计档案，不代表当前实现。
 
 整理日期：2026-11-09。
 

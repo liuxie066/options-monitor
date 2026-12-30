@@ -208,7 +208,7 @@ partial 的零候选结果也不表示完整排除了所有目标。
 
 ### Short Put 向下移仓主动查询
 
-`short_put_roll_candidates` Tool 与 `om position-advice roll-down --request-file <JSON> [--config-key us|hk] [--format text|json]` 共用 `src/application/short_put_roll.py::short_put_roll_candidates`。纯经济计算、准入与排序由现有可选包内 `plugins/position-advice/src/om_position_advice_plugin/short_put_roll.py` 持有，费用复用 `domain/domain/fee_calc.py`；CLI 不重新计算收益或另排候选。它是止盈评估的同级能力，复用 Position Advice 的安装和启用边界，查询不会自动启用插件。
+`short_put_roll_candidates` Tool 与 `om position-advice roll-down --request-file <JSON> [--config-key us|hk] [--format text|json]` 共用 `src/application/short_put_roll.py::short_put_roll_candidates`。纯经济计算、准入与排序由内置独立策略模块 `domain/domain/position_advice/short_put_roll.py` 持有，费用复用 `domain/domain/fee_calc.py`；CLI 不重新计算收益或另排候选。它是止盈评估的同级能力，复用 `close_advice.enabled` 启用边界，查询不会自动启用功能。
 
 请求必填 `account`、已有 `lot_id`、`max_new_expiration`（YYYY-MM-DD，无默认值）；可选 `min_new_strike > 0`、整数 `limit`（1..50，默认 10，仅限制展示）。提供最低新 strike 时必须低于旧 strike；对进入搜索范围的旧仓，取得有效现价后还要求最低新 strike 严格低于现价，否则返回输入错误且不请求期权链。一次仅处理该账户中一个有效、未到期的标准 short put，替换其全部 `contracts_open`，不合并 lot、不部分移仓、不增加张数。合约乘数来自证据，不默认 100。
 
@@ -228,7 +228,7 @@ partial 的零候选结果也不表示完整排除了所有目标。
 
 ### Covered Call 上滚主动查询
 
-`covered_call_roll_candidates` Tool 与 `om position-advice roll-up --request-file <JSON> [--config-key us|hk] [--format text|json]` 共用 `src/application/short_put_roll.py::covered_call_roll_candidates` 的取数、费用及证据编排；纯策略和排序由 `plugins/position-advice/src/om_position_advice_plugin/covered_call_roll.py` 持有，复用 Put 的身份与双腿现金校验。安装/启用边界与原 Position Advice 相同。
+`covered_call_roll_candidates` Tool 与 `om position-advice roll-up --request-file <JSON> [--config-key us|hk] [--format text|json]` 共用 `src/application/short_put_roll.py::covered_call_roll_candidates` 的取数、费用及证据编排；纯策略和排序由内置独立策略模块 `domain/domain/position_advice/covered_call_roll.py` 持有，复用 Put 的身份与双腿现金校验。启用边界与原 Position Advice 相同。
 
 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expiration`（YYYY-MM-DD，无默认值，不得早于旧到期日）；可选 `max_new_strike > old_strike`、`limit`（整数 1..50，默认 10，仅限制展示）。仅等量替换一个 active 标准 short call lot 的全部剩余张数。旧 Call 价外幅度为 `(old_strike - spot) / spot`，价内、平值及价外幅度 `<=5%` 纳入；更深价外返回 `success/not_applicable`、`coverage=null`，不搜索候选。新 Call 必须同标的、市场、币种、乘数和交割单位，`new_strike > old_strike` 且 `new_expiration >= old_expiration`，不超过请求上限，新仓 DTE 必须大于零。与 Put 相同，同日到期也可评估，延期天数为零；更早到期以 `new_expiration_before_old` 排除。允许新 Call 仍然价内；这只提升交股价，不证明已消除提前指派。
 
@@ -271,9 +271,9 @@ CC 仅对合格的净收现金候选排序，与 Put 使用同一排序逻辑：
 
 午休、盘前盘后、周末及假日等已知非连续状态，只搜索经过报告 hash/封存绑定校验、原始评估资格完整且与账户/券商/提供方/合约/数量/成本匹配的最近报告。保留原时点的 spot、bid/ask、DTE、日历与指标，标为 `historical_reference`；当前 recommendation 为 not_evaluable，当时结论放在 reference_recommendation_state，不产生新平仓通知。手工输入的持仓事实时间必须不晚于参考快照；到期日、过期或没有兼容记录时明确不可用。不会混合盘后标的价格与日间期权 ask，也不会把周五报价套用周日 DTE。旧报告缺少新资格证据时仍可只读，但不自动升级为合格历史参考。
 
-### 可选安装
+### 内置交付与启用边界
 
-`om-position-advice-plugin` 是独立安装包。官方分发入口为 `om plugins install position-advice` 预览、追加 `--confirm` 安装；卸载用 `om plugins uninstall position-advice --confirm`。插件须来自精确匹配的 OM Release；v4.6.8 已提供正式 wheel，其他版本须核对各自清单，缺资产时明确失败。源码开发仍可使用原环境的 pip 安装或卸载 `plugins/position-advice`。安装不启用；仍由现有 `close_advice.enabled` 开关控制，无新插件注册中心。缺包或关闭时核心可以启动、扫描，已有报告继续可读。既有内置建议能力迁移时保留明确启用意图；已进入可选包版本后的主动卸载不被升级静默补装。详见[官方可选插件](INSTALL.md#官方可选插件)和[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
+`position-advice` 已作为内置独立纯策略模块（`domain/domain/position_advice/`）随 OM 安装和升级，不再发布独立 wheel，不可通过 `om plugins install/uninstall` 独立装卸；`om plugins list` 明确标记其为内置。内置不等于启用：新配置默认 `close_advice.enabled=false`，仍由既有 `close_advice.enabled` 开关控制业务启用。关闭时核心可以启动、扫描，已有报告继续可读。从旧插件化版本首次迁移到内置版本由新升级控制器通过 `om update apply` 执行逐市场状态核验与配置迁移，不无意激活未安装或不可用实例的建议与通知。详见[官方可选插件](INSTALL.md#官方可选插件)和[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
 
 保留的是通用安全能力：
 
@@ -287,7 +287,7 @@ CC 仅对合格的净收现金候选排序，与 Put 使用同一排序逻辑：
 
 ### 核心持仓风险告警（独立于可选止盈插件）
 
-核心持仓风险监测由纯领域模块 `domain/domain/position_risk_alerts.py` 拥有，与可选 `om-position-advice-plugin` 止盈/滚仓解耦：只要账户账本存在未平仓短腿期权（且未显式设 `close_advice.core_risk_enabled=false`），无论是否安装插件、无论 `close_advice.enabled` 是否开启，均自动规划核心行情并输出风险告警：
+核心持仓风险监测由纯领域模块 `domain/domain/position_risk_alerts.py` 拥有，与内置 `position-advice` 止盈/滚仓解耦：只要账户账本存在未平仓短腿期权（且运行层未显式设 `close_advice.core_risk_enabled=false`；该键保持运行层独立，不扩展配置作者合同），无论 `close_advice.enabled` 是否开启，均自动规划核心行情并输出风险告警：
 
 - **`same_day_expiry_disposition`（RED）**：仅针对 `position_lifecycle_state == "expiry_day"`（`dte == 0`），绝不误报已过期 `settlement_pending`；有报价时仅对价内（ITM）或贴价（ATM，相对偏离 `<= 0.5%`）触发，价外（OTM）不发此告警（临近行权价 `<= 1.5%` 或美股 `<= 0.50` 仍由 `pin_risk_warning` 兜底报 RED），无报价仍发日期提醒并显式标 `moneyness_status="unavailable"`。
 - **`pin_risk_warning`（`dte<=1` RED / `dte==2` WARN）**：`0 <= dte <= 2` 且现价贴近行权价（相对偏离 `<= 1.5%` 或美股 `<= 0.50`）；缺报价时标 `pin_risk_status="unavailable"`。
@@ -305,7 +305,7 @@ Daily Brief 的卡片与文本统一以“持仓风险提醒”为标题，在�
 
 | 组件 | 责任 |
 |---|---|
-| `domain/domain/close_advice.py` / `plugins/position-advice` | 核心输入合同、安全读取/排序/通知资格与懒加载门面；可选包执行唯一版本化策略及结论文案 |
+| `domain/domain/close_advice.py` / `domain/domain/position_advice/` | 核心输入合同、安全读取/排序/通知资格与懒加载门面；内置纯策略包执行唯一版本化策略及结论文案 |
 | `src/application/close_advice_required_data.py` | 为 active short Put/Call 计划精确合约及移仓范围行情，并封存独立交易日日历与市场状态 |
 | `src/application/close_advice_runner.py` | 装配已封存输入、费用估算、独立止盈与移仓评估及 CSV/文本/审计输出 |
 | `src/application/daily_decision_brief_service.py` | 将当前版本且证据完整的平仓与移仓结论投影到 Daily Brief `positions` |

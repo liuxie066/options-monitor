@@ -1395,17 +1395,17 @@ def test_dependency_inputs_match_ignores_plugin_source_changes_but_guards_manife
 
 def test_verify_tests_prefers_worktree_plugin_source_over_installed_package(tmp_path, monkeypatch):
     tree = tmp_path / "tree"
-    plugin_pkg = tree / "plugins/group-query-bot/src/om_group_query_bot"
+    plugin_pkg = tree / "plugins/feishu-channel/src/om_feishu_channel"
     plugin_pkg.mkdir(parents=True)
     (plugin_pkg / "__init__.py").write_text("MARKER = 'from-worktree'\n", encoding="utf-8")
     test_file = tree / "tests/test_plugin_shadow.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
         "from pathlib import Path\n"
-        "import om_group_query_bot\n"
+        "import om_feishu_channel\n"
         "def test_loads_worktree_plugin():\n"
-        f"    assert Path(om_group_query_bot.__file__).resolve() == Path({str((plugin_pkg / '__init__.py').resolve())!r})\n"
-        "    assert om_group_query_bot.MARKER == 'from-worktree'\n",
+        f"    assert Path(om_feishu_channel.__file__).resolve() == Path({str((plugin_pkg / '__init__.py').resolve())!r})\n"
+        "    assert om_feishu_channel.MARKER == 'from-worktree'\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)

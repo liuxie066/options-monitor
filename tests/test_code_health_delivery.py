@@ -831,10 +831,10 @@ def test_observe_release_derives_expected_wheels_from_target_worktree_contract(r
     runtime_path = Path(task["worktree"]) / "src/application/plugin_runtime.py"
     runtime_text = runtime_path.read_text(encoding="utf-8")
     added_entry = (
-        '    "extra-bot": {"distribution": "options-monitor-extra-bot", '
+        '        "extra-bot": {"distribution": "options-monitor-extra-bot", '
         '"module": "om_extra_bot", "source": "extra-bot"},\n'
     )
-    updated = runtime_text.replace("PLUGINS = {\n", "PLUGINS = {\n" + added_entry, 1)
+    updated = runtime_text.replace('"plugins": {\n', '"plugins": {\n' + added_entry, 1)
     assert updated != runtime_text
     runtime_path.write_text(updated, encoding="utf-8")
 

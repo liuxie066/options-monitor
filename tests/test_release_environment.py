@@ -96,7 +96,10 @@ def test_stale_or_wrong_environment_is_rejected(installed_wheel, tmp_path, monke
 
 def test_all_canonical_projects_follow_supported_source_layout():
     for item in PLUGINS.values():
-        package = ROOT / "plugins" / item["source"] / "src" / item["module"]
+        if item.get("delivery") == "builtin":
+            package = ROOT / Path(*item["module"].split("."))
+        else:
+            package = ROOT / "plugins" / item["source"] / "src" / item["module"]
         assert (package / "__init__.py").is_file(), package
 
 

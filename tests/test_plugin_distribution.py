@@ -243,8 +243,13 @@ def official(tmp_path, monkeypatch, plugin_python):
         shutil.copy2(SOURCE / rel, target)
     copy_channel_core(SOURCE, root)
     copy_provider_core(SOURCE, root)
-    (root / "domain").symlink_to(SOURCE / "domain", target_is_directory=True)
-    for item in runtime.PLUGINS.values():
+    shutil.copytree(
+        SOURCE / "domain",
+        root / "domain",
+        ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
+    )
+    for key in runtime.external_plugin_ids():
+        item = runtime.PLUGINS[key]
         target = root / "plugins" / item["source"]
         target.mkdir(parents=True)
         shutil.copy2(SOURCE / "plugins" / item["source"] / "pyproject.toml", target / "pyproject.toml")
@@ -252,7 +257,7 @@ def official(tmp_path, monkeypatch, plugin_python):
     assets.mkdir()
     catalog = {"schema_version": 1, "repository": "liuxie066/options-monitor", "om_version": VERSION,
                "tag": "v" + VERSION, "commit": "a" * 40,
-               "plugins": [make_wheel(assets, key) for key in runtime.PLUGINS]}
+               "plugins": [make_wheel(assets, key) for key in runtime.external_plugin_ids()]}
     downloads = []
     def publication():
         (assets / "om-plugins.json").write_text(json.dumps(catalog))
@@ -296,15 +301,17 @@ def official(tmp_path, monkeypatch, plugin_python):
     for key in ("OM_ENV_FILE",):
         monkeypatch.delenv(key, raising=False)
     plugin_roots = {item["module"] for item in runtime.PLUGINS.values()}
+    def _matches_plugin_module(name: str) -> bool:
+        return any(name == mod or name.startswith(mod + ".") for mod in plugin_roots)
     original_modules = {
         name: module for name, module in sys.modules.items()
-        if name.partition(".")[0] in plugin_roots
+        if _matches_plugin_module(name)
     }
     for name in original_modules:
         sys.modules.pop(name)
     yield root, assets, catalog, downloads
     for name in list(sys.modules):
-        if name.partition(".")[0] in plugin_roots:
+        if _matches_plugin_module(name):
             sys.modules.pop(name)
     # Preserve the modules already imported during collection and their class identities.
     sys.modules.update(original_modules)
@@ -314,13 +321,35 @@ def test_cli_list_offline_and_install_preview_has_no_persistent_effect(official,
     root, _, _, downloads = official
     assert cli.main(["plugins", "list", "--format", "json"]) == 0
     output = json.loads(capsys.readouterr().out)
-    assert all(row["status"] == "not_installed" for row in output["plugins"])
+    by_id = {row["id"]: row for row in output["plugins"]}
+    assert by_id["position-advice"]["status"] == "builtin"
+    assert by_id["position-advice"]["delivery"] == "builtin"
+    assert by_id["position-advice"]["builtin"] is True
+    assert by_id["position-advice"]["installable"] is False
+    assert by_id["position-advice"]["installed"] is True
+    assert by_id["position-advice"]["available"] is True
+    assert by_id["position-advice"]["source"] == "builtin"
+    assert all(row["status"] == "not_installed" for row in output["plugins"] if row["id"] != "position-advice")
     assert not downloads
     assert cli.main(["plugins", "install", "pm", "--format", "json"]) == 0
     output = json.loads(capsys.readouterr().out)
     assert output["status"] == "preview" and output["enabled_changed"] is False
     assert not runtime.plugin_store(root).exists()
     assert len(downloads) == 2
+
+
+def test_builtin_position_advice_cannot_be_installed_or_uninstalled_independently(official, capsys):
+    root, _, _, downloads = official
+    for confirm in (False, True):
+        with pytest.raises(ValueError, match="built into options-monitor"):
+            distribution.install_plugin("position-advice", confirm=confirm)
+        with pytest.raises(ValueError, match="built into options-monitor"):
+            distribution.uninstall_plugin("position-advice", confirm=confirm)
+    assert not downloads
+    assert not runtime.plugin_store(root).exists()
+    assert cli.main(["plugins", "list", "--format", "text"]) == 0
+    text = capsys.readouterr().out
+    assert "position-advice: 内置（随 OM 安装升级）" in text
 
 
 def test_cli_install_accepts_newer_release_catalog_with_unknown_official_plugin(official, capsys):
@@ -338,7 +367,7 @@ def test_cli_install_accepts_newer_release_catalog_with_unknown_official_plugin(
     assert all("om_future_plugin" not in url for url in downloads)
 
 
-@pytest.mark.parametrize("plugin_id", runtime.PLUGINS)
+@pytest.mark.parametrize("plugin_id", runtime.external_plugin_ids())
 def test_cli_install_real_adapter_receipt_idempotency_and_uninstall(official, capsys, plugin_id):
     root, _, _, downloads = official
     before = {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
@@ -423,7 +452,7 @@ def test_other_code_release_and_runtime_root_do_not_change_install_selection(off
 
 def test_official_wheels_load_in_fresh_direct_python_process_without_pythonpath(official):
     root, _, _, _ = official
-    for plugin_id in runtime.PLUGINS:
+    for plugin_id in runtime.external_plugin_ids():
         distribution.install_plugin(plugin_id, confirm=True)
     code = "import sys;sys.path.insert(0,sys.argv[1]);import src;from domain.domain.close_advice import require_position_advice_plugin;assert callable(require_position_advice_plugin().evaluate_close_advice);from om_pm_plugin import PortfolioManagementClient;assert callable(PortfolioManagementClient)"
     run = subprocess.run([sys.executable, "-I", "-c", code, str(root)], capture_output=True, text=True)
@@ -435,14 +464,13 @@ def test_bundle_without_plugin_sources_lists_and_installs_outside_inventory(offi
 
     root, _, _, downloads = official
     shutil.rmtree(root / "plugins")
-    # Replace the fixture's domain link before sealing an immutable bundle.
-    (root / "domain").unlink()
-    shutil.copytree(SOURCE / "domain", root / "domain", ignore=shutil.ignore_patterns("__pycache__"))
     _bundled_runtime(root)
     manifest = distribution.runtime_bundle.load_manifest(root, verify_files=True)
     before = (root / "om.runtime.json").read_bytes()
     assert cli.main(["plugins", "list", "--format", "json"]) == 0
-    assert all(row["status"] == "not_installed" for row in json.loads(capsys.readouterr().out)["plugins"])
+    rows = json.loads(capsys.readouterr().out)["plugins"]
+    assert next(r for r in rows if r["id"] == "position-advice")["status"] == "builtin"
+    assert all(row["status"] == "not_installed" for row in rows if row["id"] != "position-advice")
     assert not downloads
     distribution.install_plugin("pm", confirm=True)
     assert distribution.list_plugins()["plugins"][0]["status"] == "installed"
@@ -523,7 +551,7 @@ def test_uninstall_rename_failure_keeps_valid_installation(official, monkeypatch
     assert runtime.read_managed_plugin(root, "pm") == before
 
 
-@pytest.mark.parametrize("plugin_id", runtime.PLUGINS)
+@pytest.mark.parametrize("plugin_id", runtime.external_plugin_ids())
 @pytest.mark.parametrize("confirm", [False, True])
 def test_mixed_environment_package_requires_owner_cleanup_before_managed_uninstall(official, tmp_path, monkeypatch, plugin_id, confirm):
     root, _, _, _ = official

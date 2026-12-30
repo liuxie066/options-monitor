@@ -427,7 +427,7 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 
 ### Short Put 向下移仓
 
-`./om position-advice roll-down` 是 Position Advice 的同级主动查询，复用同一可选插件及启用边界；原 Close Advice 止盈政策仍不产生 roll 建议。
+`./om position-advice roll-down` 是 Position Advice 的同级主动查询，复用内置 Position Advice 与 `close_advice.enabled` 启用边界；原 Close Advice 止盈政策仍不产生 roll 建议。
 
 ```bash
 ./om position-advice roll-down --config-key us --request-file /path/to/roll-request.json
@@ -442,7 +442,7 @@ JSON 业务输出为 `short_put_roll.output.v1`，含旧仓快照、评估时间
 
 ### Covered Call 上滚
 
-`./om position-advice roll-up` 与 Short Put 滚仓共用 Position Advice 安装/启用边界：
+`./om position-advice roll-up` 与 Short Put 滚仓共用内置 Position Advice 与 `close_advice.enabled` 启用边界：
 
 ```bash
 ./om position-advice roll-up --config-key us --request-file /path/to/cc-roll-request.json

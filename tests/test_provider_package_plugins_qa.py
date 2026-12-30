@@ -137,7 +137,13 @@ qa_instance = scratch / "instance"
 qa_instance.mkdir()
 qa_source = Path(qa_runtime.__file__).resolve().parents[2]
 for relative in [Path("VERSION"), Path("requirements/longbridge.txt"), *(
-    Path("plugins") / item["source"] / "pyproject.toml" for item in qa_runtime.PLUGINS.values()
+    Path("plugins") / item["source"] / "pyproject.toml"
+    for item in qa_runtime.PLUGINS.values()
+    if item.get("source")
+), *(
+    Path(*item["module"].split(".")) / "__init__.py"
+    for item in qa_runtime.PLUGINS.values()
+    if item.get("delivery") == "builtin"
 )]:
     source = qa_source / relative
     if source.is_file():
@@ -1139,17 +1145,7 @@ exec(compile(code, "<real installer Python entry>", "exec"))
 def test_qa_position_evaluate_missing_market_rejects_before_live_io(sandbox):
     # Copy only the actually installed advice distribution, preserving metadata;
     # the provider-free dependency site cannot inherit the controller's market.
-    dist = importlib.metadata.distribution("om-position-advice-plugin")
-    target = sandbox.work / "installed-advice"
-    for entry in dist.files or ():
-        if ".." in entry.parts or entry.suffix == ".pyc":
-            continue
-        source = Path(dist.locate_file(entry))
-        if source.is_file():
-            path = target / entry
-            path.parent.mkdir(parents=True, exist_ok=True)
-            shutil.copyfile(source, path)
-    assert (target / "om_position_advice").is_dir() or (target / "om_position_advice_plugin").is_dir()
+    # position-advice is built-in inside domain/domain/position_advice (no external distribution needed).
     sandbox.run('''
         from unittest.mock import patch
         from types import SimpleNamespace
@@ -1172,7 +1168,7 @@ def test_qa_position_evaluate_missing_market_rejects_before_live_io(sandbox):
                 "contracts_open": 1, "premium": 2, "currency": "USD", "multiplier": 100}]})
         assert not result["ok"] and "om plugins install market-opend" in json.dumps(result), result
         assert not list(scratch.rglob("position_advice.json"))
-    ''', sites=(target,))
+    ''')
 
 
 def test_qa_raw_missing_market_never_claims_provider_request(sandbox):

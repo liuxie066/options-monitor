@@ -370,6 +370,29 @@ unit 名称，单实例可使用 `options-monitor-opend.service`，多实例按�
 
 此默认行为由发起升级的控制器执行；安装本版本不会改变尚在运行的旧控制器，从新版本发起的后续升级才采用新默认。确认升级时 `--repo-root` 必须是 current symlink 字面路径；如果传成真实 release 目录，会 fail fast，不会先 clone 到错误的 `releases/releases` 结构。
 
+### 受控升级、回滚与跨界迁移
+
+`update`、`service`、`secrets` 等运维子命令不在 `./om --schema` 根清单中，参数以 `./om <cmd> <subcmd> --help` 为准：
+
+- `update check`、`update verify`、`service status` 不执行升级、不接受 `--confirm`；其中 `service status` 为只读检查，而 `update check` 与默认 `update verify` 在源码实例上查询最新版本时可能联网并创建/刷新本地 Git 升级缓存，跳过远端版本查询须对 `update verify` 追加 `--no-check-latest`。
+- `update apply`、`update rollback`、`service drift`、`service cleanup` 默认预演（dry-run），须先核对目标实例、目标版本与预演输出，获用户明确确认后再追加 `--confirm` 执行。
+- 凭据管理见 [SECRET_STORAGE.md](SECRET_STORAGE.md)（其中 `secrets set`/`rotate` 在可见终端双输确认后直接写入，无 dry-run 预演；`secrets delete` 须加 `--confirm`）。
+
+```bash
+./om update check --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor
+./om update verify --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --no-check-latest
+./om update apply --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --target-version <version>
+./om update apply --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --target-version <version> --confirm
+./om update rollback --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor
+./om update rollback --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --confirm
+./om service status --profile-path /var/lib/options-monitor/service.profile.json
+./om service drift --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor
+./om service cleanup --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor
+```
+
+- **首次跨入 Stage 3+ 版本的迁移说明**：已安装的旧版本控制器（Stage 3 之前发布）内部仍校验已退役的旧入口，无法通过旧实例自身的自动升级 timer 或旧 `update apply` 直接原地跨界。首次跨界须将已核验的新版放入独立目录，由该新控制器对现有 `<current-symlink>` 与 `<runtime-root>` 执行上述 `./om update apply`（先预演再 `--confirm`）。
+- **受管实例旧 wrapper 清理**：受管服务实例经 `./om update apply` 跨入新版本后，不会自动修改用户 `$HOME/.local/bin`；待确认不再需要回滚到旧版本后，由操作者手动移除已失效的 `~/.local/bin/om-agent`（`~/.local/bin/om` 会自动跟随 `current` 符号链接）。
+
 检查：
 
 ```bash

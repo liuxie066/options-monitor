@@ -163,6 +163,6 @@ Feishu 绑定配置 app_id；Wechat 绑定规范连接 profile 目录。目录�
 
 ## 验证
 
-`tests/test_bot_python_runtime.py` 覆盖共享模型传输协议（供 `plugins/group-query-bot` 使用）与 `BotHostStore` 原子提交/取消边界；`tests/test_bot_conversation_memory.py`、`tests/test_inbound_control.py`、`tests/test_inbound_feishu_ws.py`、`tests/test_pr0a_deharness_decoupling.py` 与 `tests/test_pr0b_deharness_cutoff.py` 覆盖现役确定性控制、权限审计、回复 outbox 与旧自研 Harness 退役边界。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。
+`tests/test_bot_python_runtime.py` 覆盖共享模型传输协议与 `BotHostStore` 原子提交/取消边界；`tests/test_bot_conversation_memory.py`、`tests/test_inbound_control.py`、`tests/test_inbound_feishu_ws.py`、`tests/test_pr0a_deharness_decoupling.py` 与 `tests/test_pr0b_deharness_cutoff.py` 覆盖现役确定性控制、权限审计、回复 outbox 与旧自研 Harness 退役边界。渠道 HTTP、取消、业务工具与安装升级测试分别验证相邻边界。
 
 同一 `deepseek-flash` 下进行两轮成对复验：完整证据直答与 Bot 工具路径都覆盖策略主要边界；报错回答都保留两条独立记录的证据边界，没有再把它们拼成因果链。结果保存在本次运行的临时目录中。复验时可用 `mktemp -d "${TMPDIR:-/tmp}/om-python-paired-XXXXXX"` 创建独立目录。这是本轮目标题的回归证据，不代表生产状态或长期可靠性统计。

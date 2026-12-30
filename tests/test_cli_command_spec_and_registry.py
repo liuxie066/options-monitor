@@ -184,6 +184,7 @@ def test_shortcut_and_positional_schema_boundaries_in_subprocess_and_import(
     for argv in (
         ["symbols", "add", "TEST", "--schema"],
         ["group-query-bot", "--schema"],
+        ["plugins", "--schema"],
         ["run", "trade-intake", "--schema"],
     ):
         proc = subprocess.run(
@@ -480,7 +481,7 @@ def test_hidden_actions_are_strictly_parser_only_and_excluded_from_public_schema
                 cli_registry.resolve_schema([group.name, *act.name.split()])
             assert exc.value.code == "UNKNOWN_COMMAND"
 
-    assert hidden_count == 145
+    assert hidden_count == 134
 
     # Public --schema must still omit all hidden actions across option-positions, wheel, option-performance, and trade-events.
     public_op = cli_registry.resolve_schema(["option-positions"])
