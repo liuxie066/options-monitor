@@ -51,6 +51,25 @@ def get_trade_intake_action() -> ActionSpec:
     )
 
 
+def get_trade_inbox_compact_action() -> ActionSpec:
+    return ActionSpec(
+        name="trade-inbox-compact",
+        command="om run trade-inbox-compact",
+        description="Preview or safely compact redundant backfill rows in trade_inbox_evidence.",
+        help="preview or compact redundant backfill evidence rows in trade_intake_inbox",
+        public=False,
+        parameters=(
+            ParamSpec("config", ("--config",), default=None),
+            ParamSpec("data_config", ("--data-config",), default=None),
+            ParamSpec("runtime_root", ("--runtime-root",), default=None),
+            ParamSpec("backup_path", ("--backup-path",), default=None),
+            ParamSpec("dry_run", ("--dry-run",), "boolean", action="store_true"),
+            ParamSpec("apply", ("--apply",), "boolean", action="store_true"),
+            ParamSpec("confirm", ("--confirm",), "boolean", action="store_true"),
+        ),
+    )
+
+
 def get_spec() -> CommandGroupSpec:
     return CommandGroupSpec(
         name="run",
@@ -174,8 +193,9 @@ def get_spec() -> CommandGroupSpec:
                 ),
             ),
             get_trade_intake_action(),
+            get_trade_inbox_compact_action(),
         ),
     )
 
 
-__all__ = ["get_spec", "get_trade_intake_action"]
+__all__ = ["get_spec", "get_trade_inbox_compact_action", "get_trade_intake_action"]

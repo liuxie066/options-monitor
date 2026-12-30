@@ -13,6 +13,7 @@ from src.infrastructure.exchange_rates import shared_exchange_rate_cache_path
 from datetime import datetime, timezone
 from zoneinfo import ZoneInfo
 import json
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Any, Mapping
@@ -35,6 +36,9 @@ from src.application.positions.context_builder import build_context as build_opt
 from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.ledger.api import list_position_lot_snapshots, read_position_query_ledger
 from src.application.portfolio_context_service import load_account_portfolio_context, cash_snapshot_is_usable, withdrawal_reserve_is_usable
+
+
+_LOGGER = logging.getLogger(__name__)
 
 
 def load_json(path: Path) -> dict:
@@ -426,16 +430,35 @@ def query_sell_put_cash(
                 else None
             )
             if opt_fp and observed_fp and opt_fp != observed_fp:
+                from src.application.assignment_cash_reserve_bridge import (
+                    log_cash_position_snapshot_mismatch,
+                )
+
+                log_cash_position_snapshot_mismatch(
+                    _LOGGER,
+                    consumer="cash_headroom_query",
+                    account=account,
+                    drift_source="ledger",
+                    sub_reason="assignment_reserve_option_fingerprint_mismatch",
+                    expected_fp=opt_fp,
+                    observed_fp=observed_fp,
+                )
                 ledger_error = "cash_position_snapshot_mismatch"
 
         # End-of-query mode=ro re-verification across BOTH reserve stores AND live ledger (not elif!)
         # Caller's live runtime_root is always authoritative; disappeared ledger fails closed.
         if ledger_error is None and portfolio_source_name == "futu":
             from src.application.assignment_cash_reserve_bridge import (
+                log_cash_position_snapshot_mismatch,
                 verify_current_futu_reserves_readonly,
             )
 
             acct_norm = str(account or "").strip().lower()
+            decision_fp = (
+                decision_snapshot.get("decision_state_fingerprint")
+                if isinstance(decision_snapshot, Mapping)
+                else None
+            )
             try:
                 if acct_norm and (
                     isinstance(assignment_reserve, Mapping)
@@ -445,11 +468,7 @@ def query_sell_put_cash(
                         account=acct_norm,
                         context=portfolio,
                         runtime_root=runtime_root,
-                        decision_state_fingerprint=(
-                            decision_snapshot.get("decision_state_fingerprint")
-                            if isinstance(decision_snapshot, Mapping)
-                            else None
-                        ),
+                        decision_state_fingerprint=decision_fp,
                         ledger_sqlite_path=observed_ledger_path,
                     )
                 elif acct_norm:
@@ -464,7 +483,14 @@ def query_sell_put_cash(
                             context=portfolio,
                             runtime_root=runtime_root,
                         )
-            except Exception:
+            except Exception as exc:
+                log_cash_position_snapshot_mismatch(
+                    _LOGGER,
+                    consumer="cash_headroom_query",
+                    account=acct_norm,
+                    exc=exc,
+                    expected_fp=decision_fp,
+                )
                 ledger_error = "cash_position_snapshot_mismatch"
 
     cash_by_ccy = portfolio.get('cash_by_currency') or {}

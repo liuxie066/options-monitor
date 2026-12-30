@@ -1148,6 +1148,121 @@ def record_zero_price_option_close_atomically(
         _on_existing=_on_existing,
     )
 
+def _scan_expired_lifecycle_groups(
+    sqlite_repo: Any,
+    conn: Any,
+    *,
+    account_value: str,
+    current_ms: int,
+) -> tuple[dict[str, dict[str, Any]], list[str]]:
+    """Pure read-only scan of expired open option lots eligible for lifecycle_case.v2 creation."""
+    sqlite_repo.assert_foreign_keys_clean(conn=conn)
+    position_lots = list(sqlite_repo.list_position_lots(conn=conn))
+    existing_cases = list(
+        sqlite_repo.list_trade_lifecycle_cases(
+            account=account_value or None,
+            conn=conn,
+        )
+    )
+    target_owner: dict[str, str] = {}
+    for lifecycle_case in existing_cases:
+        if str(lifecycle_case.get("schema_version") or "").strip() != "lifecycle_case.v2":
+            continue
+        if str(lifecycle_case.get("status") or "").strip().lower() == "superseded":
+            continue
+        case_id = str(lifecycle_case.get("case_id") or "").strip()
+        target_manifest = dict(lifecycle_case.get("target_contracts_by_lot") or {})
+        for lot_id in sorted(str(item or "").strip() for item in target_manifest):
+            if not lot_id:
+                raise ValueError("lifecycle case target lot id is invalid")
+            previous = target_owner.get(lot_id)
+            if previous is not None and previous != case_id:
+                raise ValueError(f"lifecycle_case_target_overlap:{lot_id}")
+            target_owner[lot_id] = case_id
+
+    eligible_groups: dict[str, dict[str, Any]] = {}
+    skipped_targeted_lot_ids: list[str] = []
+    for row in position_lots:
+        lot_id = str(row.get("record_id") or "").strip()
+        fields = dict(row.get("fields") or {})
+        # The converged payload carries the option contract under
+        # ``contract_key``; the flat ``account``/``broker``/``symbol``/
+        # ``option_type``/``strike``/``expiration_ymd``/``side`` siblings are
+        # retired, so every identity read below goes through the nested key
+        # (with the flat spelling kept readable for a pre-switch row).
+        lot_contract_key = contract_key_from_lot_fields(fields)
+        lot_account = str(
+            lot_contract_value(fields, lot_contract_key, "account", "account") or ""
+        ).strip().lower()
+        if account_value and lot_account != account_value:
+            continue
+        contracts_open = effective_contracts_open(fields)
+        if not lot_id or contracts_open <= 0:
+            continue
+        expiration_ymd = lot_contract_value(fields, lot_contract_key, "expiration_ymd")
+        if expiration_ymd in (None, ""):
+            expiration_ymd = effective_expiration_ymd(fields)
+        strike = lot_contract_value(fields, lot_contract_key, "strike")
+        if strike in (None, ""):
+            strike = effective_strike(fields)
+        try:
+            contract_key = ContractKey.from_values(
+                broker=lot_contract_value(fields, lot_contract_key, "broker", "broker"),
+                account=lot_account,
+                underlying_symbol=lot_contract_value(
+                    fields, lot_contract_key, "underlying_symbol", "symbol"
+                ),
+                option_type=lot_contract_value(
+                    fields, lot_contract_key, "option_type", "option_type"
+                ),
+                strike=strike,
+                expiration_ymd=expiration_ymd,
+            )
+            position_side = normalize_side(
+                lot_contract_value(
+                    fields, lot_contract_key, "position_side", "position_side", "side"
+                )
+            )
+        except (TypeError, ValueError):
+            continue
+        market = str(symbol_market(contract_key.underlying_symbol) or "").strip().upper()
+        observation_start = expiration_observation_start_ms(
+            contract_key.expiration_ymd,
+            market,
+        )
+        if observation_start is None:
+            try:
+                expired_for_review = date.fromisoformat(
+                    contract_key.expiration_ymd
+                ) < datetime.fromtimestamp(current_ms / 1000, tz=timezone.utc).date()
+            except ValueError:
+                expired_for_review = False
+            if not expired_for_review:
+                continue
+        elif current_ms < observation_start:
+            continue
+        if lot_id in target_owner:
+            skipped_targeted_lot_ids.append(lot_id)
+            continue
+        multiplier = require_option_multiplier(fields.get("multiplier"))
+        group = eligible_groups.setdefault(
+            position_key_for(contract_key, position_side),
+            {
+                "contract_key": contract_key,
+                "position_side": position_side,
+                "market": market,
+                "currency": normalize_currency(fields.get("currency")),
+                "multiplier": multiplier,
+                "target_contracts_by_lot": {},
+            },
+        )
+        if group["multiplier"] != multiplier:
+            raise ValueError("unsupported_contract_multiplier")
+        group["target_contracts_by_lot"][lot_id] = contracts_open
+
+    return eligible_groups, skipped_targeted_lot_ids
+
+
 def discover_expired_lifecycle_cases_atomically(
     repo: Any,
     *,
@@ -1164,112 +1279,66 @@ def discover_expired_lifecycle_cases_atomically(
         else datetime.now(timezone.utc).timestamp() * 1000
     )
 
+    from pathlib import Path
+    from .repository_core import RepositoryCoreMixin, with_sqlite_repo_writer_lock
+
+    # Zero-write fast path under the ledger writer lock: when previewing (apply_changes=False)
+    # or when there are zero newly eligible expired lots, return directly from a read-only
+    # zero-mutation SQLite snapshot without opening BEGIN IMMEDIATE or creating WAL sidecars.
+    if (
+        isinstance(repo, RepositoryCoreMixin)
+        and getattr(repo, "db_path", None) is not None
+        and Path(repo.db_path).is_file()
+    ):
+        with with_sqlite_repo_writer_lock(repo), repo._readonly_conn() as ro_conn:
+            ro_eligible, ro_skipped = _scan_expired_lifecycle_groups(
+                repo,
+                ro_conn,
+                account_value=account_value,
+                current_ms=current_ms,
+            )
+            if not apply_changes or not ro_eligible:
+                ro_discovered: list[str] = []
+                ro_would_create: list[str] = []
+                for position_key, group in sorted(ro_eligible.items()):
+                    contract_key = group["contract_key"]
+                    position_side = group["position_side"]
+                    lifecycle_case = build_lifecycle_case(
+                        account=contract_key.account,
+                        broker=contract_key.broker,
+                        contract_key=position_key,
+                        position_side=position_side,
+                        expiration_ymd=contract_key.expiration_ymd,
+                        market=group["market"],
+                        target_contracts_by_lot=group["target_contracts_by_lot"],
+                    )
+                    case_id = str(lifecycle_case["case_id"])
+                    ro_discovered.append(case_id)
+                    if not apply_changes:
+                        ro_would_create.append(case_id)
+                return {
+                    "schema_version": "lifecycle_discovery_result.v2",
+                    "observed_at_ms": current_ms,
+                    "account": account_value or None,
+                    "apply_changes": bool(apply_changes),
+                    "created_case_ids": [],
+                    "would_create_case_ids": sorted(ro_would_create),
+                    "discovered_case_ids": sorted(ro_discovered),
+                    "refreshed_case_ids": [],
+                    "would_refresh_case_ids": [],
+                    "skipped_targeted_lot_ids": sorted(set(ro_skipped)),
+                    "decision_projection": None,
+                }
+
     def _run(sqlite_repo: Any, conn: Any | None) -> dict[str, Any]:
         if conn is None:
             raise TypeError("lifecycle discovery requires SQLite transaction authority")
-        sqlite_repo.assert_foreign_keys_clean(conn=conn)
-        position_lots = list(sqlite_repo.list_position_lots(conn=conn))
-        existing_cases = list(
-            sqlite_repo.list_trade_lifecycle_cases(
-                account=account_value or None,
-                conn=conn,
-            )
+        eligible_groups, skipped_targeted_lot_ids = _scan_expired_lifecycle_groups(
+            sqlite_repo,
+            conn,
+            account_value=account_value,
+            current_ms=current_ms,
         )
-        target_owner: dict[str, str] = {}
-        for lifecycle_case in existing_cases:
-            if str(lifecycle_case.get("schema_version") or "").strip() != "lifecycle_case.v2":
-                continue
-            if str(lifecycle_case.get("status") or "").strip().lower() == "superseded":
-                continue
-            case_id = str(lifecycle_case.get("case_id") or "").strip()
-            target_manifest = dict(lifecycle_case.get("target_contracts_by_lot") or {})
-            for lot_id in sorted(str(item or "").strip() for item in target_manifest):
-                if not lot_id:
-                    raise ValueError("lifecycle case target lot id is invalid")
-                previous = target_owner.get(lot_id)
-                if previous is not None and previous != case_id:
-                    raise ValueError(f"lifecycle_case_target_overlap:{lot_id}")
-                target_owner[lot_id] = case_id
-
-        eligible_groups: dict[str, dict[str, Any]] = {}
-        skipped_targeted_lot_ids: list[str] = []
-        for row in position_lots:
-            lot_id = str(row.get("record_id") or "").strip()
-            fields = dict(row.get("fields") or {})
-            # The converged payload carries the option contract under
-            # ``contract_key``; the flat ``account``/``broker``/``symbol``/
-            # ``option_type``/``strike``/``expiration_ymd``/``side`` siblings are
-            # retired, so every identity read below goes through the nested key
-            # (with the flat spelling kept readable for a pre-switch row).
-            lot_contract_key = contract_key_from_lot_fields(fields)
-            lot_account = str(
-                lot_contract_value(fields, lot_contract_key, "account", "account") or ""
-            ).strip().lower()
-            if account_value and lot_account != account_value:
-                continue
-            contracts_open = effective_contracts_open(fields)
-            if not lot_id or contracts_open <= 0:
-                continue
-            expiration_ymd = lot_contract_value(fields, lot_contract_key, "expiration_ymd")
-            if expiration_ymd in (None, ""):
-                expiration_ymd = effective_expiration_ymd(fields)
-            strike = lot_contract_value(fields, lot_contract_key, "strike")
-            if strike in (None, ""):
-                strike = effective_strike(fields)
-            try:
-                contract_key = ContractKey.from_values(
-                    broker=lot_contract_value(fields, lot_contract_key, "broker", "broker"),
-                    account=lot_account,
-                    underlying_symbol=lot_contract_value(
-                        fields, lot_contract_key, "underlying_symbol", "symbol"
-                    ),
-                    option_type=lot_contract_value(
-                        fields, lot_contract_key, "option_type", "option_type"
-                    ),
-                    strike=strike,
-                    expiration_ymd=expiration_ymd,
-                )
-                position_side = normalize_side(
-                    lot_contract_value(
-                        fields, lot_contract_key, "position_side", "position_side", "side"
-                    )
-                )
-            except (TypeError, ValueError):
-                continue
-            market = str(symbol_market(contract_key.underlying_symbol) or "").strip().upper()
-            observation_start = expiration_observation_start_ms(
-                contract_key.expiration_ymd,
-                market,
-            )
-            if observation_start is None:
-                try:
-                    expired_for_review = date.fromisoformat(
-                        contract_key.expiration_ymd
-                    ) < datetime.fromtimestamp(current_ms / 1000, tz=timezone.utc).date()
-                except ValueError:
-                    expired_for_review = False
-                if not expired_for_review:
-                    continue
-            elif current_ms < observation_start:
-                continue
-            if lot_id in target_owner:
-                skipped_targeted_lot_ids.append(lot_id)
-                continue
-            multiplier = require_option_multiplier(fields.get("multiplier"))
-            group = eligible_groups.setdefault(
-                position_key_for(contract_key, position_side),
-                {
-                    "contract_key": contract_key,
-                    "position_side": position_side,
-                    "market": market,
-                    "currency": normalize_currency(fields.get("currency")),
-                    "multiplier": multiplier,
-                    "target_contracts_by_lot": {},
-                },
-            )
-            if group["multiplier"] != multiplier:
-                raise ValueError("unsupported_contract_multiplier")
-            group["target_contracts_by_lot"][lot_id] = contracts_open
 
         decision_accounts = sorted(
             {

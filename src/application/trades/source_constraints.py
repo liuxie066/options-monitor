@@ -3,12 +3,14 @@ from __future__ import annotations
 import json
 import sqlite3
 from collections.abc import Iterable, Mapping
-from contextlib import closing
 from pathlib import Path
 from typing import Any
 
+from src.infrastructure.private_storage import open_zero_mutation_sqlite_readonly
+
 
 TRADE_EVIDENCE_SET_REF_PREFIX = "trade-inbox-evidence-set:v1:"
+_TRADE_INBOX_EVIDENCE_BATCH_SIZE = 400
 
 
 def read_account_trade_source_constraints(
@@ -54,8 +56,9 @@ def read_account_trade_source_constraints(
             "evidence_fingerprint": canonical_sha256([]),
             "inbox_ids": [],
         }
-    with closing(sqlite3.connect(f"{inbox_path.resolve().as_uri()}?mode=ro", uri=True)) as conn:
-        conn.row_factory = sqlite3.Row
+    with open_zero_mutation_sqlite_readonly(
+        inbox_path, allow_in_place_active_wal=True, timeout=30.0
+    ) as conn:
         required = {"trade_inbox", "trade_inbox_evidence"}
         tables = {
             str(row[0]) for row in conn.execute(
@@ -64,57 +67,97 @@ def read_account_trade_source_constraints(
         }
         if not required.issubset(tables):
             raise ValueError("trade source inbox schema unavailable")
-        # ponytail: full Inbox scan; add an indexed account key if measured snapshot latency grows.
-        rows = conn.execute(
-            """SELECT i.inbox_id, i.broker_deal_key, i.payload_json,
-                      i.status, i.result_reason, i.payload_version,
-                      e.source, e.payload_hash, e.evidence_id, e.evidence_json
-               FROM trade_inbox i
-               LEFT JOIN trade_inbox_evidence e ON e.inbox_id = i.inbox_id
-               ORDER BY i.inbox_id, e.source, e.payload_hash"""
+        inbox_rows = conn.execute(
+            """SELECT inbox_id, broker_deal_key, payload_json,
+                      status, result_reason, payload_version
+               FROM trade_inbox
+               ORDER BY inbox_id"""
         ).fetchall()
 
+        matched_inbox_rows: list[tuple[str, str, str, str, int]] = []
+        reasons: set[str] = set()
+        inbox_ids: set[str] = set()
+        source_rows: dict[str, dict[str, str]] = {}
+        row_conflicts: dict[str, str] = {}
+        for row in inbox_rows:
+            payload = json.loads(row["payload_json"])
+            execution = payload.get("execution_input")
+            execution = execution if isinstance(execution, Mapping) else payload
+            account_ref = execution.get("broker_account_ref")
+            account_ref = account_ref if isinstance(account_ref, Mapping) else {}
+            label = str(
+                account_ref.get("account_label")
+                or payload.get("internal_account")
+                or (payload.get("_trade_intake_source") or {}).get("account")
+                or payload.get("account")
+                or ""
+            ).strip().lower()
+            key = str(row["broker_deal_key"] or "")
+            if label != account_value and key not in related_keys:
+                continue
+            if label and label != account_value:
+                reasons.add("trade_source_account_conflict")
+            inbox_id = str(row["inbox_id"])
+            inbox_ids.add(inbox_id)
+            source_rows[inbox_id] = {"inbox_id": inbox_id, "broker_deal_key": key}
+            matched_inbox_rows.append(
+                (
+                    inbox_id,
+                    key,
+                    str(row["status"]),
+                    str(row["result_reason"] or ""),
+                    int(row["payload_version"]),
+                )
+            )
+            if row["status"] == "conflict":
+                row_conflicts[inbox_id] = str(row["result_reason"] or "trade_source_conflict")
+
+        matched_ids = [item[0] for item in matched_inbox_rows]
+        evidence_by_inbox_id: dict[str, list[sqlite3.Row]] = {}
+        for offset in range(0, len(matched_ids), _TRADE_INBOX_EVIDENCE_BATCH_SIZE):
+            batch = matched_ids[offset : offset + _TRADE_INBOX_EVIDENCE_BATCH_SIZE]
+            placeholders = ",".join("?" for _ in batch)
+            ev_rows = conn.execute(
+                f"""SELECT inbox_id, source, payload_hash, evidence_id, evidence_json
+                    FROM trade_inbox_evidence
+                    WHERE inbox_id IN ({placeholders})
+                    ORDER BY inbox_id, source, payload_hash""",
+                batch,
+            ).fetchall()
+            for ev_row in ev_rows:
+                evidence_by_inbox_id.setdefault(str(ev_row["inbox_id"]), []).append(ev_row)
+
     evidence: list[dict[str, Any]] = []
-    reasons: set[str] = set()
-    inbox_ids: set[str] = set()
-    source_rows: dict[str, dict[str, str]] = {}
-    row_conflicts: dict[str, str] = {}
-    for row in rows:
-        payload = json.loads(row["payload_json"])
-        execution = payload.get("execution_input")
-        execution = execution if isinstance(execution, Mapping) else payload
-        account_ref = execution.get("broker_account_ref")
-        account_ref = account_ref if isinstance(account_ref, Mapping) else {}
-        label = str(
-            account_ref.get("account_label")
-            or payload.get("internal_account")
-            or (payload.get("_trade_intake_source") or {}).get("account")
-            or payload.get("account")
-            or ""
-        ).strip().lower()
-        key = str(row["broker_deal_key"] or "")
-        if label != account_value and key not in related_keys:
-            continue
-        if label and label != account_value:
-            reasons.add("trade_source_account_conflict")
-        inbox_id = str(row["inbox_id"])
-        inbox_ids.add(inbox_id)
-        source_rows[inbox_id] = {"inbox_id": inbox_id, "broker_deal_key": key}
-        evidence.append({
-            "inbox_id": str(row["inbox_id"]),
-            "broker_deal_key": key,
-            "inbox_status": str(row["status"]),
-            "result_reason": str(row["result_reason"] or ""),
-            "payload_version": int(row["payload_version"]),
-            "source": str(row["source"] or ""),
-            "payload_hash": str(row["payload_hash"] or ""),
-            "evidence_id": str(row["evidence_id"] or ""),
-            "evidence_json": str(row["evidence_json"] or ""),
-        })
-        if not row["payload_hash"] or not row["evidence_id"]:
+    for inbox_id, key, inbox_status, result_reason, payload_version in matched_inbox_rows:
+        ev_rows = evidence_by_inbox_id.get(inbox_id)
+        if not ev_rows:
+            evidence.append({
+                "inbox_id": inbox_id,
+                "broker_deal_key": key,
+                "inbox_status": inbox_status,
+                "result_reason": result_reason,
+                "payload_version": payload_version,
+                "source": "",
+                "payload_hash": "",
+                "evidence_id": "",
+                "evidence_json": "",
+            })
             reasons.add("trade_source_evidence_missing")
-        if row["status"] == "conflict":
-            row_conflicts[inbox_id] = str(row["result_reason"] or "trade_source_conflict")
+            continue
+        for ev_row in ev_rows:
+            evidence.append({
+                "inbox_id": inbox_id,
+                "broker_deal_key": key,
+                "inbox_status": inbox_status,
+                "result_reason": result_reason,
+                "payload_version": payload_version,
+                "source": str(ev_row["source"] or ""),
+                "payload_hash": str(ev_row["payload_hash"] or ""),
+                "evidence_id": str(ev_row["evidence_id"] or ""),
+                "evidence_json": str(ev_row["evidence_json"] or ""),
+            })
+            if not ev_row["payload_hash"] or not ev_row["evidence_id"]:
+                reasons.add("trade_source_evidence_missing")
     evidence_fingerprint = canonical_sha256(evidence)
     targets = {
         str(event.get("event_id") or ""): event

@@ -1,6 +1,7 @@
 """Adapt qualified cash and ledger facts to the shared domain capacity rules."""
 from __future__ import annotations
 from datetime import datetime, timezone
+import logging
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 from domain.domain.cash_occupancy import classify_cash_secured_availability
@@ -22,6 +23,7 @@ from src.application.ledger.repository_core import with_sqlite_repo_writer_lock
 from src.infrastructure.exchange_rates import capacity_currency_converter as _frozen_fx_converter
 
 WHEEL_PUT_CASH_CAPACITY_FACT_SCHEMA = "wheel_put_cash_capacity_fact.v1"
+_LOGGER = logging.getLogger(__name__)
 
 
 def read_wheel_capacity_context(
@@ -92,15 +94,14 @@ def build_shared_cash_capacity_fact(
 ) -> dict[str, Any]:
     """Bind canonical physical cash, ledger collateral, intents, and frozen FX."""
     from decimal import Decimal
-    from pathlib import Path
-    from src.application.assignment_cash_reserve import verify_current_assignment_reserves_local
-    from src.application.ledger.assignment_snapshot import read_coherent_ledger_assignment_snapshot
-    from src.application.ledger.store_resolution import LEDGER_DB_RELATIVE_PATH
+    from src.application.assignment_cash_reserve_bridge import (
+        log_cash_position_snapshot_mismatch,
+        verify_current_futu_reserves_readonly,
+    )
     from src.application.portfolio_context_service import (
         assignment_cash_reserve_is_usable,
         withdrawal_reserve_is_usable,
     )
-    from src.application.withdrawal_reserve import verify_current_withdrawal_state_local
 
     account_value = str(account or "").strip().lower()
     authority = portfolio_context.get("capacity_authority")
@@ -182,55 +183,38 @@ def build_shared_cash_capacity_fact(
         )
         bound_fp = str(asgn_wm.get("decision_state_fingerprint") or "").strip() or None
         if opt_fp and bound_fp and opt_fp != bound_fp:
+            log_cash_position_snapshot_mismatch(
+                _LOGGER,
+                consumer="wheel_capacity",
+                account=account_value,
+                drift_source="ledger",
+                sub_reason="bound_decision_fingerprint_mismatch",
+                expected_fp=opt_fp,
+                observed_fp=bound_fp,
+                bound_inbox_fp=str(asgn_wm.get("inbox_state_fingerprint") or "") or None,
+            )
             status, reason = "unavailable", "cash_position_snapshot_mismatch"
         else:
             bound_root = portfolio_context.get("reserve_runtime_root")
             effective_root = runtime_root if runtime_root is not None else bound_root
             if effective_root is not None:
                 try:
-                    live_root = Path(effective_root).resolve()
-                    if bound_root is not None and Path(str(bound_root)).resolve() != live_root:
-                        raise ValueError("reserve_runtime_root_mismatch")
-                    wd_info = portfolio_context.get("withdrawal_reserve")
-                    if isinstance(wd_info, Mapping) and wd_info.get("state_fingerprint"):
-                        verify_current_withdrawal_state_local(
-                            account=account_value,
-                            context=portfolio_context,
-                            runtime_root=live_root,
-                        )
-                    if bound_root is not None or (
-                        isinstance(asgn_reserve, Mapping) and asgn_reserve.get("state_fingerprint")
-                    ):
-                        recheck_events = None
-                        recheck_fp = opt_fp
-                        candidate_db = (
-                            Path(ledger_sqlite_path).resolve()
-                            if ledger_sqlite_path is not None
-                            else (live_root / LEDGER_DB_RELATIVE_PATH).resolve()
-                        )
-                        if bound_fp is not None or candidate_db.is_file():
-                            if not candidate_db.is_file():
-                                raise ValueError("assignment_ledger_missing_on_recheck")
-                            coherent = read_coherent_ledger_assignment_snapshot(
-                                candidate_db,
-                                account=account_value,
-                                use_writer_lock=False,
-                            )
-                            if not coherent.get("trusted"):
-                                raise ValueError("assignment_ledger_untrusted_on_recheck")
-                            recheck_events = list(coherent["trade_events"])
-                            live_fp = str((coherent.get("ledger_watermark") or {}).get("decision_state_fingerprint") or "").strip() or None
-                            if opt_fp and live_fp and live_fp != opt_fp:
-                                raise ValueError("assignment_ledger_fingerprint_drifted")
-                            recheck_fp = live_fp or recheck_fp
-                        verify_current_assignment_reserves_local(
-                            account=account_value,
-                            context=portfolio_context,
-                            runtime_root=live_root,
-                            trade_events=recheck_events,
-                            decision_state_fingerprint=recheck_fp,
-                        )
-                except Exception:
+                    verify_current_futu_reserves_readonly(
+                        account=account_value,
+                        context=portfolio_context,
+                        runtime_root=effective_root,
+                        decision_state_fingerprint=opt_fp,
+                        ledger_sqlite_path=ledger_sqlite_path,
+                    )
+                except Exception as exc:
+                    log_cash_position_snapshot_mismatch(
+                        _LOGGER,
+                        consumer="wheel_capacity",
+                        account=account_value,
+                        exc=exc,
+                        expected_fp=opt_fp,
+                        bound_inbox_fp=str(asgn_wm.get("inbox_state_fingerprint") or "") or None,
+                    )
                     status, reason = "unavailable", "cash_position_snapshot_mismatch"
     if status == "available" and availability.scope_status == "unavailable":
         status, reason = "unavailable", "option_cash_secured_unavailable"

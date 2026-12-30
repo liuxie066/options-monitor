@@ -206,9 +206,9 @@ class AssignedStockRepositoryMixin(WheelPolicyRepositoryMixin):
         return True
 
     def list_assigned_stock_events(self, *, conn: sqlite3.Connection | None = None) -> list[dict[str, Any]]:
-        if not self._table_exists("assigned_stock_events"):
-            return []
         with self._optional_conn(conn) as active_conn:
+            if not self._table_exists("assigned_stock_events", conn=active_conn):
+                return []
             rows = active_conn.execute(
                 """
                 SELECT event_json

@@ -113,3 +113,110 @@ def _trade_intake_argv(args: argparse.Namespace) -> list[str]:
     if args.dry_run:
         intake_argv.append("--dry-run")
     return intake_argv
+
+
+def handle_trade_inbox_compact_command(args: argparse.Namespace) -> int:
+    """Preview or apply guarded legacy compaction for trade_inbox_evidence."""
+    from pathlib import Path
+    import sqlite3
+    from src.application.ledger.queries import resolve_position_ledger_sqlite_path
+    from src.application.ledger.store_resolution import LEDGER_DB_RELATIVE_PATH
+    from src.application.runtime_paths import resolve_runtime_root
+    from src.application.trades.inbox_compaction import compact_trade_inbox_evidence
+
+    if args.apply and args.dry_run:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "--dry-run cannot be combined with --apply",
+                    "dry_run": True,
+                    "write_applied": False,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+    if args.confirm and not args.apply:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "--confirm requires --apply",
+                    "dry_run": True,
+                    "write_applied": False,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+    if args.apply and not args.confirm:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "error": "trade-inbox-compact --apply requires --confirm",
+                    "dry_run": False,
+                    "write_applied": False,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+
+    base = repo_base()
+    explicit_rr = args.runtime_root
+    cfg_path: Path | None = None
+    cfg: dict[str, Any] | None = None
+    try:
+        if args.config:
+            cfg_path = Path(args.config)
+            if not cfg_path.is_absolute():
+                cfg_path = (base / cfg_path).resolve()
+            loaded_cfg = json.loads(cfg_path.read_text(encoding="utf-8"))
+            if not isinstance(loaded_cfg, dict):
+                raise ValueError("config file must contain a JSON object")
+            cfg = loaded_cfg
+        if args.config or args.data_config:
+            resolved_rr = (
+                Path(explicit_rr).expanduser().resolve()
+                if explicit_rr is not None
+                else None
+            )
+            ledger_path = resolve_position_ledger_sqlite_path(
+                base=resolved_rr or (cfg_path.parent if cfg_path is not None else base),
+                cfg=cfg,
+                data_config=args.data_config,
+                config_path=cfg_path,
+                runtime_root=resolved_rr,
+            )
+        else:
+            rr = resolve_runtime_root(repo_root=base, runtime_root=explicit_rr)
+            ledger_path = (rr.runtime_root / LEDGER_DB_RELATIVE_PATH).resolve()
+
+        result = compact_trade_inbox_evidence(
+            ledger_sqlite_path=ledger_path,
+            apply=bool(args.apply),
+            confirm=bool(args.confirm),
+            backup_path=args.backup_path,
+        )
+    except (ValueError, FileNotFoundError, OSError, sqlite3.Error, RuntimeError) as exc:
+        print(
+            json.dumps(
+                {
+                    "ok": False,
+                    "can_apply": False,
+                    "error": f"{type(exc).__name__}: {exc}",
+                    "dry_run": not bool(args.apply),
+                    "write_applied": False,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return 2
+    print(json.dumps(result, ensure_ascii=False, indent=2))
+    return 0 if bool(result.get("ok")) else 2

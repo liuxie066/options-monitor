@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import math
 import json
 import os
@@ -43,6 +44,8 @@ from domain.domain.vol_estimators import (
 )
 from domain.storage import paths
 from src.application.atm_iv_history import load_atm_iv_observations
+
+_LOGGER = logging.getLogger(__name__)
 from src.application.required_data_blobs import (
     RequiredDataBlobError,
     load_required_data_scan_blob_provider_meta,
@@ -1503,6 +1506,17 @@ def _brief_position_context(
             raise ValueError("untrusted brief position snapshot")
         if fingerprint == context.get("decision_state_fingerprint"):
             return context
+        from src.application.assignment_cash_reserve_bridge import log_cash_position_snapshot_mismatch
+
+        log_cash_position_snapshot_mismatch(
+            _LOGGER,
+            consumer="daily_decision_brief_service",
+            account=account,
+            drift_source="ledger",
+            sub_reason="brief_position_snapshot_fingerprint_drifted",
+            expected_fp=context.get("decision_state_fingerprint"),
+            observed_fp=fingerprint,
+        )
         # Never pair a refreshed ledger position snapshot with an older frozen cash snapshot.
         return {
             "decision_snapshot_status": "snapshot_mismatch",
@@ -1579,7 +1593,10 @@ def _build_funds(
     account: str | None = None,
 ) -> tuple[dict[str, Any], bool]:
     from decimal import Decimal
-    from src.application.assignment_cash_reserve_bridge import verify_current_futu_reserves_readonly
+    from src.application.assignment_cash_reserve_bridge import (
+        log_cash_position_snapshot_mismatch,
+        verify_current_futu_reserves_readonly,
+    )
     from src.application.portfolio_context_service import (
         assignment_cash_reserve_is_usable,
         withdrawal_reserve_is_usable,
@@ -1649,7 +1666,14 @@ def _build_funds(
                     runtime_root=effective_root,
                     decision_state_fingerprint=option_positions_context.get("decision_state_fingerprint"),
                 )
-            except Exception:
+            except Exception as exc:
+                log_cash_position_snapshot_mismatch(
+                    _LOGGER,
+                    consumer="daily_decision_brief_service",
+                    account=account_label,
+                    exc=exc,
+                    expected_fp=option_positions_context.get("decision_state_fingerprint"),
+                )
                 snapshot_mismatch = True
 
     asgn_reserve = portfolio_context.get("assignment_cash_reserve")

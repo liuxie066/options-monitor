@@ -19,6 +19,94 @@ from src.application.ledger.repository_core import with_sqlite_repo_writer_lock
 from src.application.trades.inbox_authority import resolve_execution_inbox_path
 
 
+def _is_missing_table_operational_error(exc: sqlite3.OperationalError) -> bool:
+    return "no such table" in str(exc or "").lower()
+
+
+def _read_ledger_db_identity_readonly(
+    db_file: Path,
+    conn: sqlite3.Connection,
+) -> str:
+    """True O(1) physical + structural identity token proving two reads hit the exact same ledger DB.
+
+    Never scans ``trade_events`` (no ``COUNT(*)``): uses only file stat, SQLite 100-byte header,
+    optional WAL head/tail signature, O(1) ``PRAGMA page_count``, and B-tree leftmost/rightmost
+    rowid boundary seeks. Propagates all non-missing-table ``sqlite3.OperationalError``
+    (e.g. exclusive lock or interrupt) instead of swallowing them into ``"unreadable"``.
+    """
+    try:
+        resolved = db_file.resolve()
+        st = resolved.stat()
+        with resolved.open("rb") as fh:
+            hdr = fh.read(100)
+        if len(hdr) < 100 or not hdr.startswith(b"SQLite format 3\x00"):
+            return "unreadable"
+        wal_path = Path(f"{resolved}-wal")
+        wal_sig: Any = None
+        if wal_path.is_file():
+            wst = wal_path.stat()
+            with wal_path.open("rb") as wfh:
+                wal_head = wfh.read(32)
+                wal_tail = b""
+                if wst.st_size > 32:
+                    wfh.seek(max(32, wst.st_size - 64))
+                    wal_tail = wfh.read(64)
+            wal_sig = {
+                "size": int(wst.st_size),
+                "mtime_ns": int(wst.st_mtime_ns),
+                "head": wal_head.hex(),
+                "tail": wal_tail.hex(),
+            }
+    except OSError:
+        return "unreadable"
+
+    pc_row = conn.execute("PRAGMA page_count").fetchone()
+    page_count = int(pc_row[0] or 0) if pc_row is not None else 0
+
+    first_event: list[Any] | None = None
+    last_event: list[Any] | None = None
+    has_trade_events_table = True
+    try:
+        first_row = conn.execute(
+            "SELECT rowid, event_id, event_json FROM trade_events ORDER BY rowid ASC LIMIT 1"
+        ).fetchone()
+        if first_row is not None:
+            first_event = [
+                int(first_row["rowid"]),
+                str(first_row["event_id"] or ""),
+                canonical_sha256(str(first_row["event_json"] or "")),
+            ]
+            last_row = conn.execute(
+                "SELECT rowid, event_id, event_json FROM trade_events ORDER BY rowid DESC LIMIT 1"
+            ).fetchone()
+            if last_row is not None:
+                last_event = [
+                    int(last_row["rowid"]),
+                    str(last_row["event_id"] or ""),
+                    canonical_sha256(str(last_row["event_json"] or "")),
+                ]
+    except sqlite3.OperationalError as exc:
+        if not _is_missing_table_operational_error(exc):
+            raise
+        has_trade_events_table = False
+
+    return canonical_sha256(
+        {
+            "path": str(resolved),
+            "dev": int(st.st_dev),
+            "ino": int(st.st_ino),
+            "size": int(st.st_size),
+            "mtime_ns": int(st.st_mtime_ns),
+            "hdr_tail": hdr[16:100].hex(),
+            "wal": wal_sig,
+            "page_count": page_count,
+            "has_trade_events_table": has_trade_events_table,
+            "first_event": first_event,
+            "last_event": last_event,
+        }
+    )
+
+
 def _read_trade_source_inbox_state_fingerprint_readonly(
     db_file: Path,
     *,
@@ -121,7 +209,9 @@ def read_ledger_generation_watermark_readonly(
             if sg_row is not None and sg_row[0] is not None:
                 source_generation = int(sg_row[0])
                 has_source_state = True
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_missing_table_operational_error(exc):
+                raise
             has_source_state = False
 
         decision_input_generation = 0
@@ -132,7 +222,9 @@ def read_ledger_generation_watermark_readonly(
             ).fetchone()
             if dg_row is not None and dg_row[0] is not None:
                 decision_input_generation = int(dg_row[0])
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_missing_table_operational_error(exc):
+                raise
             decision_input_generation = 0
 
         lots_generation = 0
@@ -145,8 +237,11 @@ def read_ledger_generation_watermark_readonly(
             if ph_row is not None:
                 lots_generation = int(ph_row[0] or 0)
                 projection_head_status = str(ph_row[1] or "")
-        except sqlite3.OperationalError:
+        except sqlite3.OperationalError as exc:
+            if not _is_missing_table_operational_error(exc):
+                raise
             projection_head_status = "missing"
+        ledger_db_identity = _read_ledger_db_identity_readonly(db_file, conn)
 
     inbox_state_fingerprint = _read_trade_source_inbox_state_fingerprint_readonly(db_file)
     return {
@@ -155,6 +250,7 @@ def read_ledger_generation_watermark_readonly(
         "lots_generation": lots_generation,
         "projection_head_status": projection_head_status,
         "has_source_state": has_source_state,
+        "ledger_db_identity": ledger_db_identity,
         "inbox_state_fingerprint": inbox_state_fingerprint,
     }
 
@@ -213,7 +309,9 @@ def read_coherent_ledger_assignment_snapshot(
                 ).fetchone()
                 if sg_row is not None and sg_row[0] is not None:
                     source_generation = int(sg_row[0])
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_missing_table_operational_error(exc):
+                    raise
                 source_generation = 0
 
             decision_input_generation = 0
@@ -224,7 +322,9 @@ def read_coherent_ledger_assignment_snapshot(
                 ).fetchone()
                 if dg_row is not None and dg_row[0] is not None:
                     decision_input_generation = int(dg_row[0])
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_missing_table_operational_error(exc):
+                    raise
                 decision_input_generation = 0
 
             lots_generation = 0
@@ -237,8 +337,11 @@ def read_coherent_ledger_assignment_snapshot(
                 if ph_row is not None:
                     lots_generation = int(ph_row[0] or 0)
                     projection_head_status = str(ph_row[1] or "")
-            except sqlite3.OperationalError:
+            except sqlite3.OperationalError as exc:
+                if not _is_missing_table_operational_error(exc):
+                    raise
                 projection_head_status = "missing"
+            ledger_db_identity = _read_ledger_db_identity_readonly(db_file, conn)
 
             raw_events = conn.execute(
                 "SELECT event_json FROM trade_events WHERE lower(COALESCE(account, '')) = ? "
@@ -322,6 +425,7 @@ def read_coherent_ledger_assignment_snapshot(
             "lots_generation": lots_generation,
             "projection_head_status": projection_head_status,
             "decision_state_fingerprint": decision_fingerprint,
+            "ledger_db_identity": ledger_db_identity,
             "inbox_state_fingerprint": inbox_state_fingerprint,
         },
     }

@@ -51,7 +51,10 @@ def sell_put_cash_context_unavailable_reason(
     *,
     runtime_root: str | Path | None = None,
 ) -> str:
-    from src.application.assignment_cash_reserve_bridge import verify_current_futu_reserves_readonly
+    from src.application.assignment_cash_reserve_bridge import (
+        log_cash_position_snapshot_mismatch,
+        verify_current_futu_reserves_readonly,
+    )
     from src.application.portfolio_context_service import (
         assignment_cash_reserve_is_usable,
         withdrawal_reserve_is_usable,
@@ -85,7 +88,14 @@ def sell_put_cash_context_unavailable_reason(
                         runtime_root=effective_root,
                         decision_state_fingerprint=decision_fp,
                     )
-                except Exception:
+                except Exception as exc:
+                    log_cash_position_snapshot_mismatch(
+                        log,
+                        consumer="sell_put_cash",
+                        account=acct,
+                        exc=exc,
+                        expected_fp=decision_fp,
+                    )
                     return "cash_position_snapshot_mismatch"
     if not isinstance(option_ctx, dict):
         return "option_positions_cash_secured_context_unavailable"
