@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+## 4.6.124 - 2026-12-30
+
+### Breaking Changes
+- 退役已完成收敛的一次性迁移与历史过渡入口，包括 `config migrate-switches`、`lifecycle confirm-expired`、`bot run` / `bot eval`、共享 `feishu-agent-credential` 凭据迁移及 Stage 3 之前升级探针与旧运行包兼容；同步清理 `wheel_event.v1`、历史候选快照 v1/v3、状态索引 v4 及 `phase_c` 通知别名，相关公开面退役已登记至 `docs/public_surface_retirements.json`（#1649）。
+
+### New Features
+- 新增受控命令 `om service auto-upgrade --enable|--disable [--confirm]`（默认只读预览、限定 Linux systemd），用于安全启停自动升级定时器并同步校验实例绑定、服务对账与失败回滚恢复（#1647）。
+
+### Improvements
+- 精简根目录 `SKILL.md` 为按目标实例 `./om --schema` 渐进式发现命令，将受控升级、回滚与跨界迁移运维指引迁入随包文档 `docs/DEPLOY_LINUX_MAC.md`，并补充离线 CLI 与 Schema 一致性测试（#1644）。
+- 移除无生产引用的过渡兼容垫片、`primary_repo` 冗余拆包、`runtime_portfolio_snapshot` 影子子系统及旧版每日简报排空分支，精简代码与模块依赖图，同时保留现役生产路径、历史 SQLite 读兼容与 `config.bot.json` 双发布（#1649）。
+
+### Bug Fixes
+- 修复 `RT-OM-001` 将无定时器 `OnFailure=` oneshot 服务误报为异常、`trade-intake` 正常收到 `SIGTERM` 退出误触发告警，以及显式关闭 `auto_upgrade.enabled=false` 时被旧服务配置回拉的问题（#1647）。
+- 修复官方插件 wheel 构建遗漏 `README.md` 导致 `market-opend` 等包元数据正文为空的问题，同步更新 `README.md` 安装说明并在 PR 与发布工作流中接入真实 `uv` 隔离安装校验（#1648）。
+
 ## 4.6.123 - 2026-12-30
 
 ### Breaking Changes
