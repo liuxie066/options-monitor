@@ -8,9 +8,7 @@ from src.application.bot.config_scope import (
     config_scope_error_message,
     resolve_trusted_config_scope,
 )
-from src.application.bot.contracts import AppResult, new_id
 from src.application.analysis_routing import (
-    PROMPT_NOT_OPEN_TEXT,
     analysis_control_replacement,
     sha256_utf8,
 )
@@ -94,52 +92,6 @@ def cancel_channel_analysis(
     )
 
 
-def run_channel_request(
-    *,
-    user_message: str,
-    config_key: str | None,
-    config_path: str | None = None,
-    request_id: str | None = None,
-    reference_year: int | None = None,
-    bot_config_path: str | None = None,
-    channel: str | None = None,
-    sender_id: str | None = None,
-    conversation_id: str | None = None,
-    host_db_path: str | None = None,
-    control_preview_specs: tuple[dict[str, object], ...] = (),
-    control_context: tuple[dict[str, Any], ...] = (),
-    received_monotonic: float | None = None,
-    authenticated_sender_id: str | None = None,
-    reply_builder: Any = None,
-) -> AppResult:
-    """Legacy channel model harness entry retired in Stage 0b."""
-    del (
-        user_message,
-        config_key,
-        config_path,
-        reference_year,
-        bot_config_path,
-        channel,
-        sender_id,
-        conversation_id,
-        host_db_path,
-        control_preview_specs,
-        control_context,
-        received_monotonic,
-        authenticated_sender_id,
-        reply_builder,
-    )
-    effective_request_id = request_id or new_id("req")
-    return AppResult(
-        status="not_ready",
-        user_response=PROMPT_NOT_OPEN_TEXT,
-        error={"code": "LEGACY_MODEL_PATH_DISABLED", "reason": "legacy_channel_facade_disabled"},
-        request_id=effective_request_id,
-        decision_trace={"legacy_model_disabled": True},
-        ok=False,
-    )
-
-
 def _channel_session_key(
     *,
     channel: str | None,
@@ -177,5 +129,4 @@ __all__ = [
     "cancel_channel_analysis",
     "config_scope_error_message",
     "resolve_trusted_config_scope",
-    "run_channel_request",
 ]

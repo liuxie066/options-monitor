@@ -8,7 +8,6 @@ import pytest
 
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.bot.control.diagnostics import check_bot_llm
-from src.application.bot.model_config import model_api_key_configured
 
 
 def _bot_config(
@@ -83,18 +82,6 @@ def test_llm_check_allows_disabled_bot_without_api_key(tmp_path: Path) -> None:
     assert checks["enabled"]["status"] == "warn"
     assert checks["provider"]["status"] == "skipped"
     assert checks["live_probe"]["status"] == "skipped"
-
-
-def test_ollama_model_config_does_not_require_api_key() -> None:
-    assert model_api_key_configured(
-        {
-            "provider": "ollama",
-            "model": "gpt-oss:20b",
-            "context_window_tokens": 24_000,
-            "max_output_tokens": 2048,
-        },
-        environ={},
-    ) == (True, None)
 
 
 def test_llm_check_reports_ready_ollama_without_api_key(tmp_path: Path) -> None:

@@ -1795,13 +1795,10 @@ def test_runtime_status_summarizes_runtime_files(tmp_path: Path) -> None:
     assert shared_compatibility["authority"] == "compatibility_only"
     assert shared_compatibility["delivery_evidence"] is False
     assert "deprecated_field" not in shared_compatibility
-    assert out["data"]["shared"]["notification"] == {**shared_compatibility, "deprecated_field": True}
+    assert "notification" not in out["data"]["shared"]
     account_compatibility = out["data"]["accounts"]["user1"]["compatibility_notification"]
     assert account_compatibility["text"] == "account notification\n"
-    assert out["data"]["accounts"]["user1"]["notification"] == {
-        **account_compatibility,
-        "deprecated_field": True,
-    }
+    assert "notification" not in out["data"]["accounts"]["user1"]
     assert out["data"]["latest_run"]["state"]["tick_metrics"]["json"]["notify_summary"]["send_confirmed_count"] == 1
     assert out["data"]["option_positions_context"]["ledger"]["status"] == "ok"
     assert out["data"]["summary"]["ledger_status"] == "ok"
@@ -1820,25 +1817,17 @@ def test_runtime_status_summarizes_runtime_files(tmp_path: Path) -> None:
     assert out["data"]["notification_diagnosis"]["send_confirmed_count"] == 1
     run_compatibility = out["data"]["latest_run"]["accounts"]["user1"]["compatibility_notification"]
     assert run_compatibility["text"] == "run account notification\n"
-    assert out["data"]["latest_run"]["accounts"]["user1"]["notification"] == {
-        **run_compatibility,
-        "deprecated_field": True,
-    }
+    assert "notification" not in out["data"]["latest_run"]["accounts"]["user1"]
     authority = out["data"]["notification_authority"]
     assert authority["ordinary_scheduled_renderer"] == "daily_brief"
-    assert authority["legacy_renderer"] == {
-        "renderer": "legacy",
-        "status": "deprecated",
-        "removal_phase": "phase_c",
-    }
-    assert authority["legacy_aliases"]["shared.notification"]["replacement"] == "shared.compatibility_notification"
+    assert "legacy_renderer" not in authority
+    assert "legacy_aliases" not in authority
     account_summary = out["data"]["account_summary"]
     assert account_summary["accounts"]["user1"]["compatibility_notification_exists"] is True
-    assert account_summary["accounts"]["user1"]["notification_exists"] is True
-
+    assert "notification_exists" not in account_summary["accounts"]["user1"]
 
     assert account_summary["accounts_with_compatibility_notification"] == 1
-    assert account_summary["accounts_with_notification"] == 1
+    assert "accounts_with_notification" not in account_summary
     assert out["data"]["latest_run"]["accounts"]["user1"]["required_data_prefetch"]["exists"] is True
     assert out["data"]["latest_run"]["accounts"]["user1"]["expired_position_maintenance"]["json"]["receipt"]["status"] == "sent"
     assert out["data"]["latest_run"]["accounts"]["user1"]["auto_close_receipt"]["receipt_key"] == "receipt-key-1"
@@ -2744,7 +2733,7 @@ def test_runtime_status_auto_loads_runtime_service_profile_paths(tmp_path: Path)
 
     assert data["shared"]["last_run"]["exists"] is True
     assert data["shared"]["compatibility_notification"]["exists"] is False
-    assert data["shared"]["notification"]["exists"] is False
+    assert "notification" not in data["shared"]
     assert str(data["shared"]["last_run"]["path"]).endswith("last_run.json")
     assert str(data["shared"]["compatibility_notification"]["path"]).endswith("symbols_notification.txt")
     assert "openclaw_profile" not in data

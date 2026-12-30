@@ -38,7 +38,6 @@ from src.application.bot.control.command_parser import parse_bot_control_command
 from src.application.bot.control.contracts import BotInboundRequest
 from src.application.bot.control.diagnostics import check_bot_llm
 from src.application.bot.control.inbound_service import handle_bot_request
-from src.application.bot.control.model_operations import handle_model_operation
 from src.application.bot.control.operation_signature import hash_operation_payload
 from src.application.bot.control.operation_store import InboundOperationStore
 from src.application.bot.host_schema import (
@@ -285,9 +284,7 @@ setup_out = run_setup_check(repo_root=Path({str(root)!r}), markets=["us"], inclu
 readiness = service_upgrade._runtime_readiness(release_dir=Path({str(release)!r}))
 llm_diag = check_bot_llm(repo_root=Path({str(root)!r}), config_path=Path(bot_cfg), live=True)
 
-facade_res = channel_facade.run_channel_request(
-    user_message="hi", config_key="us", channel="feishu", sender_id="ou_1", conversation_id="feishu:oc_1:ou_1",
-)
+facade_has_legacy_entry = hasattr(channel_facade, "run_channel_request")
 import argparse
 cli_res = bot_ops.handle_bot_command(
     argparse.Namespace(bot_command="run", message="hi", audit_db=audit_db, include_events=False)
@@ -310,8 +307,9 @@ print(json.dumps({{
         and "src.application.bot.runtime" not in [part.strip().removeprefix("import ").strip() for part in service_upgrade._DETERMINISTIC_BOT_SMOKE_IMPORT.split(";")]
     ),
     "llm_diag_summary": llm_diag["summary"],
-    "facade_err": (facade_res.error or {{}}).get("code"),
-    "cli_err": (cli_res.get("error") or {{}}).get("code") if isinstance(cli_res, dict) else None,
+    "facade_has_legacy_entry": facade_has_legacy_entry,
+    "cli_ok": cli_res.get("ok") if isinstance(cli_res, dict) else None,
+    "cli_status": cli_res.get("status") if isinstance(cli_res, dict) else None,
     "loaded_blocked": sorted(m for m in sys.modules if m in BLOCKED),
 }}, ensure_ascii=False))
 """,
@@ -331,8 +329,9 @@ print(json.dumps({{
     assert result["llm_diag_summary"]["legacy_diagnostic"] is True
     assert result["llm_diag_summary"]["live_disabled"] is True
     assert result["llm_diag_summary"]["live_checked"] is False
-    assert result["facade_err"] == "LEGACY_MODEL_PATH_DISABLED"
-    assert result["cli_err"] == "LEGACY_MODEL_PATH_DISABLED"
+    assert result["facade_has_legacy_entry"] is False
+    assert result["cli_ok"] is False
+    assert result["cli_status"] == "failed"
     assert result["loaded_blocked"] == []
 
 
@@ -392,15 +391,8 @@ def test_t02_cutoff_and_model_retirement_preserve_deterministic_controls(
     assert pending["ok"] is True
     assert op_store.get("hist_model_1")["status"] == "previewed"
 
-    # Direct handle_model_operation fails closed.
-    with pytest.raises(AgentToolError) as exc_info:
-        handle_model_operation(
-            type("Cmd", (), {"intent_name": "model_confirm", "arguments": {"operation_id": "hist_model_1"}})(),
-            _private_req("/confirm model", "m_direct", audit_db=audit_db),
-            command_id="c_direct",
-            store=op_store,
-        )
-    assert exc_info.value.code == "UNSUPPORTED_OPERATION"
+    # Retired model_operations module has been removed.
+    assert importlib.util.find_spec("src.application.bot.control.model_operations") is None
 
     # Unknown private free-form returns exact Q3 help; group & unknown stay silent.
     priv = handle_bot_request(
@@ -2041,13 +2033,10 @@ def test_r1_16_cli_help_and_diagnostics_reflect_disabled_legacy_entries(
     sub = parser.add_subparsers(dest="cmd", required=True)
     bot_parser = bot_ops.add_bot_commands(sub)
     bot_help = bot_parser.format_help()
-    assert "[retired]" in bot_help
+    assert "[retired]" not in bot_help
     sub_actions = next(a for a in bot_parser._actions if isinstance(a, argparse._SubParsersAction))
-    run_help = sub_actions.choices["run"].format_help()
-    eval_help = sub_actions.choices["eval"].format_help()
-    assert "sends model-visible" not in run_help
-    assert "sends fixture facts to provider" not in eval_help
-    assert "disabled" in run_help and "disabled" in eval_help
+    assert "run" not in sub_actions.choices
+    assert "eval" not in sub_actions.choices
 
     bot_cfg = tmp_path / "config.bot.json"
     bot_cfg.write_text(json.dumps({"bot": {"enabled": True}}), encoding="utf-8")

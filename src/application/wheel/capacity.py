@@ -377,7 +377,7 @@ def load_shared_cash_capacity_fact(
             repo, config=config, account=account_value, broker=broker, as_of_ms=as_of_ms,
             runtime_root=runtime_root, fx_snapshot=fx_snapshot,
         )
-        repo_candidate = getattr(repo, "primary_repo", repo)
+        repo_candidate = repo
         repo_db_path = getattr(repo_candidate, "db_path", None) or getattr(repo_candidate, "path", None)
         return build_shared_cash_capacity_fact(
             account=account_value,

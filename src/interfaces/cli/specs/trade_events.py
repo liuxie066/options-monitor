@@ -148,7 +148,6 @@ def get_spec() -> CommandGroupSpec:
                     ParamSpec("end_date", ("--end-date",), required=True, help="YYYY-MM-DD"),
                     ParamSpec("format", ("--format",), enum=("text", "json"), default="json"),
                     *_write_flags(high_risk=True),
-                    ParamSpec("confirm_write", ("--confirm-write",), "boolean", dest="confirm", action="store_true", help=argparse.SUPPRESS, hidden=True),
                 ),
             ),
             ActionSpec(

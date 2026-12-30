@@ -158,11 +158,8 @@ def _append_evidence_ref(value: Any, evidence_ref: str) -> Any:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     ap = argparse.ArgumentParser(description="Auto trade intake via OpenD deal push")
-    ap.add_argument("action", nargs="?", default="listen", choices=["listen", "attribution-migrate"])
-    ap.add_argument("--effective-from-ms", type=int)
+    ap.add_argument("action", nargs="?", default="listen", choices=["listen"])
     ap.add_argument("--actor")
-    ap.add_argument("--manifest")
-    ap.add_argument("--backup-path")
     ap.add_argument("--writers-stopped", action="store_true")
     ap.add_argument("--config", required=True)
     ap.add_argument("--data-config", default=None)
@@ -343,7 +340,7 @@ def _readback_trade_receipt_result(*, repo: Any, deal: Any,
             raise ValueError("execution identity unavailable for readback")
         if getattr(deal, "asset_type", None) != "option":
             raise ValueError("non-option execution requires its existing ledger owner readback")
-        path = getattr(getattr(repo, "primary_repo", repo), "db_path", None)
+        path = getattr(repo, "db_path", None)
         if not isinstance(path, (str, Path)):
             raise ValueError("ledger readback path unavailable")
         evidence = open_trade_reconciliation_evidence_repo(path).read_trade_receipt_evidence()
@@ -1097,20 +1094,6 @@ def main(argv: list[str] | None = None) -> int:
         cfg_path = (base / cfg_path).resolve()
     cfg = load_config(base=base, config_path=cfg_path, is_scheduled=False, log=_log)
     cfg["config_source_path"] = str(cfg_path.resolve())
-    if args.action != "listen":
-        from src.application.trades.attribution import run_attribution_admin
-        try:
-            result = run_attribution_admin(args, config=cfg, config_path=cfg_path, runtime_root=runtime_root)
-        except (ValueError, OSError, RuntimeError) as exc:
-            print(json.dumps({"ok": False, "error": str(exc)}, ensure_ascii=False))
-            return 2
-        print(json.dumps({"ok": True, "result": result}, ensure_ascii=False))
-        return 0
-    if any((args.effective_from_ms is not None, args.manifest, args.backup_path)) or (
-        not args.recover_skipped and (args.actor or args.writers_stopped)
-    ):
-        print("attribution administration flags require attribution-migrate")
-        return 2
     intake_cfg = resolve_trade_intake_config(
         cfg,
         mode_override=args.mode,
@@ -1478,7 +1461,7 @@ def main(argv: list[str] | None = None) -> int:
                     latest = _skipped_recovery_snapshot(
                         inbox_path=saved_inbox_path, inbox_id=args.inbox_id,
                         state_path=manual_state_path,
-                        ledger_path=Path(getattr(getattr(repo, "primary_repo", repo), "db_path")),
+                        ledger_path=Path(getattr(repo, "db_path")),
                         account_mapping=manual_account_mapping,
                     )
                     if latest["recovery_hash"] != args.expected_recovery_hash:

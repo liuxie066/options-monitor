@@ -69,7 +69,7 @@ def _decode_trade_rows(rows: Sequence[dict[str, Any] | TradeEvent]) -> list[Trad
 
 def preload_fee_selection(repo: Any) -> dict[str, Any]:
     """Share decoded history only within one recovery or selection pass."""
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     return {
         "preloaded_trade_rows": _decode_trade_rows(candidate.list_trade_events()),
         "preloaded_stock_rows": list(candidate.list_assigned_stock_events()),
@@ -386,7 +386,7 @@ def _select_candidates(
     preloaded_trade_rows: Sequence[dict[str, Any] | TradeEvent] | None = None,
     preloaded_stock_rows: Sequence[dict[str, Any]] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     events = _decode_trade_rows(
         preloaded_trade_rows if preloaded_trade_rows is not None else candidate.list_trade_events()
     )

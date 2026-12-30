@@ -2,7 +2,6 @@
 
 The default source is a committed successful scan under ``output_runs``.
 An explicit JSON ``--prices-file`` remains available for tests/manual snapshots.
-The legacy brief reader is retained as a public helper, not a default fallback.
 
 A missing price is never treated as zero.  Consumers must render it as
 unavailable and keep the boundary rows visible.
@@ -28,7 +27,6 @@ from src.application.required_data_snapshot import (
 )
 
 
-RUNTIME_BRIEF_SOURCE = "runtime_daily_brief"
 PRICES_FILE_SOURCE = "prices_file"
 
 
@@ -325,70 +323,6 @@ def _scan_csv_price(content: bytes, now: datetime) -> tuple[float, datetime]:
     return quotes.pop()
 
 
-def load_runtime_brief_prices(
-    runtime_root: str | Path,
-    *,
-    markets: Iterable[str] = ("HK", "US"),
-) -> PriceSnapshot:
-    root = Path(runtime_root).expanduser().resolve()
-    observations: dict[str, PriceObservation] = {}
-    observed_at_by_symbol: dict[str, datetime] = {}
-    newest_overall: datetime | None = None
-    accounts_root = root / "output_accounts"
-    if not accounts_root.is_dir():
-        return PriceSnapshot(observations={}, source=RUNTIME_BRIEF_SOURCE)
-    for market in markets:
-        market_norm = str(market or "").strip().upper()
-        if not market_norm:
-            continue
-        for path in sorted(accounts_root.glob(f"*/state/daily_decision_brief.{market_norm}.current.json")):
-            try:
-                payload = json.loads(path.read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                continue
-            if not isinstance(payload, dict):
-                continue
-            generated = _parse_iso(payload.get("generated_at_utc")) or _file_mtime(path)
-            if generated is None:
-                continue
-            newest_overall = generated if newest_overall is None or generated > newest_overall else newest_overall
-            for item in payload.get("candidate_index") or []:
-                if not isinstance(item, dict):
-                    continue
-                representative = item.get("representative") if isinstance(item.get("representative"), dict) else {}
-                metrics = representative.get("metrics") if isinstance(representative.get("metrics"), dict) else {}
-                event_risk = representative.get("event_risk") if isinstance(representative.get("event_risk"), dict) else {}
-                symbol = str(metrics.get("symbol") or event_risk.get("symbol") or "").strip()
-                price = _finite_positive(metrics.get("spot"))
-                if not symbol or price is None:
-                    continue
-                try:
-                    key = canonical_symbol(symbol)
-                except Exception:
-                    continue
-                previous = observed_at_by_symbol.get(key)
-                if previous is not None and generated <= previous:
-                    continue
-                observed_at_by_symbol[key] = generated
-                observations[key] = PriceObservation(
-                    symbol=key,
-                    price=price,
-                    source=RUNTIME_BRIEF_SOURCE,
-                    observed_at_utc=generated.isoformat(timespec="seconds").replace("+00:00", "Z"),
-                    source_path=str(path.resolve()),
-                )
-    observed_at = (
-        newest_overall.isoformat(timespec="seconds").replace("+00:00", "Z")
-        if newest_overall is not None
-        else None
-    )
-    return PriceSnapshot(
-        observations=observations,
-        source=RUNTIME_BRIEF_SOURCE,
-        observed_at_utc=observed_at,
-    )
-
-
 def _finite_positive(value: Any) -> float | None:
     if value is None or isinstance(value, bool):
         return None
@@ -428,10 +362,8 @@ def _file_mtime(path: Path) -> datetime | None:
 
 __all__ = [
     "PRICES_FILE_SOURCE",
-    "RUNTIME_BRIEF_SOURCE",
     "PriceObservation",
     "PriceSnapshot",
     "load_prices_file",
-    "load_runtime_brief_prices",
     "resolve_price_snapshot",
 ]

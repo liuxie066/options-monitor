@@ -136,7 +136,7 @@ def decision_state_snapshot(
         str(source_observed_at) if source_observed_at is not None else None
     )
     observed_at = observed_at_override or datetime.now(timezone.utc).isoformat()
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     read_rows = getattr(candidate, "read_decision_state_rows", None)
     if not callable(read_rows):
         return _unavailable_snapshot(
@@ -194,7 +194,7 @@ def _read_account_trade_source_constraints(
     from src.application.trades.source_constraints import read_account_trade_source_constraints
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     ledger_path = getattr(candidate, "db_path", None)
     if ledger_path is None:
         raise ValueError("trade source Inbox requires a ledger path")
@@ -475,7 +475,7 @@ def read_decision_state_rows_many(
 ) -> dict[str, dict[str, Any]]:
     """Expose the repository's one-transaction multi-account read."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     read_rows = getattr(candidate, "read_decision_state_rows_many", None)
     if not callable(read_rows):
         raise TypeError("coherent multi-account ledger snapshot is unavailable")

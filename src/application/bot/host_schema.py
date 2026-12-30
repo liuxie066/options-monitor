@@ -403,28 +403,6 @@ def ensure_host_schema(conn: sqlite3.Connection) -> None:
         )
 
 
-def ensure_memory_schema(conn: sqlite3.Connection) -> None:
-    """Legacy Bot memory tables, initialized only when legacy BotMemoryStore is used."""
-    conn.executescript(
-        """
-        CREATE TABLE IF NOT EXISTS bot_memory (
-            id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, account_scope TEXT,
-            kind TEXT NOT NULL, content TEXT NOT NULL, source_refs_json TEXT NOT NULL,
-            superseded_source_refs_json TEXT NOT NULL DEFAULT '[]', source_time TEXT NOT NULL,
-            revision INTEGER NOT NULL, state TEXT NOT NULL, updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS bot_memory_scope ON bot_memory(owner_scope, state, account_scope, kind, updated_at);
-        CREATE TABLE IF NOT EXISTS bot_memory_jobs (
-            run_id TEXT PRIMARY KEY, owner_scope TEXT NOT NULL, source_refs_json TEXT NOT NULL,
-            memory_epoch INTEGER NOT NULL, lease_id TEXT, lease_until REAL,
-            attempt INTEGER NOT NULL DEFAULT 0, state TEXT NOT NULL DEFAULT 'pending',
-            cost_json TEXT NOT NULL DEFAULT '{}', last_error TEXT, updated_at TEXT NOT NULL
-        );
-        CREATE INDEX IF NOT EXISTS bot_memory_jobs_pending ON bot_memory_jobs(state, updated_at);
-        """
-    )
-
-
 __all__ = [
     "REPLY_PAYLOAD_CLEANUP_CONDITION",
     "UNKNOWN_DELIVERY_TTL_SECONDS",
@@ -433,7 +411,6 @@ __all__ = [
     "compute_unknown_delivery_expiry",
     "effective_reply_payload_expiry",
     "ensure_host_schema",
-    "ensure_memory_schema",
     "has_expired_reply_payloads",
     "is_valid_payload_sha256",
     "scrub_terminal_replies",

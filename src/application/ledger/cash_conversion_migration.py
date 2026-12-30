@@ -190,7 +190,7 @@ def _migrate_cash_conversions(
         "end_ms": int(end_ms) if end_ms is not None else None,
     }
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if not isinstance(candidate, SQLiteOptionPositionsRepository):
         raise TypeError("cash conversion backfill requires the canonical SQLite ledger")
 

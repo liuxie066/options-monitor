@@ -117,7 +117,6 @@ def _scope_projection(
     row: Mapping[str, Any],
     *,
     require_wheel_direction: bool = False,
-    adapt_legacy_wheel: bool = False,
 ) -> dict[str, str]:
     projected = {
         "market": required_text(row.get("market"), "scope market").upper(),
@@ -131,8 +130,6 @@ def _scope_projection(
     }
     direction = str(row.get("direction") or "").strip().lower()
     if projected["strategy_family"] == "wheel":
-        if not direction and adapt_legacy_wheel:
-            direction = "call"
         if direction:
             if direction not in {"call", "put"}:
                 raise CandidateSnapshotManifestError("candidate Wheel direction is invalid")
@@ -148,14 +145,12 @@ def _expected_scopes(
     index: Mapping[str, Any],
     *,
     require_wheel_direction: bool = False,
-    adapt_legacy_wheel: bool = False,
 ) -> list[dict[str, str]]:
     return sorted(
         (
             _scope_projection(
                 row,
                 require_wheel_direction=require_wheel_direction,
-                adapt_legacy_wheel=adapt_legacy_wheel,
             )
             for row in index.get("items") or []
         ),

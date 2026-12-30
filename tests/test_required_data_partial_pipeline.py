@@ -117,16 +117,6 @@ def test_partial_receipt_seals_without_rewriting_or_fabricating_rows(tmp_path: P
     assert finalized["evidence"]["required_data_coverage"] == coverage
 
 
-def test_runtime_snapshot_reader_preserves_partial_required_data_manifest(tmp_path: Path) -> None:
-    from src.application.runtime_portfolio_snapshot import _validate_required_data_reference
-
-    _root, _path, manifest, _batch, _finalized = sealed_partial(tmp_path)
-    _validate_required_data_reference(
-        manifest, binding={"content_sha256": manifest["content_sha256"]},
-        expected_run_id="run-partial",
-    )
-
-
 def test_all_incomplete_dates_publish_partial_receipt_for_observed_ranges(tmp_path: Path) -> None:
     # Real observations now permit a partial receipt without a complete date;
     # this deliberately replaces whole-date exclusion, not the completeness gate.

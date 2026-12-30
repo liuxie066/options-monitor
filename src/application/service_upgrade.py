@@ -706,7 +706,7 @@ def _version_check_for_upgrade(
     if _is_runtime_bundle(repo_root):
         try:
             manifest = runtime_bundle.load_manifest(
-                repo_root, expected_platform=runtime_bundle.current_platform(), allow_legacy_bundle=True,
+                repo_root, expected_platform=runtime_bundle.current_platform(),
             )
             if target_version:
                 release = runtime_bundle.resolve_release(_tag_text(target_version), repository=manifest["repository"])
@@ -840,12 +840,12 @@ def _materialize_release_from_git_cache(
 
 def _materialize_runtime_bundle(*, current_dir: Path, tag: str, target_dir: Path) -> dict[str, Any]:
     manifest = runtime_bundle.load_manifest(
-        current_dir, expected_platform=runtime_bundle.current_platform(), allow_legacy_bundle=True,
+        current_dir, expected_platform=runtime_bundle.current_platform(),
     )
     if target_dir.exists():
         runtime_bundle.load_manifest(
             target_dir, expected_tag=tag, expected_platform=manifest["platform"],
-            verify_files=True, allow_legacy_bundle=False,
+            verify_files=True,
         )
         return {"method": "reuse_existing_runtime_bundle", "target_dir": str(target_dir), "tag": tag}
     release = runtime_bundle.resolve_release(tag, repository=manifest["repository"])
@@ -1134,21 +1134,9 @@ def _feishu_ws_check_command(*, profile: dict[str, Any], repo_root: Path) -> lis
     env_file = str(profile.get("env_file") or "").strip()
     if env_file:
         command.extend(["--env-file", str(Path(env_file).expanduser())])
-    credential_env_file = _feishu_agent_credential_env_file(profile)
-    if credential_env_file:
-        command.extend(["--credential-env-file", credential_env_file])
     if _feishu_ws_check_needs_sudo_for_env_file(profile):
         return ["sudo", "-n", *command]
     return command
-
-
-def _feishu_agent_credential_env_file(profile: dict[str, Any]) -> str:
-    raw = profile.get("feishu_agent_credential")
-    credential = raw if isinstance(raw, dict) else {}
-    if not bool(credential.get("enabled")):
-        return ""
-    value = str(credential.get("runtime_env_file") or "").strip()
-    return str(Path(value).expanduser()) if value else ""
 
 
 def _wechat_clawbot_check_command(*, profile: dict[str, Any], repo_root: Path) -> list[str]:
@@ -1184,15 +1172,11 @@ def _wechat_clawbot_check_command(*, profile: dict[str, Any], repo_root: Path) -
 def _feishu_ws_check_needs_sudo_for_env_file(profile: dict[str, Any]) -> bool:
     if _is_root_process():
         return False
-    env_files = [str(profile.get("env_file") or "").strip()]
-    credential_env_file = _feishu_agent_credential_env_file(profile)
-    if credential_env_file:
-        env_files.append(credential_env_file)
-    paths = [Path(value).expanduser() for value in env_files if value]
-    if not paths:
+    env_file = str(profile.get("env_file") or "").strip()
+    if not env_file:
         return False
     try:
-        return any(not os.access(str(path), os.R_OK) for path in paths)
+        return not os.access(str(Path(env_file).expanduser()), os.R_OK)
     except OSError:
         return True
 
@@ -1256,11 +1240,9 @@ def _service_health_remediation(
     elif any(item.get("check") == "feishu-ws-check" for item in failed_checks):
         env_file = str((profile or {}).get("env_file") or "").strip()
         if env_file:
-            command = f"manual_check: sudo -n ./om inbound feishu-ws --check --env-file {shlex.quote(env_file)}"
-            credential_env_file = _feishu_agent_credential_env_file(profile or {})
-            if credential_env_file:
-                command += f" --credential-env-file {shlex.quote(credential_env_file)}"
-            remediation.append(command)
+            remediation.append(
+                f"manual_check: sudo -n ./om inbound feishu-ws --check --env-file {shlex.quote(env_file)}"
+            )
         else:
             remediation.append("manual_check: source the env file, then run ./om inbound feishu-ws --check")
     if any(item.get("check") == "wechat-clawbot-check" for item in failed_checks):
@@ -2446,9 +2428,9 @@ def _is_runtime_bundle(root: Path) -> bool:
     return (root / "om.runtime.json").exists() or (root / "runtime").exists()
 
 
-def _release_python(target_dir: Path, *, allow_legacy_bundle: bool = True) -> Path:
+def _release_python(target_dir: Path) -> Path:
     if _is_runtime_bundle(target_dir):
-        manifest = runtime_bundle.load_manifest(target_dir, allow_legacy_bundle=allow_legacy_bundle)
+        manifest = runtime_bundle.load_manifest(target_dir)
         return target_dir / manifest["python"]["executable"]
     return target_dir / ".venv" / "bin" / "python"
 
@@ -2715,17 +2697,9 @@ def _installed_optional_packages(
 def _message_package_selection(
     *, previous_dir: Path, runtime_root: Path, run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> tuple[bool, bool]:
+    del runtime_root
     plugin_aware = (previous_dir / "src/application/channels/plugins.py").is_file()
-    legacy = [
-        not plugin_aware and not (previous_dir / f"plugins/{package}/pyproject.toml").is_file()
-        and (previous_dir / implementation).is_file()
-        for package, implementation in (
-            ("feishu-channel", "src/infrastructure/feishu_bot.py"),
-            ("wechat-channel", "src/application/channels/wechat_clawbot/ilink_client.py"),
-        )
-    ]
-    # Releases predating channel implementations carry no channel selection to migrate.
-    if not plugin_aware and not any(legacy) and not any(
+    if not plugin_aware and not any(
         (previous_dir / f"plugins/{package}/pyproject.toml").is_file()
         for package in ("feishu-channel", "wechat-channel")
     ):
@@ -2752,83 +2726,8 @@ def _message_package_selection(
         raise RuntimeError("could not determine installed message packages in current runtime") from exc
     if not isinstance(installed, list) or len(installed) != 2 or any(type(item) is not bool for item in installed):
         raise RuntimeError("current runtime message package probe did not return two booleans")
-    if any(legacy):
-        enabled = _legacy_message_channels_enabled(runtime_root=runtime_root)
-        installed = [present or (builtin and active) for present, builtin, active in zip(installed, legacy, enabled)]
     return (installed[0] or read_source_plugin(previous_dir, "feishu") is not None,
             installed[1] or read_source_plugin(previous_dir, "wechat") is not None)
-
-
-def _legacy_message_channels_enabled(*, runtime_root: Path) -> tuple[bool, bool]:
-    from src.application.channels.plugins import channel_activity_enabled
-    from domain.domain.multi_tick import resolve_notification_route_from_config
-
-    profile_path = runtime_root / "service.profile.json"
-    try:
-        profile = json.loads(profile_path.read_text()) if profile_path.exists() else {}
-        if not isinstance(profile, dict):
-            raise ValueError("service profile must be an object")
-    except (OSError, ValueError) as exc:
-        raise RuntimeError(f"could not determine legacy message channels from {profile_path}") from exc
-    paths = {
-        _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
-        for market in _verify_markets(runtime_root=runtime_root, profile=profile)
-    }
-    bot = _bot_config_path_from_profile(profile=profile, runtime_root=runtime_root)
-    if bot:
-        paths.add(Path(bot).expanduser().resolve())
-    configs = []
-    for path in sorted(paths):
-        try:
-            config = json.loads(path.read_text())
-            if not isinstance(config, dict):
-                raise ValueError("runtime config must be an object")
-            configs.append(config)
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"could not determine legacy message channels from {path}") from exc
-    enabled = []
-    service_names = {
-        str(item.get("name", "") if isinstance(item, dict) else item)
-        for item in profile.get("services", [])
-    }
-    for channel, profile_key, unit in (
-        ("feishu", "feishu_ws", "feishu-ws"), ("wechat_clawbot", "wechat_clawbot", "wechat-clawbot"),
-    ):
-        section = profile.get(profile_key, {})
-        receive = isinstance(section, dict) and section.get("enabled") is True or bool(
-            service_names & {f"options-monitor-{unit}.service", f"com.options-monitor.{unit}"}
-        )
-        selected_configs = configs
-        if isinstance(section, dict) and section.get("config_key"):
-            selected_path = _runtime_config_path_for_market(
-                market=section["config_key"], runtime_root=runtime_root, profile=profile,
-            )
-            selected_configs = [json.loads(selected_path.read_text())]
-        active = receive and (not selected_configs or any(
-            channel_activity_enabled(config, channel, activity="receive") for config in selected_configs
-        ))
-        active = active or any(
-            "channels" in config and channel_activity_enabled(config, channel, activity="receive")
-            for config in configs
-        )
-        for config in configs:
-            notifications = config.get("notifications", {})
-            if not isinstance(notifications, dict):
-                raise RuntimeError("could not determine legacy message channels: notifications must be an object")
-            if "enabled" in notifications and type(notifications["enabled"]) is not bool:
-                raise RuntimeError("could not determine legacy message channels: notifications.enabled must be a boolean")
-            if not notifications.get("enabled", True):
-                continue
-            # Only a declared notification section carries legacy outbound intent.
-            if not notifications:
-                continue
-            provider = resolve_notification_route_from_config(config=config)["provider"]
-            if provider == ("feishu_app" if channel == "feishu" else "wechat_clawbot"):
-                legacy_config = {**config, "notifications": {**notifications,
-                    "enabled": notifications.get("enabled", True)}}
-                active = active or channel_activity_enabled(legacy_config, channel, activity="notify")
-        enabled.append(bool(active))
-    return enabled[0], enabled[1]
 
 
 def _validate_message_runtime(
@@ -2897,64 +2796,43 @@ def _provider_catalog_supported(release_dir: Path) -> bool:
         return True
     except (OSError, ValueError, SyntaxError, StopIteration, TypeError, AttributeError) as exc:
         raise RuntimeError(f"could not determine provider package support from {path}") from exc
-
-
 def _provider_upgrade_selection(
     *, previous_dir: Path, target_dir: Path, runtime_root: Path, managed: list[str],
     run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> tuple[list[str], tuple[str, ...]]:
-    if not _provider_catalog_supported(target_dir):
+    del runtime_root
+    if not (target_dir / "src/application/plugin_runtime.py").is_file():
         return managed, ()
-    if _provider_catalog_supported(previous_dir):
-        code = (
-            "import importlib.metadata as m,json\n"
-            "selected=[]\n"
-            f"for key,name in {[(key, PLUGINS[key]['distribution']) for key in PROVIDER_PLUGINS]!r}:\n"
-            "    try: m.distribution(name)\n"
-            "    except m.PackageNotFoundError: pass\n"
-            "    else: selected.append(key)\n"
-            "print(json.dumps(selected))\n"
-        )
-        result = _run_required([str(_release_python(previous_dir)), "-I", "-c", code],
-                               cwd=previous_dir, run_cmd=run_cmd, operations=operations, timeout=30)
-        try:
-            selected = json.loads(result["stdout"])
-            if (not isinstance(selected, list) or any(key not in PROVIDER_PLUGINS for key in selected)
-                    or len(set(selected)) != len(selected)):
-                raise ValueError("invalid provider selection")
-        except (ValueError, TypeError) as exc:
-            raise RuntimeError("could not determine installed provider packages in current runtime") from exc
-        selected.extend(key for key in PROVIDER_PLUGINS
-                        if key not in selected and read_source_plugin(previous_dir, key) is not None)
-        pip_selected = tuple(key for key in selected if key not in managed)
-        if "market-opend" not in {*managed, *pip_selected}:
-            raise RuntimeError("current runtime has no market package; use om plugins install market-opend --confirm")
-        return managed, pip_selected
-
-    from src.application.account_config import accounts_from_config, resolve_account_type
-
-    selected = {"market-opend"}
-    profile = _load_service_profile(runtime_root)
-    markets = _verify_markets(runtime_root=runtime_root, profile=profile)
-    if not markets:
-        raise RuntimeError("could not determine legacy broker selection: no effective runtime configs")
-    for market in markets:
-        path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
-        try:
-            config = json.loads(path.read_text())
-            if not isinstance(config, dict):
-                raise ValueError("runtime config must be an object")
-            for account in accounts_from_config(config):
-                selected.add("broker-" + resolve_account_type(config, account=account))
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"could not determine legacy broker selection from {path}") from exc
-    return list(dict.fromkeys([*managed, *(key for key in PROVIDER_PLUGINS if key in selected)])), ()
+    code = (
+        "import importlib.metadata as m,json\n"
+        "selected=[]\n"
+        f"for key,name in {[(key, PLUGINS[key]['distribution']) for key in PROVIDER_PLUGINS]!r}:\n"
+        "    try: m.distribution(name)\n"
+        "    except m.PackageNotFoundError: pass\n"
+        "    else: selected.append(key)\n"
+        "print(json.dumps(selected))\n"
+    )
+    result = _run_required([str(_release_python(previous_dir)), "-I", "-c", code],
+                           cwd=previous_dir, run_cmd=run_cmd, operations=operations, timeout=30)
+    try:
+        selected = json.loads(result["stdout"])
+        if (not isinstance(selected, list) or any(key not in PROVIDER_PLUGINS for key in selected)
+                or len(set(selected)) != len(selected)):
+            raise ValueError("invalid provider selection")
+    except (ValueError, TypeError) as exc:
+        raise RuntimeError("could not determine installed provider packages in current runtime") from exc
+    selected.extend(key for key in PROVIDER_PLUGINS
+                    if key not in selected and read_source_plugin(previous_dir, key) is not None)
+    pip_selected = tuple(key for key in selected if key not in managed)
+    if "market-opend" not in {*managed, *pip_selected}:
+        raise RuntimeError("current runtime has no market package; use om plugins install market-opend --confirm")
+    return managed, pip_selected
 
 
 def _validate_provider_runtime(
     *, target_dir: Path, selected: tuple[str, ...], run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> None:
-    if not _provider_catalog_supported(target_dir):
+    if not (target_dir / "src/application/plugin_runtime.py").is_file():
         return
     code = (
         "import importlib.metadata as m,json,sys,tomllib\n"
@@ -2980,7 +2858,7 @@ def _validate_provider_runtime(
 def _validate_rollback_pip_providers(
     *, target_dir: Path, managed: list[str], run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
 ) -> None:
-    if not _provider_catalog_supported(target_dir):
+    if not (target_dir / "src/application/plugin_runtime.py").is_file():
         return
     # Inspect the target environment itself; rollback never reconstructs or installs a selection.
     code = (
@@ -3097,28 +2975,6 @@ def _validate_target_managed_plugins(
         [str(_release_python(target_dir)), "-I", "-c", code, str(target_dir), json.dumps(selected)],
         cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=180,
     )
-
-
-def _legacy_pm_enabled(*, previous_dir: Path, runtime_root: Path) -> bool:
-    if ((previous_dir / "src/application/plugin_runtime.py").is_file()
-            or (previous_dir / "plugins/portfolio-management/pyproject.toml").is_file()):
-        return False
-    if not (previous_dir / "src/infrastructure/portfolio_management_client.py").is_file():
-        return False
-    from src.application.portfolio_management import portfolio_management_enabled
-
-    profile = _load_service_profile(runtime_root)
-    for market in _verify_markets(runtime_root=runtime_root, profile=profile):
-        path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
-        try:
-            config = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("runtime config must be an object")
-            if portfolio_management_enabled(config):
-                return True
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"could not determine legacy PM integration from {path}") from exc
-    return False
 
 
 def _position_advice_release_kind(release_dir: Path) -> str:
@@ -3999,35 +3855,6 @@ def _public_position_advice_migration_summary(migration: dict[str, Any] | None) 
     return {key: value for key, value in migration.items() if not key.startswith("_")}
 
 
-def _legacy_position_advice_enabled(*, previous_dir: Path, runtime_root: Path) -> bool:
-    # A plugin-aware release with no installed distribution represents removal.
-    if ((previous_dir / "src/application/plugin_runtime.py").is_file()
-            or (previous_dir / "plugins/position-advice/pyproject.toml").is_file()):
-        return False
-    if not (previous_dir / "domain/domain/close_advice.py").is_file():
-        return False
-    profile = _load_service_profile(runtime_root)
-    markets = _verify_markets(runtime_root=runtime_root, profile=profile)
-    if not markets:
-        raise RuntimeError(
-            f"could not determine legacy Position Advice integration: no effective runtime configs in {runtime_root}"
-        )
-    for market in markets:
-        path = _runtime_config_path_for_market(market=market, runtime_root=runtime_root, profile=profile)
-        try:
-            config = json.loads(path.read_text(encoding="utf-8"))
-            if not isinstance(config, dict):
-                raise ValueError("runtime config must be an object")
-            advice = config.get("close_advice", {})
-            if not isinstance(advice, dict) or type(advice.get("enabled", False)) is not bool:
-                raise ValueError("close_advice.enabled must be a boolean")
-            if advice.get("enabled", False):
-                return True
-        except (OSError, ValueError) as exc:
-            raise RuntimeError(f"could not determine legacy Position Advice integration from {path}") from exc
-    return False
-
-
 def _validate_optional_runtime(
     *, target_dir: Path, include_pm: bool, include_longbridge: bool, include_position_advice: bool = False,
     position_advice_builtin: bool | None = None,
@@ -4105,7 +3932,7 @@ def _ensure_release_runtime(
 ) -> dict[str, Any]:
     _runtime_readiness(release_dir=target_dir)
     if _is_runtime_bundle(target_dir):
-        runtime_bundle.load_manifest(target_dir, verify_files=True, allow_legacy_bundle=False)
+        runtime_bundle.load_manifest(target_dir, verify_files=True)
         selected = [name for name, enabled in (
             ("om-pm-plugin", include_pm), ("longbridge", include_longbridge),
             ("om-position-advice-plugin", include_position_advice),
@@ -4124,7 +3951,7 @@ def _ensure_release_runtime(
         result = runtime_bundle.validate_runtime(target_dir)
         if result.get("ok") is not True:
             raise RuntimePrepareError("bundled runtime validation failed", runtime_prepare=result)
-        return {**result, "installer": "runtime_bundle", "python": str(_release_python(target_dir, allow_legacy_bundle=False))}
+        return {**result, "installer": "runtime_bundle", "python": str(_release_python(target_dir))}
     cache = cache_root or default_upgrade_cache_root(target_dir)
     release_venv = target_dir / ".venv"
     release_python = _release_python(target_dir)
@@ -5269,16 +5096,12 @@ def service_upgrade(
             include_pm, include_longbridge, include_position_advice = _installed_optional_packages(
                 previous_dir=previous_dir, run_cmd=run_cmd, operations=operations,
             )
-            include_pm = "pm" not in managed_plugins and (
-                include_pm or _legacy_pm_enabled(previous_dir=previous_dir, runtime_root=runtime)
-            )
+            include_pm = "pm" not in managed_plugins and include_pm
             if target_is_builtin_pa:
                 managed_plugins = [key for key in managed_plugins if key != "position-advice"]
                 include_position_advice = False
             else:
-                include_position_advice = "position-advice" not in managed_plugins and (
-                    include_position_advice or _legacy_position_advice_enabled(previous_dir=previous_dir, runtime_root=runtime)
-                )
+                include_position_advice = "position-advice" not in managed_plugins and include_position_advice
             include_feishu, include_wechat = _message_package_selection(
                 previous_dir=previous_dir, runtime_root=runtime, run_cmd=run_cmd, operations=operations,
             )
@@ -5768,7 +5591,7 @@ def service_rollback(
         if _is_runtime_bundle(repo):
             try:
                 runtime_bundle.load_manifest(target_dir, expected_tag=_tag_text(target),
-                    expected_platform=runtime_bundle.current_platform(), verify_files=True, allow_legacy_bundle=True)
+                    expected_platform=runtime_bundle.current_platform(), verify_files=True)
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
         previous_profile = _load_service_profile(runtime)

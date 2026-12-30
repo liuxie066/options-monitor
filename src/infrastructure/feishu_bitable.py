@@ -512,72 +512,6 @@ def with_tenant_token_retry(
 
 
 # -----------------
-# Bitable operations
-# -----------------
-
-
-def bitable_search_records(tenant_token: str, app_token: str, table_id: str, page_size: int = 500, *, max_pages: int = 50) -> list[dict]:
-    base = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records/search"
-    headers = {
-        "Authorization": f"Bearer {tenant_token}",
-        "Content-Type": "application/json; charset=utf-8",
-    }
-
-    page_token = None
-    out: list[dict] = []
-    for _ in range(max_pages):
-        url = f"{base}?page_size={page_size}" + (f"&page_token={page_token}" if page_token else "")
-        try:
-            res = http_json("POST", url, payload={}, headers=headers)
-        except FeishuAuthError:
-            raise
-
-        if res.get("code") != 0:
-            raise FeishuPermanentError(f"bitable search records failed: {res}", code=res.get("code"), response=res)
-
-        data = res.get("data", {}) or {}
-        items = data.get("items")
-        if not isinstance(items, list):
-            raise FeishuPermanentError("bitable search pagination incomplete: missing items")
-        out.extend(items)
-        if data.get("has_more") is False:
-            return out
-        if data.get("has_more") is not True:
-            raise FeishuPermanentError("bitable search pagination incomplete: missing has_more")
-        page_token = data.get("page_token")
-        if not page_token:
-            raise FeishuPermanentError("bitable search pagination incomplete: missing page token")
-
-    raise FeishuPermanentError("bitable search pagination incomplete: page limit reached")
-
-
-def bitable_list_records(tenant_token: str, app_token: str, table_id: str, page_size: int = 500, *, max_pages: int = 50) -> list[dict]:
-    base = f"https://open.feishu.cn/open-apis/bitable/v1/apps/{app_token}/tables/{table_id}/records"
-    headers = {"Authorization": f"Bearer {tenant_token}"}
-    out: list[dict] = []
-    page_token = None
-    for _ in range(max_pages):
-        url = f"{base}?page_size={page_size}" + (f"&page_token={page_token}" if page_token else "")
-        res = http_json("GET", url, None, headers=headers)
-        if res.get("code") != 0:
-            raise FeishuPermanentError(f"bitable list records failed: {res}", code=res.get("code"), response=res)
-
-        data = res.get("data", {}) or {}
-        items = data.get("items")
-        if not isinstance(items, list):
-            raise FeishuPermanentError("bitable list pagination incomplete: missing items")
-        out.extend(items)
-        if data.get("has_more") is False:
-            return out
-        if data.get("has_more") is not True:
-            raise FeishuPermanentError("bitable list pagination incomplete: missing has_more")
-        page_token = data.get("page_token")
-        if not page_token:
-            raise FeishuPermanentError("bitable list pagination incomplete: missing page token")
-
-    raise FeishuPermanentError("bitable list pagination incomplete: page limit reached")
-
-
 # -----------------
 # Small utilities (dedup)
 # -----------------
@@ -603,15 +537,3 @@ def parse_note_kv(note: str, key: str) -> str:
         if part.startswith(key + "="):
             return part.split("=", 1)[1].strip()
     return ""
-
-
-def merge_note(note: str | None, kv: dict[str, str]) -> str:
-    base = (note or "").strip()
-    parts = []
-    if base:
-        parts.append(base)
-    for k, v in kv.items():
-        if v is None or v == "":
-            continue
-        parts.append(f"{k}={v}")
-    return ";".join(parts)

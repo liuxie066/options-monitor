@@ -446,7 +446,6 @@ def test_repository_config_and_guards_live_under_ledger_repository() -> None:
     repository_text = _ledger_text("repository.py", "repository_common.py")
     moved_defs = (
         "class SQLiteOptionPositionsRepository",
-        "def option_positions_bootstrap_from_feishu_enabled(",
         "def resolve_option_positions_sqlite_path(",
         "def require_option_positions_read_repo(",
         "def require_option_positions_event_write_repo(",
@@ -458,10 +457,6 @@ def test_repository_config_and_guards_live_under_ledger_repository() -> None:
 def test_bootstrap_flow_lives_under_ledger_bootstrap() -> None:
     bootstrap_text = (REPO_ROOT / "src" / "application" / "ledger" / "bootstrap.py").read_text(encoding="utf-8")
     moved_defs = (
-        "def _normalize_bootstrap_records(",
-        "def _bootstrap_trade_events(",
-        "def materialize_bootstrap_events(",
-        "def apply_bootstrap_snapshot(",
         "def load_option_positions_repo(",
     )
     assert [item for item in moved_defs if item not in bootstrap_text] == []

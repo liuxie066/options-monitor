@@ -47,7 +47,7 @@ def resolve_trade_intake_config(
     )
     if "combo_reconciliation" in ti:
         raise ValueError(
-            "trade_intake.combo_reconciliation has been retired; run om config migrate-switches"
+            "trade_intake.combo_reconciliation has been retired; remove it explicitly from config.yaml"
         )
     account_mapping = resolve_futu_account_mapping(src)
     futu_lookup_account_ids = resolve_futu_lookup_account_ids(src, account_mapping=account_mapping)
@@ -288,7 +288,7 @@ def resolve_trade_intake_sources(
     raw_trade_intake = src.get("trade_intake")
     if isinstance(raw_trade_intake, dict) and "combo_reconciliation" in raw_trade_intake:
         raise ValueError(
-            "trade_intake.combo_reconciliation has been retired; run om config migrate-switches"
+            "trade_intake.combo_reconciliation has been retired; remove it explicitly from config.yaml"
         )
 
     account_sources: list[dict[str, Any]] = []

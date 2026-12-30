@@ -632,7 +632,7 @@ def _finish_lifecycle_attempt_cleanup(
     cleanup_hash = result.pop("_cleanup_receipt_sha256", None)
     if cleanup_hash is None:
         return result
-    sqlite_repo = getattr(repo, "primary_repo", repo)
+    sqlite_repo = repo
     try:
         sqlite_repo.delete_unreferenced_trade_lifecycle_receipt_blob(
             cleanup_hash

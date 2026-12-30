@@ -113,44 +113,6 @@ unit 停止后清理。值不进入 argv、stdout、stderr 或服务环境变量
 私有、只读 credential mount：当多个服务共用同一 Unix 用户时，同 UID 进程之间不具备强文件隔离。
 但它仍保持持久层加密、逐 unit 最小映射、tmpfs 明文生命周期以及不使用 secret env。
 
-旧 `--include-feishu-agent-credential` 会生成共享 Feishu env materializer，仅为存量迁移保留；
-它与 `--include-secret-credentials` 不能同时启用。
-
-### 存量 Linux 服务迁移
-
-先升级到包含目标交付模式的已发布版本，再从当前 release 使用稳定 repo 链接执行 dry-run。
-受限 Incus/LXC 使用：
-
-```bash
-./om service credentials-migrate \
-  --repo-root /opt/options-monitor/current \
-  --runtime-root /var/lib/options-monitor \
-  --secret-credential-delivery runtime-files
-```
-
-输出会列出固定 credential ID、将重启的长运行消费者、不会被主动触发的 oneshot 消费者以及
-目标 drift，但不解密、不写 profile、不重启服务。如果存在与凭据迁移无关的 service drift，命令会先阻断。
-
-确认 dry-run 后再显式执行：
-
-```bash
-./om service credentials-migrate \
-  --repo-root /opt/options-monitor/current \
-  --runtime-root /var/lib/options-monitor \
-  --secret-credential-delivery runtime-files \
-  --confirm --yes
-```
-
-确认模式会在任何 service/profile 写入前，把每个固定加密凭据解密到 `/dev/null` 做失败闭合验证；
-stdout/stderr 均不接收明文。随后备份 `service.profile.json`、安装新 helper/drop-in、移除兼容 drop-in，
-仅重启迁移前处于 active 的长运行凭据消费者。任一重启失败时尝试恢复旧 profile/unit 并重启原 active 集合。
-只有新路径重启和回读 drift 都成功后，才删除旧 helper 和 tmpfs 共享 secret env 文件。
-加密 store 本身不会被修改或删除。
-
-oneshot/timer 服务不会被迁移命令主动运行，以避免触发通知、账本或其他业务写入；它们在下一次自然调度时使用新路径。
-该命令只负责从存量共享 secret env 迁移到所选安全模式；如果 profile 已启用一种安全的逐 unit
-delivery，再请求切换到另一种会明确阻断，避免在没有专用旧 runtime 清理合同时遗留明文。
-
 ## env 兼容与风险
 
 环境变量比把密钥写进仓库安全，但不是秘密存储：它们会继承给子进程，可能进入进程诊断、

@@ -14,13 +14,12 @@ from src.application.inbound.feishu_ws import build_feishu_ws_settings
 ACL_KEYS = ("OM_FEISHU_BOT_ALLOWED_OPEN_IDS", "OM_FEISHU_BOT_USER_OPEN_ID")
 
 
-def _settings(tmp_path, *, environ, env_file=None, credential_env_file=None):
+def _settings(tmp_path, *, environ, env_file=None):
     bot_config = tmp_path / "bot.json"
     bot_config.write_text('{"bot":{"enabled":true}}', encoding="utf-8")
     return build_feishu_ws_settings(
         environ=environ,
         env_file=env_file,
-        credential_env_file=credential_env_file,
         bot_config_path=str(bot_config),
         metadata_only=True,
     )
@@ -117,86 +116,16 @@ def test_file_acl_refreshes_readable_values_and_removal(tmp_path, acl_key):
 
 
 @pytest.mark.parametrize("acl_key", ACL_KEYS)
-@pytest.mark.parametrize("with_credentials", [False, True])
 def test_file_acl_read_failure_does_not_fall_back_to_process(
-    tmp_path, monkeypatch, acl_key, with_credentials,
+    tmp_path, monkeypatch, acl_key,
 ):
     env_file = tmp_path / "ordinary.env"
     env_file.write_text(f"{acl_key}=ou_file\n", encoding="utf-8")
-    credential_file = tmp_path / "credential.env"
-    credential_file.write_text("OM_FEISHU_BOT_APP_ID=synthetic_app\n", encoding="utf-8")
     settings = _settings(
         tmp_path, environ={acl_key: "ou_old_process"}, env_file=env_file,
-        credential_env_file=credential_file if with_credentials else None,
     )
     assert settings.current_allowed_senders() == "feishu:ou_file"
     attempts = _deny_reads(monkeypatch, env_file)
     with pytest.raises(ReplyAuthorizationError, match="sender authorization source unavailable"):
         settings.current_allowed_senders()
     assert attempts == [env_file]
-
-
-@pytest.mark.parametrize("credential_has_acl", [False, True])
-def test_credential_overlay_does_not_bind_unreadable_ordinary_file(
-    tmp_path, monkeypatch, credential_has_acl,
-):
-    env_file = tmp_path / "ordinary.env"
-    env_file.write_text("OM_INBOUND_REQUIRE_ALLOWLIST=1\n", encoding="utf-8")
-    credential_file = tmp_path / "credential.env"
-    credential_file.write_text(
-        f"{ACL_KEYS[0]}=ou_credential\n" if credential_has_acl
-        else "OM_FEISHU_BOT_APP_ID=synthetic_app\n", encoding="utf-8",
-    )
-    attempts = _deny_reads(monkeypatch, env_file)
-    settings = _settings(
-        tmp_path, environ={ACL_KEYS[0]: "ou_1"}, env_file=env_file,
-        credential_env_file=credential_file,
-    )
-    attempts.clear()
-    expected = "feishu:ou_credential" if credential_has_acl else "feishu:ou_1"
-    assert settings.current_allowed_senders() == expected
-    assert attempts == []
-    credential_file.write_text(f"{ACL_KEYS[0]}=ou_rotated\n", encoding="utf-8")
-    assert settings.current_allowed_senders() == "feishu:ou_rotated"
-    if credential_has_acl:
-        credential_file.write_text("OM_FEISHU_BOT_APP_ID=synthetic_app\n", encoding="utf-8")
-        assert settings.current_allowed_senders() == ""
-    assert attempts == []
-
-
-@pytest.mark.parametrize("initially_unreadable", [False, True])
-def test_explicit_credential_read_failure_still_fails_closed(
-    tmp_path, monkeypatch, initially_unreadable,
-):
-    credential_file = tmp_path / "credential.env"
-    credential_file.write_text("OM_FEISHU_BOT_APP_ID=synthetic_app\n", encoding="utf-8")
-    if initially_unreadable:
-        attempts = _deny_reads(monkeypatch, credential_file)
-    settings = _settings(
-        tmp_path, environ={ACL_KEYS[0]: "ou_1"}, credential_env_file=credential_file,
-    )
-    if initially_unreadable:
-        attempts.clear()
-    else:
-        attempts = _deny_reads(monkeypatch, credential_file)
-    with pytest.raises(ReplyAuthorizationError, match="sender authorization source unavailable"):
-        settings.current_allowed_senders()
-    assert attempts == [credential_file]
-
-
-@pytest.mark.parametrize("implicit_pointer", [False, True])
-def test_readable_ordinary_and_credential_acl_keep_overlay_precedence(tmp_path, implicit_pointer):
-    env_file = tmp_path / "ordinary.env"
-    env_file.write_text(f"{ACL_KEYS[0]}=ou_ordinary\n", encoding="utf-8")
-    credential_file = tmp_path / "credential.env"
-    credential_file.write_text(f"{ACL_KEYS[0]}=ou_credential\n", encoding="utf-8")
-    environment = {ACL_KEYS[0]: "ou_process"}
-    if implicit_pointer:
-        environment["OM_ENV_FILE"] = str(env_file)
-    settings = _settings(
-        tmp_path, environ=environment, env_file=None if implicit_pointer else env_file,
-        credential_env_file=credential_file,
-    )
-    assert settings.current_allowed_senders() == "feishu:ou_credential"
-    credential_file.write_text(f"{ACL_KEYS[0]}=ou_new_credential\n", encoding="utf-8")
-    assert settings.current_allowed_senders() == "feishu:ou_new_credential"

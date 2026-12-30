@@ -35,7 +35,7 @@
 | 合约身份与方向归一化 | `domain/domain/ledger/identity.py`、`domain/domain/trade_contract_identity.py` |
 | 账本事件与持仓投影 | `domain/domain/ledger/events.py`、`domain/domain/ledger/lots.py`、`domain/domain/ledger/projection.py` |
 | 应用边界与只读投影 | `src/application/ledger/api.py`、`src/application/ledger/read_model.py` |
-| 旧库只读盘点/验证 | `src/application/ledger/lot_identity_migration.py` |
+| 旧库结构门禁 | `src/application/ledger/repository_core.py`（一次性迁移工具已随生产收敛退役） |
 
 历史事件兼容读与旧表结构兼容是两件事。R2 普通开库只接受最终结构，旧库不由普通开库自动修复。字段目标和实际序列化形状分别核对，不把此表视为全部验收已通过。
 
@@ -107,9 +107,9 @@ Combo / Wheel 投影 & 元数据 ── 策略层（只读投影，不重复声�
 | A5 | 订单归组不变（S2） | 一笔多成交订单 + 订单级费用 | `order_fee_sync` 仍按 `order_id` 归组摊派，结果与迁移前一致 | 跑 `tests/test_order_fee_sync.py`、`test_order_fee_settlement.py`、`test_order_fee_namespace.py` | 本地 venv | 费用归组逻辑可纯函数化 | 订单/成交/费用 fixture | 核对当前测试结果 |
 | A6 | 旧记录层退役（S4） | 投影与读模型路径 | 读模型以 `PositionLot.to_dict()` 为准，`PositionLotFields`/`OpenPositionCommand` 不再作为权威 | 读 `src/application/ledger/read_model.py`；跑 `tests/test_ledger_module_facades.py`、`test_position_projection_facade_inventory.py` | 本地 venv | 读模型字段映射回归 | 同上 | 核对当前测试结果 |
 | A7 | 跨界校验收敛（S6） | 设计文档 §10.3 的 5 家族约 37 行号引用 | ①`contracts × multiplier` 收敛为单一换算函数；<br>②`stock_settlement` 的 `expected_side` 映射 + `shares==multiplier×contracts` 不变式收敛为单一校验器；<br>③执行身份/经济冲突仲裁收敛为单一仲裁器；<br>④无 `get(a) or get(b)` 双名回退残留（兼容读集中到归一化层）；<br>⑤费用/币种仲裁收敛到费用语义层 | 读设计文档 §10.3 落点文件（`lifecycle_allocation.py`/`writer_lifecycle_support.py`/`deal_identity.py`/`trade_execution.py` 等）；grep 校验无业务层散落乘法与双名回退；跑相关回归测试 | 本地 venv | 静态收敛断言 + 回归；跨界换算需 assignment 定向用例 | 同上 | 核对当前测试结果 |
-| A8 | 列退役不产生「不可用」库（D1/D2） | 一个旧形状 store，含非空 `position_lots` | 重建后列合同闭合，无 `column_contract_open`，head 不落 `untrusted`；R2 普通开库只接受最终结构 | 生产证据目录的迁移与 required follow-up rebuild 读回；`tests/test_lot_identity_migration.py`、`tests/test_ledger_lot_identity_schema_guard.py` | 本地 venv + 生产迁移读回 | 旧形状只通过受控迁移入口 | 设计文档 §12.3 | R1 production verified; R2 local verified |
-| A9 | 重建的原子性与校验（D1/D2） | 重建中途注入失败 | 行数、读回等值、`foreign_key_check` 任一不通过则整体回滚，旧表原样保留 | 生产证据目录的校验读回；`tests/test_lot_identity_migration.py` 的失败注入与原样读回用例 | 本地 venv + 生产迁移读回 | 生产形态不可注入 | 同上 | R1 production verified; R2 local verified |
-| A10 | payload 重写可回滚（D3/D4） | 一次遍历重写全部 `position_lots.fields_json` | 重写后读模型输出等价；窗口 `.backup` 副本可逐行比对，`integrity_check=ok`，哈希与幂等读回成立 | 生产证据目录的 backup、逐行/哈希、完整性与幂等证据；`tests/test_lot_identity_migration.py` | 本地 venv + 受控窗口 | 写窗口已关闭 | §7.1 第 2 条 | R1 production verified; R2 local verified |
+| A8 | 列退役不产生「不可用」库（D1/D2） | 一个旧形状 store，含非空 `position_lots` | 重建后列合同闭合，无 `column_contract_open`，head 不落 `untrusted`；R2 普通开库只接受最终结构 | 生产证据目录的迁移与 required follow-up rebuild 读回；`tests/test_ledger_lot_identity_schema_guard.py`（原一次性迁移测试已随模块退役） | 本地 venv + 生产迁移读回 | 旧形状只通过受控迁移入口 | 设计文档 §12.3 | R1 production verified; R2 local verified |
+| A9 | 重建的原子性与校验（D1/D2） | 重建中途注入失败 | 行数、读回等值、`foreign_key_check` 任一不通过则整体回滚，旧表原样保留 | 生产证据目录的校验读回（原一次性迁移失败注入用例已随模块退役） | 本地 venv + 生产迁移读回 | 生产形态不可注入 | 同上 | R1 production verified; R2 local verified |
+| A10 | payload 重写可回滚（D3/D4） | 一次遍历重写全部 `position_lots.fields_json` | 重写后读模型输出等价；窗口 `.backup` 副本可逐行比对，`integrity_check=ok`，哈希与幂等读回成立 | 生产证据目录的 backup、逐行/哈希、完整性与幂等证据（原一次性迁移用例已随模块退役） | 本地 venv + 受控窗口 | 写窗口已关闭 | §7.1 第 2 条 | R1 production verified; R2 local verified |
 | A11 | 迁移形态与门控（全批次） | 升级与普通开库 | 数据改写仅由受控命令触发；R2 普通开库对旧/部分结构只读拒绝 | 生产证据目录；`tests/test_option_positions_cli.py`、`tests/test_ledger_lot_identity_schema_guard.py` | 本地 venv + 生产升级读回 | `apply` 只保留只读 preview，写入口禁用 | 设计文档 §9.5 M1/M5 | R1 production verified; R2 local verified |
 
 ## 7. 存量数据处理

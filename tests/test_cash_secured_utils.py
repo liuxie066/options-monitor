@@ -108,22 +108,6 @@ class TestCashSecuredUtils(unittest.TestCase):
         self.assertEqual(cny, (1200.0 * 7.2 + 1000.0 * 0.92))
         self.assertIsNone(read_cash_secured_total_cny(ctx))
 
-    def test_cash_secured_utils_only_legacy_fields(self) -> None:
-        ctx = {
-            'cash_secured_by_symbol': {'tsla': '500.5', 'AAPL': 0},
-            'cash_secured_by_symbol_cny': {'TSLA': '3600'},
-            'cash_secured_total_cny': '9999',
-        }
-
-        by_ccy = normalize_cash_secured_by_symbol_by_ccy(ctx)
-        total_by_ccy = normalize_cash_secured_total_by_ccy(ctx, by_symbol_by_ccy=by_ccy)
-
-        self.assertEqual(by_ccy, {'TSLA': {'USD': 500.5}})
-        self.assertEqual(total_by_ccy, {'USD': 500.5})
-        self.assertEqual(cash_secured_symbol_by_ccy(ctx, 'tsla', by_symbol_by_ccy=by_ccy), {'USD': 500.5})
-        self.assertEqual(cash_secured_symbol_cny(ctx, 'tsla', by_symbol_by_ccy=by_ccy), 3600.0)
-        self.assertEqual(read_cash_secured_total_cny(ctx), 9999.0)
-
     def test_cash_secured_utils_matches_hk_symbol_aliases(self) -> None:
         ctx = {
             'cash_secured_by_symbol_by_ccy': {'00700.HK': {'hkd': '1000'}},

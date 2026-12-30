@@ -1306,26 +1306,6 @@ def read_retryable_daily_decision_brief_delivery(
     return {**result, "reason": "none", "envelope": None}
 
 
-def list_pending_legacy_daily_brief_deliveries(
-    *, base: Path, account: str, market: str, market_trading_date: str,
-    now_utc: datetime | str | None = None,
-) -> list[dict[str, Any]]:
-    """Select original envelopes independently; ambiguous siblings never retry."""
-    result = read_daily_decision_brief_delivery_state(base=base, account=account, market=market)
-    if not result.get("available"):
-        if result.get("reason") == "state_invalid":
-            raise DailyDecisionBriefStateError("legacy daily brief delivery state invalid")
-        return []
-    day = result["state"]["days"].get(_normalize_market_date(market_trading_date), {})
-    envelopes = [*day.get("fixed_reports", {}).values(), *day.get("recovery_reports", {}).values()]
-    candidate = day.get("candidate_delivery")
-    if candidate and set(candidate["candidate_identities"]).issubset(day.get("pending_candidates", {})):
-        envelopes.append(candidate)
-    now = _coerce_utc_iso(now_utc)
-    return [dict(envelope) for envelope in envelopes if envelope["status"] == "pending"
-        and (envelope["delivery_kind"] != "fixed_recovery_report" or now < envelope["cutoff_utc"])]
-
-
 def classify_retryable_daily_decision_brief_payload(
     *,
     base: Path,
@@ -3544,7 +3524,6 @@ __all__ = [
     "read_latest_daily_decision_brief",
     "read_run_daily_decision_brief",
     "read_retryable_daily_decision_brief_delivery",
-    "list_pending_legacy_daily_brief_deliveries",
     "record_daily_decision_brief_candidates",
     "record_daily_decision_brief_fixed_recovery",
     "validate_daily_decision_brief_delivery_identity",

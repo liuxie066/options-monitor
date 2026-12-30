@@ -427,7 +427,7 @@ def preview_position_projection_append(
 ) -> ProjectionPreviewResult:
     """Project candidate events read-only from a trusted checkpoint when safe."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if not isinstance(candidate, SQLiteOptionPositionsRepository):
         if not callable(getattr(candidate, "list_trade_events", None)):
             raise TypeError("option_positions repo does not expose list_trade_events")
@@ -600,7 +600,7 @@ def preview_position_projection_append(
 def compare_full_and_resumed_position_projection(repo: Any) -> dict[str, Any]:
     """Compare the full oracle with the current checkpoint/tail projection read-only."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if not isinstance(candidate, SQLiteOptionPositionsRepository):
         raise TypeError("projection shadow comparison requires SQLite repository")
     conn = candidate._connect()

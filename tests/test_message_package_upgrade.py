@@ -59,12 +59,6 @@ def message_transition(transition):
     return transition
 
 
-def _legacy(previous):
-    (previous / "src/application/channels/plugins.py").unlink()
-    for package, _ in PACKAGES:
-        shutil.rmtree(previous / "plugins" / package)
-
-
 def _runtime_config(current, config, profile=None):
     runtime = current.parent / "runtime"
     runtime.mkdir(exist_ok=True)
@@ -116,98 +110,6 @@ def test_explicit_removal_does_not_restore_from_enabled_config_or_selected_cache
     assert Path(cached["shared_venv_path"]).is_dir()
 
 
-@pytest.mark.parametrize("channel,provider", [("feishu", "feishu_app"), ("wechat_clawbot", "wechat_clawbot")])
-@pytest.mark.parametrize("enabled", [False, True, None])
-def test_legacy_outbound_uses_effective_config_not_repo_decoy(message_transition, channel, provider, enabled):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    notification_config = {"provider": provider}
-    if enabled is not None:
-        notification_config["enabled"] = enabled
-    config = _runtime_config(current, {"notifications": notification_config})
-    (previous / "config.us.json").write_text(json.dumps({"notifications": {"enabled": not enabled, "provider": provider}}))
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert result["ok"], result.get("error", result)
-    package = "feishu-channel" if channel == "feishu" else "wechat-channel"
-    assert any(f"./plugins/{package}" in cmd for cmd in runner.message_installs) is (enabled is not False)
-    assert json.loads(config.read_text())["notifications"] == notification_config
-
-
-@pytest.mark.parametrize("channel,profile_key", [("feishu", "feishu_ws"), ("wechat_clawbot", "wechat_clawbot")])
-@pytest.mark.parametrize("controls,expected", [
-    (None, True), ({}, False), ({"enabled": True}, False),
-    ({"enabled": True, "receive_enabled": True}, True),
-    ({"enabled": False, "receive_enabled": True}, False),
-    ({"enabled": True, "receive_enabled": False, "notify_enabled": True}, False),
-])
-def test_legacy_inbound_profile_obeys_explicit_channel_controls(message_transition, channel, profile_key, controls, expected):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    config = {"notifications": {"enabled": False}, "feishu_app_id": "retained-not-activation"}
-    if controls is not None:
-        config["channels"] = {channel: controls}
-    _runtime_config(current, config, {profile_key: {"enabled": True, "config_key": "us"}})
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert result["ok"], result.get("error", result)
-    package = "feishu-channel" if channel == "feishu" else "wechat-channel"
-    assert any(f"./plugins/{package}" in cmd for cmd in runner.message_installs) is expected
-
-
-def test_legacy_credentials_and_retained_state_alone_never_install_messages(message_transition):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    _runtime_config(current, {"feishu": {"app_id": "retained"}, "inbound": {"wechat_clawbot": {"token": "retained"}}})
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert result["ok"], result.get("error", result)
-    assert not runner.message_installs
-
-
-@pytest.mark.parametrize("contents", [None, "not json", "[]", '{"notifications":{"enabled":"false"}}'])
-def test_unknown_legacy_effective_config_blocks_before_preparing_runtime(message_transition, contents):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    path = _runtime_config(current, {})
-    if contents is None:
-        path.unlink()
-    else:
-        path.write_text(contents)
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert not result["ok"] and "could not determine legacy message channels" in result["error"]
-    assert current.resolve() == previous and events == []
-    assert not (current.parent / "cache/venvs").exists()
-
-
-def test_legacy_service_profile_is_activation_evidence_without_credentials(message_transition):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    runtime = current.parent / "runtime"
-    runtime.mkdir()
-    (runtime / "service.profile.json").write_text(json.dumps({
-        "service_provider": "systemd", "feishu_ws": {"enabled": True},
-    }))
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert result["ok"], result.get("error", result)
-    assert any("./plugins/feishu-channel" in cmd for cmd in runner.message_installs)
-    assert not any("./plugins/wechat-channel" in cmd for cmd in runner.message_installs)
-
-
-@pytest.mark.parametrize("channel,package", [("feishu", "feishu-channel"), ("wechat_clawbot", "wechat-channel")])
-def test_legacy_explicit_receive_only_config_preserves_manually_invoked_channel(message_transition, channel, package):
-    previous, target, current, events = message_transition
-    _legacy(previous)
-    _runtime_config(current, {"channels": {channel: {"enabled": True, "receive_enabled": True}},
-                              "notifications": {"enabled": False}})
-    runner = MessageRuntime(previous)
-    result = _upgrade(message_transition, runner)
-    assert result["ok"], result.get("error", result)
-    assert any(f"./plugins/{package}" in cmd for cmd in runner.message_installs)
-
-
 @pytest.mark.parametrize("output", ["not json", "null", "[false]", '[false,"false"]', "[false,false,false]"])
 def test_invalid_message_probe_blocks_without_compensation_or_state_changes(message_transition, monkeypatch, output):
     previous, target, current, events = message_transition
@@ -251,17 +153,10 @@ def test_invalid_message_import_blocks_before_configs_services_and_switch(messag
         assert result["runtime_prepare"]["dependency_hash"] == cached["dependency_hash"]
 
 
-@pytest.mark.parametrize("legacy", [False, True])
 @pytest.mark.parametrize("feishu,wechat", [(True, False), (False, True), (True, True)])
-def test_bundle_rejects_messages_before_switch_without_silent_loss(message_transition, monkeypatch, feishu, wechat, legacy):
+def test_bundle_rejects_messages_before_switch_without_silent_loss(message_transition, monkeypatch, feishu, wechat):
     previous, target, current, events = message_transition
     path = _runtime_config(current, {"notifications": {"enabled": False}})
-    if legacy:
-        _legacy(previous)
-        profile = path.parent / "service.profile.json"
-        document = json.loads(profile.read_text())
-        document.update(feishu_ws={"enabled": feishu}, wechat_clawbot={"enabled": wechat})
-        profile.write_text(json.dumps(document))
     before = path.read_bytes()
     for release in (previous, target):
         _bundled_runtime(release)
@@ -269,7 +164,7 @@ def test_bundle_rejects_messages_before_switch_without_silent_loss(message_trans
     calls = []
     monkeypatch.setattr(runtime_bundle, "validate_runtime", lambda root: calls.append("validate"))
     monkeypatch.setattr(upgrade, "_compensate_service_transition", lambda **_: calls.append("compensate"))
-    runner = MessageRuntime(previous, feishu and not legacy, wechat and not legacy)
+    runner = MessageRuntime(previous, feishu, wechat)
 
     def bundled_runner(command, **kwargs):
         if command[0] == str(previous / runtime_bundle.PYTHON) and "om-position-advice-plugin" in command[3]:

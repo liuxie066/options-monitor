@@ -12,7 +12,7 @@ from typing import Any, Mapping
 from domain.domain.symbol_identity import symbol_market
 
 
-WHEEL_EVENT_TYPES_V1 = frozenset(
+WHEEL_EVENT_TYPES = frozenset(
     {
         "wheel_started",
         "wheel_manual_ended",
@@ -22,10 +22,6 @@ WHEEL_EVENT_TYPES_V1 = frozenset(
         "wheel_call_intent_consumed",
         "wheel_call_linkage_rejected",
         "wheel_event_voided",
-    }
-)
-WHEEL_EVENT_TYPES = WHEEL_EVENT_TYPES_V1 | frozenset(
-    {
         "wheel_branch_created",
         "wheel_branch_decided",
         "wheel_put_intent_created",
@@ -36,7 +32,6 @@ WHEEL_EVENT_TYPES = WHEEL_EVENT_TYPES_V1 | frozenset(
         "wheel_attribution_conflict_resolved",
     }
 )
-WHEEL_EVENT_SCHEMA_V1 = "wheel_event.v1"
 WHEEL_EVENT_SCHEMA_V2 = "wheel_event.v2"
 WHEEL_EVENT_SCHEMA = WHEEL_EVENT_SCHEMA_V2
 WHEEL_PROJECTION_SCHEMA = "wheel_projection.v2"

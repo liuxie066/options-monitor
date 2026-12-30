@@ -40,7 +40,6 @@ REMOVED_OPENCLAW_NOTIFICATION_CHANNELS = (
     OPENCLAW_WEIXIN_TRANSPORT_CHANNEL,
 )
 OPENCLAW_NOTIFICATION_CHANNELS = REMOVED_OPENCLAW_NOTIFICATION_CHANNELS
-OPENCLAW_TRANSPORT_CHANNEL_BY_NOTIFICATION_CHANNEL: dict[str, str] = {}
 REMOVED_OPENCLAW_NOTIFICATION_VALUES = (
     OPENCLAW_NOTIFICATION_PROVIDER,
     OPENCLAW_WEIXIN_TRANSPORT_CHANNEL,
@@ -531,17 +530,6 @@ def is_supported_notification_provider(provider: Any) -> bool:
 
 def is_supported_notification_channel(channel: Any) -> bool:
     return normalize_notification_channel(channel) in SUPPORTED_NOTIFICATION_CHANNELS
-
-
-def is_openclaw_notification_channel(channel: Any) -> bool:
-    return normalize_notification_channel(channel) in OPENCLAW_NOTIFICATION_CHANNELS
-
-
-def resolve_openclaw_transport_channel(channel: Any) -> str:
-    value = normalize_notification_channel(channel)
-    if value in OPENCLAW_NOTIFICATION_CHANNELS or value == OPENCLAW_NOTIFICATION_PROVIDER:
-        raise ValueError("OpenClaw notification routing has been removed; use provider=wechat_clawbot")
-    return str(channel or '').strip()
 
 
 def resolve_notification_route_from_config(

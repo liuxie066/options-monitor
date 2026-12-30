@@ -14,7 +14,6 @@ import pytest
 import yaml
 
 from src.application import service_upgrade as upgrade
-from src.application.config_switch_migration import migrate_yaml_switches
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -285,34 +284,12 @@ def test_stage2_blocks_unmigrated_inert_yaml_then_migrate_upgrade_verify_and_rol
     assert env["hk_live"].read_bytes() == before_hk
     assert env["bot_live"].read_bytes() == before_bot
 
-    # 2. Run om config migrate-switches preview + double-hash apply on config.yaml to clean inert legacy keys.
-    preview = migrate_yaml_switches(
-        repo_root=env["new_release"],
-        config_path=env["config_yaml"],
-        runtime_root=env["runtime"],
-    )
-    assert preview["changed"] is True
-    cli_apply = _real_run_cmd(
-        [
-            "./om",
-            "config",
-            "migrate-switches",
-            "--config-yaml",
-            str(env["config_yaml"]),
-            "--runtime-root",
-            str(env["runtime"]),
-            "--apply",
-            "--confirm",
-            "--expected-source-sha256",
-            preview["source_revision"]["before_sha256"],
-            "--expected-preview-sha256",
-            preview["preview_sha256"],
-        ],
-        cwd=env["new_release"],
-    )
-    assert cli_apply.returncode == 0, cli_apply.stderr
-    applied_payload = json.loads(cli_apply.stdout)
-    assert applied_payload["write_applied"] is True
+    # 2. Remove inert legacy keys explicitly from config.yaml and re-verify staged upgrade.
+    raw_yaml = yaml.safe_load(env["config_yaml"].read_text(encoding="utf-8"))
+    raw_yaml.get("trade_intake", {}).pop("combo_reconciliation", None)
+    raw_yaml["markets"]["us"]["overrides"]["NVDA"].pop("combo_yield", None)
+    raw_yaml["markets"]["hk"]["overrides"]["0700.HK"].pop("combo_yield", None)
+    env["config_yaml"].write_text(yaml.safe_dump(raw_yaml, sort_keys=False, allow_unicode=True), encoding="utf-8")
     migrated_yaml = yaml.safe_load(env["config_yaml"].read_text(encoding="utf-8"))
     assert "combo_reconciliation" not in migrated_yaml.get("trade_intake", {})
     assert "combo_yield" not in migrated_yaml["markets"]["us"]["overrides"]["NVDA"]

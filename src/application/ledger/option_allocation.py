@@ -74,7 +74,7 @@ def _allocate(repo: Any, deal: Any, *, apply_changes: bool) -> list[BrokerTradeO
     current = preview.current_projection
     comparison = compare_projection_lots(projected_lots=current.lots,
         current_lots=repo.list_position_lots(), diagnostics=current.diagnostics)
-    if getattr(getattr(repo, "primary_repo", repo), "db_path", None) and _blocking_count(comparison["summary"]):
+    if getattr(repo, "db_path", None) and _blocking_count(comparison["summary"]):
         raise ValueError("ledger_position_projection_mismatch")
     results = persist_trade_event_objects_atomically(repo, events) if apply_changes else [None] * len(events)
     return [BrokerTradeOperation(action=f"{deal.side}_{event.event_type}",

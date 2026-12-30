@@ -189,7 +189,6 @@ def build_feishu_ws_settings(
     queue_size: int | None = None,
     environ: Mapping[str, str] | None = None,
     env_file: str | Path | None = None,
-    credential_env_file: str | Path | None = None,
     metadata_only: bool = False,
 ) -> FeishuWsSettings:
     effective_env = build_effective_env(environ=environ, env_file=env_file)
@@ -207,23 +206,13 @@ def build_feishu_ws_settings(
     # file for refresh only when this loader (or CLI bootstrap) actually sourced
     # an ACL key from it.
     bound_env_file = effective_env.env_file if file_owned else None
-    bound_credential_env_file: Path | None = None
-    if credential_env_file is not None and str(credential_env_file).strip():
-        effective_env = build_effective_env(
-            environ=effective_env.values,
-            env_file=credential_env_file,
-        )
-        bound_credential_env_file = effective_env.env_file
-    file_owned.update(key for key in acl_keys if effective_env.source_of(key) and effective_env.source_of(key).source == "env_file")
 
     def current_allowlist() -> str:
         base = dict(os.environ if environ is None else environ)
         for key in file_owned:
             base.pop(key, None)
-        for bound_file in (bound_env_file, bound_credential_env_file):
-            if bound_file is None or not str(bound_file).strip():
-                continue
-            loaded = build_effective_env(environ=base, env_file=bound_file)
+        if bound_env_file is not None and str(bound_env_file).strip():
+            loaded = build_effective_env(environ=base, env_file=bound_env_file)
             if not loaded.env_file_loaded or loaded.warnings:
                 is_temp_io = loaded.env_file_error_kind == "io_error"
                 raise ReplyAuthorizationError(
@@ -231,8 +220,6 @@ def build_feishu_ws_settings(
                     revoked=not is_temp_io,
                 )
             base = loaded.values
-        # Resolve the refreshed values without an implicit second env-file load,
-        # which would also overwrite the explicit credential-file overlay.
         base.pop("OM_ENV_FILE", None)
         return resolve_feishu_bot_config(environ=base, metadata_only=True).default_allowed_senders()
 
@@ -1644,7 +1631,7 @@ def _inbound_render_route(inbound_result: dict[str, Any]) -> str | None:
     if direct:
         return direct
     meta = _dict(inbound_result.get("meta"))
-    bot_config = _dict(meta.get("bot", meta.get("assistant")))
+    bot_config = _dict(meta.get("bot"))
     return _first_text(bot_config.get("route"))
 
 

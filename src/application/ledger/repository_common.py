@@ -184,10 +184,6 @@ def _load_data_config(data_config: Path) -> dict[str, Any]:
         raise SystemExit("data config must be a JSON object")
     return cfg
 
-def option_positions_bootstrap_from_feishu_enabled(data_config: Path) -> bool:
-    _load_data_config(data_config)
-    return False
-
 def resolve_option_positions_sqlite_path(data_config: Path) -> Path:
     path = resolve_ledger_store(data_config).sqlite_path
     path.parent.mkdir(parents=True, exist_ok=True)

@@ -166,7 +166,7 @@ def _lot_close_type(repo: Any, fields: dict[str, Any]) -> str:
         closing_ids.append(last_event_id)
     if not closing_ids:
         return ""
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     list_events = getattr(candidate, "list_trade_events", None)
     if not callable(list_events):
         return ""
@@ -683,7 +683,7 @@ def build_expired_close_decisions(
 
 
 def _refresh_position_lot_projection_from_trade_events(repo: Any) -> ProjectionRefreshResult | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     count_trade_events = getattr(candidate, "count_trade_events", None)
     if not callable(count_trade_events):
         return None

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from pathlib import Path
 
 from .repository_schema import (
     Any,
@@ -23,7 +24,6 @@ from .repository_schema import (
     _projection_schema_cookie,
     cast,
     initialize_ledger_connection,
-    option_positions_bootstrap_from_feishu_enabled,
 )
 
 from .repository_core import RepositoryCoreMixin, with_sqlite_repo_writer_lock
@@ -73,7 +73,7 @@ def with_sqlite_repo_transaction(
 
 
 def require_option_positions_read_repo(repo: Any) -> OptionPositionsReadRepo:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if callable(getattr(candidate, "list_position_lots", None)):
         return candidate
     raise TypeError("option_positions repo does not satisfy read repository interface")
@@ -114,3 +114,11 @@ def require_position_projection_publication_repo(
     if all(callable(getattr(candidate, name, None)) for name in required):
         return cast(PositionProjectionPublicationRepo, candidate)
     raise TypeError("option_positions repo does not satisfy projection publication interface")
+
+
+def open_wheel_activation_repository(
+    sqlite_path: str | Path,
+) -> SQLiteOptionPositionsRepository:
+    """Open a repository writer without running portfolio bootstrap work."""
+
+    return SQLiteOptionPositionsRepository(Path(sqlite_path))

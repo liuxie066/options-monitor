@@ -397,7 +397,7 @@ def _normalize_close_advice(raw: Any, *, path: str) -> dict[str, Any]:
 def _reject_retired_combo_yield(*, path: str) -> None:
     raise AgentToolError(
         code="CONFIG_ERROR",
-        message=f"{path} has been retired; run om config migrate-switches",
+        message=f"{path} has been retired; remove it explicitly from config.yaml",
     )
 
 
@@ -600,7 +600,7 @@ def _normalize_trade_intake_authoring(
     if "combo_reconciliation" in raw:
         raise AgentToolError(
             code="CONFIG_ERROR",
-            message=f"{path}.combo_reconciliation has been retired; run om config migrate-switches",
+            message=f"{path}.combo_reconciliation has been retired; remove it explicitly from config.yaml",
         )
     _reject_unknown_keys(raw, allowed=TRADE_INTAKE_AUTHORING_KEYS, path=path)
     out: dict[str, Any] = {}

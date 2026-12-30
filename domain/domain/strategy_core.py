@@ -300,7 +300,6 @@ def decision_time_from_input(row: dict[str, Any]) -> datetime:
 def calculate_metrics(
     row: dict[str, Any], *, mode: str, now_utc: datetime | None = None,
     avg_cost: float | None = None, exchange_rates: ExchangeRates | None = None,
-    quote_integrity_mode: str = "v2",
 ) -> dict[str, Any]:
     """Calculate at an explicit instant or the recorded scan decision instant."""
     _mode(mode)
@@ -312,7 +311,6 @@ def calculate_metrics(
         raise ValueError("now_utc conflicts with recorded decision_now_utc")
     metrics = calculate_opening_candidate_metrics(
         row, mode=mode, avg_cost=avg_cost, now_utc=now_utc,
-        quote_integrity_mode=quote_integrity_mode,  # type: ignore[arg-type]
     )
     if mode == "call" and (
         isinstance(avg_cost, bool) or not isinstance(avg_cost, (int, float))

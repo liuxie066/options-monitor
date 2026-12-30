@@ -787,22 +787,22 @@ markets:
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    default_mode: observe\n    accounts: {}\n',
-            'combo_reconciliation has been retired; run om config migrate-switches',
+            'combo_reconciliation has been retired; remove it explicitly from config.yaml',
             id='invalid_combo_reconciliation-1',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    accounts:\n      LX: confirm\n',
-            'combo_reconciliation has been retired; run om config migrate-switches',
+            'combo_reconciliation has been retired; remove it explicitly from config.yaml',
             id='invalid_combo_reconciliation-2',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    accounts:\n      unknown: confirm\n',
-            'combo_reconciliation has been retired; run om config migrate-switches',
+            'combo_reconciliation has been retired; remove it explicitly from config.yaml',
             id='invalid_combo_reconciliation-3',
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    "accounts ":\n      lx: auto\n',
-            'combo_reconciliation has been retired; run om config migrate-switches',
+            'combo_reconciliation has been retired; remove it explicitly from config.yaml',
             id='invalid_combo_reconciliation-trailing-space-accounts',
         ),
         pytest.param(
@@ -812,7 +812,7 @@ markets:
         ),
         pytest.param(
             'trade_intake:\n  combo_reconciliation:\n    123:\n      lx: auto\n',
-            'combo_reconciliation has been retired; run om config migrate-switches',
+            'combo_reconciliation has been retired; remove it explicitly from config.yaml',
             id='invalid_combo_reconciliation-non-string-key',
         ),
         pytest.param(
@@ -852,7 +852,7 @@ markets:
       NVDA:
         combo_yield: false
 """,
-            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; run om config migrate-switches",
+            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="override_bool_false",
         ),
         pytest.param(
@@ -867,7 +867,7 @@ markets:
           enabled: false
           min_net_credit_retention: 0.70
 """,
-            "markets\\.us\\.overrides\\.FUTU\\.combo_yield has been retired; run om config migrate-switches",
+            "markets\\.us\\.overrides\\.FUTU\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="override_dict_enabled_false",
         ),
         pytest.param(
@@ -880,7 +880,7 @@ markets:
       NVDA:
         combo_yield: true
 """,
-            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; run om config migrate-switches",
+            "markets\\.us\\.overrides\\.NVDA\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="override_bool_true",
         ),
         pytest.param(
@@ -892,7 +892,7 @@ markets:
     accounts: [lx]
     symbols: [NVDA]
 """,
-            "config\\.yaml\\.symbol_defaults\\.combo_yield has been retired; run om config migrate-switches",
+            "config\\.yaml\\.symbol_defaults\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="root_symbol_defaults_false",
         ),
         pytest.param(
@@ -906,7 +906,7 @@ markets:
     accounts: [lx]
     symbols: [NVDA]
 """,
-            "config\\.yaml\\.templates\\.put_base\\.combo_yield has been retired; run om config migrate-switches",
+            "config\\.yaml\\.templates\\.put_base\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="root_template_enabled_false",
         ),
         pytest.param(
@@ -919,7 +919,7 @@ markets:
       combo_yield:
         enabled: false
 """,
-            "markets\\.us\\.symbol_defaults\\.combo_yield has been retired; run om config migrate-switches",
+            "markets\\.us\\.symbol_defaults\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="market_symbol_defaults_enabled_false",
         ),
         pytest.param(
@@ -932,7 +932,7 @@ markets:
       put_base:
         combo_yield: false
 """,
-            "markets\\.us\\.templates\\.put_base\\.combo_yield has been retired; run om config migrate-switches",
+            "markets\\.us\\.templates\\.put_base\\.combo_yield has been retired; remove it explicitly from config.yaml",
             id="market_template_false",
         ),
     ],
@@ -1891,7 +1891,7 @@ markets:
     )
     with pytest.raises(
         AgentToolError,
-        match="combo_reconciliation has been retired; run om config migrate-switches",
+        match="combo_reconciliation has been retired; remove it explicitly from config.yaml",
     ) as exc_info:
         resolve_yaml_runtime_config(
             repo_root=REPO_ROOT,

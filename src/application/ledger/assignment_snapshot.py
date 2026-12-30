@@ -99,7 +99,7 @@ def read_ledger_generation_watermark_readonly(
     if isinstance(repo, (str, Path)):
         db_file = Path(repo).resolve()
     else:
-        candidate = getattr(repo, "primary_repo", repo)
+        candidate = repo
         db_path = getattr(candidate, "db_path", None) or getattr(candidate, "path", None)
         if db_path is None:
             raise ValueError("ledger repository has no sqlite db_path")
@@ -180,7 +180,7 @@ def read_coherent_ledger_assignment_snapshot(
         db_file = Path(repo).resolve()
         candidate = None
     else:
-        candidate = getattr(repo, "primary_repo", repo)
+        candidate = repo
         db_path = getattr(candidate, "db_path", None) or getattr(candidate, "path", None)
         if db_path is None:
             raise ValueError("ledger repository has no sqlite db_path")

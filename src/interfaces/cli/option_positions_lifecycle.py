@@ -8,14 +8,11 @@ from pathlib import Path
 from typing import Any
 
 from src.application.ledger.api import (
-    apply_lifecycle_migration_manifest,
-    build_lifecycle_migration_inventory,
     list_trade_lifecycle_cases,
     list_trade_lifecycle_evidence,
     open_trade_reconciliation_evidence_repo,
     resolve_position_data_config_path,
     resolve_position_ledger_sqlite_path,
-    select_lifecycle_migration_targets,
 )
 from src.application.trades.inbox import (
     SettlementAttemptClaimOwnershipLost,
@@ -567,64 +564,6 @@ def handle_lifecycle(
         print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
         return 1 if not dry_run and result.get("seal_status") == "seal_persist_failed" else 0
 
-    if args.lifecycle_cmd == "migration":
-        if args.migration_cmd == "inventory":
-            explicit_mapping = None
-            if args.mapping_manifest:
-                explicit_mapping = deps._load_json_object(
-                    deps._resolve_path_under(str(args.mapping_manifest), base=base)
-                )
-            manifest = build_lifecycle_migration_inventory(
-                repo,
-                explicit_mapping=explicit_mapping,
-            )
-            selected_targets = [str(item) for item in args.select_target or []]
-            if selected_targets:
-                manifest = select_lifecycle_migration_targets(
-                    manifest,
-                    target_keys=selected_targets,
-                )
-            print(
-                json.dumps(
-                    {
-                        "operation": "lifecycle_migration_inventory",
-                        "mode": "dry_run",
-                        "manifest": manifest,
-                        "ledger_store": ledger_store,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                    default=str,
-                )
-            )
-            return 0
-        if args.migration_cmd == "apply":
-            control = write_controls["lifecycle:migration:apply"]
-            dry_run = not bool(control["write_requested"])
-            manifest = deps._load_json_object(deps._resolve_path_under(str(args.manifest), base=base))
-            if isinstance(manifest.get("manifest"), dict):
-                manifest = dict(manifest["manifest"])
-            result = apply_lifecycle_migration_manifest(
-                repo,
-                manifest=manifest,
-                apply_changes=not dry_run,
-            )
-            payload = attach_write_contract(
-                {
-                    "operation": "lifecycle_migration_apply",
-                    **result,
-                    "ledger_store": ledger_store,
-                },
-                dry_run=dry_run,
-                write_applied=bool(not dry_run and int(result.get("applied_count") or 0) > 0),
-                rollback_hint=(
-                    "keep trade-intake stopped; restore the "
-                    "WAL-safe ledger snapshot or repair forward"
-                ),
-            )
-            print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
-            return 0
-
     if args.lifecycle_cmd == "receipts":
         if args.receipt_cmd == "inspect":
             if args.batch_id:
@@ -793,13 +732,6 @@ def handle_lifecycle(
             )
             print(json.dumps(payload, ensure_ascii=False, indent=2, default=str))
             return 0
-
-    if args.lifecycle_cmd == "confirm-expired":
-        raise SystemExit(
-            "lifecycle confirm-expired is retired: expiration without "
-            "settlement requires a complete broker settlement "
-            "observation via lifecycle reconcile-due"
-        )
 
     raise SystemExit(f"unsupported lifecycle command: {args.lifecycle_cmd}")
 

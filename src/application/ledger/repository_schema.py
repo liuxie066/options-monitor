@@ -59,7 +59,6 @@ from .repository_common import (
     normalize_persisted_wheel_event,
     normalize_wheel_event,
     now_ms,
-    option_positions_bootstrap_from_feishu_enabled,
     ordered_position_lots_fingerprint,
     parse_note_kv,
     position_lot_row_to_record,

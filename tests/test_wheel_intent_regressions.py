@@ -245,7 +245,7 @@ def test_foreign_void_does_not_invalidate_cancellation_retry(tmp_path, monkeypat
 # Frozen at 46560b6128bb9feb59355e9693b24461e5931e6a through the public planners.
 # Expected events/hashes below are independent literals, never rebuilt by a
 # production event builder. These are compatibility observations, not new rules.
-_CONSUME_MODES = ("call", "put", "legacy_call")
+_CONSUME_MODES = ("call", "put")
 
 
 def _consume_inputs(mode):
@@ -255,7 +255,7 @@ def _consume_inputs(mode):
         "lifecycle_status": "active", "integrity_status": "trusted",
         "wheel_branch_id": "put-branch" if direction == "put" else "stock-lot",
         "stock_lot_id": None if direction == "put" else "stock-lot",
-        "legacy_call_adapter": mode == "legacy_call",
+        "legacy_call_adapter": False,
     }
     intent = {
         "intent_id": "intent-1", "status": "active", "remaining_contracts": 3,
@@ -297,7 +297,7 @@ def _consume_expected(mode, payload_hash, *, contracts=1, occurred_at_ms=8_000,
                        cash_reservation_amount={1: 10012.345679, 3: 30037.037037}[contracts])
     return {
         "event_id": f"wheel-{direction}-intent-consumed:intent-1:fill-1",
-        "event_schema_version": "wheel_event.v1" if mode == "legacy_call" else "wheel_event.v2",
+        "event_schema_version": "wheel_event.v2",
         "account": "lx", "wheel_branch_id": "put-branch" if direction == "put" else "stock-lot",
         "stock_lot_id": stock_lot_id if direction == "put" else "stock-lot",
         "event_type": f"wheel_{direction}_intent_consumed", "occurred_at_ms": occurred_at_ms,
@@ -324,14 +324,6 @@ _CONSUME_HASHES = {
         "hk": "39f81c425df0718d206a30bd0fbdaa6ea831118da07478498b3dc117f5dc97f8",
         "put_stock": "efa002af4334a4566c180350f134e0051f9ccfca3e677b45f779ad7b98ed4cca",
         "put_currency": "c8584b196c29196ad47e6248602f5a806bbd0083ff9ce4f9f2f756c643594b07",
-    },
-    "legacy_call": {
-        "partial": "6334513d2ee410f19fcecf87a291e585608e53befee79fcdced438b203710e61",
-        "full": "ffca40fe962ebf2559b46fa881902a5088c8ecd34daf728e4e7f95f82571aee7",
-        "start": "c854e267753c97db6150baa3721a20b2df1e4388b2ad15acae36dd925ea68569",
-        "end": "0be5bd70cec06ad83731b52164e3f94e7483786c0c3cf32a3e4635dc31cc4bec",
-        "fallback_lot": "c61470ed57e0a04ed7449a3c70ddc2b0a28519148ea8e81ca714fea85cc34365",
-        "hk": "1c1994328f0bfbb7b33d534ab01b310e2850fd7a6855acd8aafdd23b675e1662",
     },
 }
 
@@ -541,7 +533,7 @@ def test_consume_characterization_put_capacity_rejections(changes, message):
     _assert_consume_rejected("put", changes, message)
 
 
-@pytest.mark.parametrize("mode", ["call", "legacy_call"])
+@pytest.mark.parametrize("mode", ["call"])
 @pytest.mark.parametrize("changes,message", [
     pytest.param({"capacity": {"account": "other"}}, "Wheel Call coverage account mismatch", id="capacity_account"),
     pytest.param({"capacity": {"symbol": "AAPL"}}, "Wheel Call coverage symbol mismatch", id="capacity_symbol"),
@@ -611,14 +603,13 @@ def test_consume_characterization_validation_order(mode, changes, message):
 @pytest.mark.parametrize("mode,message", [
     ("call", "wheel event requires wheel_branch_id"),
     ("put", "wheel event requires wheel_branch_id"),
-    ("legacy_call", "wheel event requires stock_lot_id"),
 ])
 def test_consume_characterization_owner_before_recorded_time(mode, message):
     field = "wheel_branch_id" if mode == "put" else "stock_lot_id"
     _assert_consume_rejected(mode, {"source": {field: None}, "recorded_at_ms": 0}, message)
 
 
-@pytest.mark.parametrize("mode", ["call", "legacy_call"])
+@pytest.mark.parametrize("mode", ["call"])
 def test_consume_characterization_missing_call_coverage(mode):
     source, intent, fill, _ = _consume_inputs(mode)
     with pytest.raises(ValueError) as error:

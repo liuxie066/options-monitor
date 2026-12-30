@@ -239,12 +239,12 @@ def test_trade_intake_resolvers_hard_reject_retired_combo_reconciliation(
     }
     with pytest.raises(
         ValueError,
-        match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches",
+        match=r"trade_intake\.combo_reconciliation has been retired; remove it explicitly from config.yaml",
     ):
         resolve_trade_intake_config(cfg)
     with pytest.raises(
         ValueError,
-        match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches",
+        match=r"trade_intake\.combo_reconciliation has been retired; remove it explicitly from config.yaml",
     ):
         resolve_trade_intake_sources(cfg)
 

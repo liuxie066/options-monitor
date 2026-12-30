@@ -661,7 +661,7 @@ def test_missing_assigned_stock_storage_is_unavailable(query_store):
 
 
 def test_public_assigned_stock_preserves_wheel_and_sale_snapshot(query_store, monkeypatch):
-    from domain.domain.wheel import build_legacy_wheel_event
+    from domain.domain.wheel import build_wheel_event
     from src.application.ledger.manual_trades import persist_manual_open_event
     from src.application.positions.workflows import execute_manual_assigned_stock_sale
     from src.application.wheel import build_wheel_read_model
@@ -681,10 +681,11 @@ def test_public_assigned_stock_preserves_wheel_and_sale_snapshot(query_store, mo
     )
     assignment = next(row for row in writer.list_trade_events() if row.get("event_type") == "assignment")
     stock_lot = f"assigned-stock-{assignment['event_id']}"
-    event = build_legacy_wheel_event(
-        event_id="wheel-start", account="lx", lot_id=stock_lot, event_type="wheel_started",
+    event = build_wheel_event(
+        event_id="wheel-start", account="lx", wheel_branch_id=stock_lot, lot_id=stock_lot,
+        event_type="wheel_branch_created",
         occurred_at_ms=instant + 1000, recorded_at_ms=instant + 1001,
-        source_trade_event_id=assignment["event_id"], payload={"request_id": "test-start"},
+        source_trade_event_id=assignment["event_id"], payload={"direction": "call", "symbol": "NVDA", "request_id": "test-start"},
     )
     with writer._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")

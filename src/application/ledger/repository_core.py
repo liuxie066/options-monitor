@@ -125,8 +125,7 @@ def assert_final_lot_identity_shape(conn: sqlite3.Connection) -> None:
     }
     if "position_lots" in tables and not position_lots_use_lot_id(conn):
         raise RuntimeError(
-            "position_lots has a legacy schema; inspect with `om option-positions "
-            "lot-identity-migration inventory` and `verify`; recovery requires "
+            "position_lots has a legacy schema; recovery requires "
             "separately authorized historical migration code or an approved "
             "restore before ordinary repository access"
         )
@@ -134,8 +133,7 @@ def assert_final_lot_identity_shape(conn: sqlite3.Connection) -> None:
         not wheel_events_use_lot_id(conn) or not _wheel_events_schema_is_v2(conn)
     ):
         raise RuntimeError(
-            "wheel_events has a legacy schema; inspect with `om option-positions "
-            "lot-identity-migration inventory` and `verify`; recovery requires "
+            "wheel_events has a legacy schema; recovery requires "
             "separately authorized historical migration code or an approved "
             "restore before ordinary repository access"
         )
@@ -172,8 +170,7 @@ def _ensure_wheel_events_v2(conn: sqlite3.Connection) -> None:
         _create_wheel_events_v2_guards(conn)
         return
     raise RuntimeError(
-        "wheel_events has a legacy or partial schema; inspect with "
-        "`om option-positions lot-identity-migration inventory` and `verify`; "
+        "wheel_events has a legacy or partial schema; "
         "recovery requires separately authorized historical migration code or "
         "an approved restore before ordinary repository access"
     )
@@ -321,7 +318,7 @@ def _ensure_wheel_activation_windows(conn: sqlite3.Connection) -> None:
 @contextmanager
 def with_sqlite_repo_writer_lock(repo: Any):
     """Serialize compound intake work without opening a Ledger transaction."""
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if isinstance(candidate, RepositoryCoreMixin):
         with candidate._writer_lock():
             yield candidate
@@ -379,9 +376,8 @@ class RepositoryCoreMixin:
             assert_final_lot_identity_shape(conn)
         except ValueError as exc:
             raise RuntimeError(
-                "ledger has an unsupported or partial lot-identity schema; inspect "
-                "with `om option-positions lot-identity-migration inventory` and "
-                "`verify`; recovery requires separately authorized historical "
+                "ledger has an unsupported or partial lot-identity schema; "
+                "recovery requires separately authorized historical "
                 "migration code or an approved restore before ordinary access"
             ) from exc
         finally:

@@ -8,7 +8,7 @@ from typing import Any
 
 def resolve_execution_inbox_path(repo: Any, requested_path: str | Path) -> Path:
     """Keep execution claims beside their Ledger; retain old Inbox facts for migration."""
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     db_path = getattr(candidate, "db_path", None)
     requested = Path(requested_path)
     if db_path is None:

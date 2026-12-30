@@ -140,7 +140,7 @@ def test_systemd_enable_suggestions_require_install_section(tmp_path: Path) -> N
         include_auto_upgrade=True, include_quality_monitoring=True,
         include_feishu_ws=True, feishu_ws_config_key="us",
         include_wechat_clawbot=True, wechat_clawbot_config_key="us",
-        wechat_clawbot_allowed_senders="fixture-sender", include_feishu_agent_credential=True,
+        wechat_clawbot_allowed_senders="fixture-sender",
     )
     expected = {
         "options-monitor-tick-us.timer", "options-monitor-tick-hk.timer",
@@ -151,7 +151,7 @@ def test_systemd_enable_suggestions_require_install_section(tmp_path: Path) -> N
         "options-monitor-quality-day-end-us.timer", "options-monitor-quality-day-end-hk.timer",
         "options-monitor-trade-intake.service", "options-monitor-opend-lx.service",
         "options-monitor-opend-sy.service", "options-monitor-feishu-ws.service",
-        "options-monitor-wechat-clawbot.service", "options-monitor-feishu-agent-credential.service",
+        "options-monitor-wechat-clawbot.service",
     }
     commands = bundle["commands"]["enable"]
     assert len(commands) == len(expected)
@@ -159,12 +159,10 @@ def test_systemd_enable_suggestions_require_install_section(tmp_path: Path) -> N
     files = {Path(item["install_path"]).name: item for item in bundle["files"]}
     for name in expected:
         assert "[Install]" in files[name]["content"].splitlines()
-    assert "Type=oneshot" in files["options-monitor-feishu-agent-credential.service"]["content"]
     assert "systemctl status options-monitor-trade-intake-heartbeat.service" in bundle["commands"]["status"]
 
-@pytest.mark.parametrize("include_legacy_credentials", [False, True])
 def test_managed_systemd_names_cover_renderer_and_preserve_unknown_names(
-    tmp_path: Path, include_legacy_credentials: bool,
+    tmp_path: Path,
 ) -> None:
     from src.application.service_deploy import managed_systemd_unit_names
 
@@ -180,7 +178,6 @@ def test_managed_systemd_names_cover_renderer_and_preserve_unknown_names(
         feishu_ws_config_key="us", wechat_clawbot_config_key="us",
         wechat_clawbot_allowed_senders="fixture-sender",
         include_quality_monitoring=True,
-        include_feishu_agent_credential=include_legacy_credentials,
     )
     rendered = {
         Path(item["install_path"]).name for item in bundle["files"]
@@ -473,14 +470,6 @@ def test_render_native_credentials_rejects_systemd_store_expansion(tmp_path: Pat
             tmp_path, markets=["us"], include_secret_credentials=True,
             secret_credential_delivery="load-credential-encrypted", secret_credential_store_root="/etc/credstore.%n",
         )
-
-def test_render_rejects_mixed_legacy_and_per_unit_secret_modes(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="mutually exclusive"):
-        _render_bundle(tmp_path, markets=["us"], include_secret_credentials=True, include_feishu_agent_credential=True)
-
-def test_render_launchd_bundle_rejects_feishu_agent_credential(tmp_path: Path) -> None:
-    with pytest.raises(ValueError, match="supported only for systemd"):
-        _render_bundle(tmp_path, target="launchd", include_feishu_agent_credential=True)
 
 def test_systemd_unit_rejects_non_positive_start_timeout(tmp_path: Path) -> None:
     from src.application.service_deploy import _systemd_unit
@@ -1721,48 +1710,6 @@ def test_post_upgrade_feishu_ws_check_uses_sudo_when_env_file_is_not_readable(mo
     assert out["ok"] is True
 
 
-def test_post_upgrade_feishu_ws_check_passes_managed_credential_file_through_sudo(monkeypatch, tmp_path: Path) -> None:
-    from src.application import service_upgrade
-
-    repo = tmp_path / "repo"
-    runtime = tmp_path / "runtime"
-    env_file = tmp_path / "options-monitor.env"
-    credential_env_file = tmp_path / "run" / "feishu-agent.env"
-    repo.mkdir()
-    runtime.mkdir()
-    env_file.write_text("OM_FEISHU_BOT_APP_ID=cli_1\n", encoding="utf-8")
-    profile = {
-        "service_provider": "systemd",
-        "runtime_root": str(runtime),
-        "env_file": str(env_file),
-        "config_paths": {"us": str(tmp_path / "config.us.json")},
-        "feishu_ws": {"enabled": True, "config_key": "us"},
-        "feishu_agent_credential": {
-            "enabled": True,
-            "runtime_env_file": str(credential_env_file),
-        },
-        "services": [{"name": "options-monitor-feishu-ws.service"}],
-    }
-    monkeypatch.setattr(service_upgrade, "_is_root_process", lambda: False)
-    monkeypatch.setattr(service_upgrade.os, "access", lambda *_args, **_kwargs: False)
-
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        if list(command)[:5] == ["sudo", "-n", str(repo / "om"), "inbound", "feishu-ws"]:
-            assert "--env-file" in command
-            assert command[command.index("--env-file") + 1] == str(env_file)
-            assert "--credential-env-file" in command
-            assert command[command.index("--credential-env-file") + 1] == str(credential_env_file)
-            assert "secret" not in " ".join(command)
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-
-    out = service_upgrade._post_upgrade_service_health(
-        profile=profile,
-        repo_root=repo,
-        run_cmd=_run_cmd,
-        operations=[],
-    )
-
-    assert out["ok"] is True
 
 
 def test_service_cleanup_reports_delete_failure_and_only_actual_freed_bytes(monkeypatch, tmp_path: Path) -> None:
@@ -2659,7 +2606,6 @@ def test_failed_compensation_never_restores_or_starts_incompatible_runtime(
 
 def test_managed_systemd_unit_roles_cover_rendered_units_and_fail_closed(tmp_path: Path) -> None:
     from src.application.service_deploy import (
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
         is_registered_managed_systemd_unit,
         managed_systemd_unit_role,
     )
@@ -2698,7 +2644,6 @@ def test_managed_systemd_unit_roles_cover_rendered_units_and_fail_closed(tmp_pat
     assert all(is_registered_managed_systemd_unit(name) for name in rendered_units)
 
     assert managed_systemd_unit_role("options-monitor-trade-intake-alert.service") == "on_failure_oneshot"
-    assert managed_systemd_unit_role(FEISHU_AGENT_CREDENTIAL_SERVICE) == "boot_oneshot"
     assert managed_systemd_unit_role("options-monitor-tick-hk.service") == "timer_triggered"
     assert managed_systemd_unit_role("options-monitor-upgrade.service") == "timer_triggered"
     assert managed_systemd_unit_role("options-monitor-upgrade.timer") == "timer"

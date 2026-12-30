@@ -62,8 +62,7 @@ def _relative(name: str) -> bool:
 
 
 def load_manifest(root: Path, *, expected_tag: str | None = None,
-                  expected_platform: str | None = None, verify_files: bool = False,
-                  allow_legacy_bundle: bool = False) -> dict:
+                  expected_platform: str | None = None, verify_files: bool = False) -> dict:
     root = Path(root).resolve()
     try:
         data = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
@@ -95,12 +94,8 @@ def load_manifest(root: Path, *, expected_tag: str | None = None,
             raise RuntimeBundleError("incomplete bundle file inventory")
         has_skill = "SKILL.md" in files
         has_legacy_agent = "om-agent" in files
-        if allow_legacy_bundle:
-            if has_skill == has_legacy_agent:
-                raise RuntimeBundleError("incomplete or mixed bundle entrypoint inventory")
-        else:
-            if not has_skill or has_legacy_agent:
-                raise RuntimeBundleError("incomplete or legacy bundle entrypoint inventory")
+        if not has_skill or has_legacy_agent:
+            raise RuntimeBundleError("incomplete or legacy bundle entrypoint inventory")
         for name, digest in files.items():
             if not _relative(name) or not isinstance(digest, str) or not SHA_RE.fullmatch(digest):
                 raise RuntimeBundleError("invalid bundle file inventory")
@@ -294,7 +289,7 @@ def materialize_bundle(archive: Path, destination: Path, *, expected_tag: str,
 def validate_runtime(root: Path) -> dict:
     """Offline qualification only; run native/Bot imports and public entrypoints."""
     root = Path(root).resolve()
-    manifest = load_manifest(root, expected_platform=current_platform(), verify_files=True, allow_legacy_bundle=False)
+    manifest = load_manifest(root, expected_platform=current_platform(), verify_files=True)
     with tempfile.TemporaryDirectory(prefix="om-bundle-check-") as temporary:
         env = {"PATH": "/usr/bin:/bin", "HOME": temporary, "OM_RUNTIME_ROOT": temporary + "/instance",
                "PYTHONDONTWRITEBYTECODE": "1", "PYTHONNOUSERSITE": "1", "PYTHONUTF8": "1"}

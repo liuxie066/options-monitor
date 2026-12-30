@@ -2140,6 +2140,346 @@
       "module": "domain/domain/close_advice.py",
       "name": "evaluate_user_provided_short_put_roll",
       "reason": "Retired account-free Put roll-down wrapper used exclusively by the retired group-query-bot plugin; formal evaluate_short_put_roll remains intact."
+    },
+    {
+      "module": "domain/domain/__init__.py",
+      "name": "OPENCLAW_TRANSPORT_CHANNEL_BY_NOTIFICATION_CHANNEL",
+      "reason": "Retired empty OpenClaw transport mapping compatibility export with zero production callers."
+    },
+    {
+      "module": "domain/domain/__init__.py",
+      "name": "is_openclaw_notification_channel",
+      "reason": "Retired OpenClaw notification channel compatibility helper with zero production callers."
+    },
+    {
+      "module": "domain/domain/__init__.py",
+      "name": "resolve_openclaw_transport_channel",
+      "reason": "Retired OpenClaw transport channel compatibility helper with zero production callers."
+    },
+    {
+      "module": "domain/domain/assignment_pending.py",
+      "name": "*",
+      "reason": "Retired post-retirement leftover module that only retained an 8-line finite Decimal parser; moved _finite_decimal to its sole production caller src/application/futu_portfolio_context.py."
+    },
+    {
+      "module": "domain/domain/multi_tick.py",
+      "name": "OPENCLAW_TRANSPORT_CHANNEL_BY_NOTIFICATION_CHANNEL",
+      "reason": "Retired empty OpenClaw transport mapping compatibility dict with zero production callers."
+    },
+    {
+      "module": "domain/domain/multi_tick.py",
+      "name": "is_openclaw_notification_channel",
+      "reason": "Retired OpenClaw notification channel compatibility helper with zero production callers."
+    },
+    {
+      "module": "domain/domain/multi_tick.py",
+      "name": "resolve_openclaw_transport_channel",
+      "reason": "Retired OpenClaw transport channel compatibility helper with zero production callers."
+    },
+    {
+      "module": "domain/domain/option_close_reason.py",
+      "name": "LifecycleTimingPolicy",
+      "reason": "Retired pre-freeze compatibility alias for EffectiveLifecycleTiming with zero production callers."
+    },
+    {
+      "module": "domain/domain/risk_capacity.py",
+      "name": "allocate_portfolio_capacity_shadow",
+      "reason": "Retired unreferenced shadow greedy portfolio capacity allocator with zero production callers."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "build_legacy_wheel_started_event_from_assignment",
+      "reason": "Retired legacy Wheel v1 assignment start builder with zero production callers; v2 branch creation owns assignment handling."
+    },
+    {
+      "module": "domain/domain/wheel/intents.py",
+      "name": "build_legacy_wheel_started_event_from_assignment",
+      "reason": "Retired legacy Wheel v1 assignment start builder with zero production callers; v2 branch creation owns assignment handling."
+    },
+    {
+      "module": "src/application/bot/host_schema.py",
+      "name": "ensure_memory_schema",
+      "reason": "Retired dead legacy BotMemoryStore SQLite schema initializer with zero production or test callers."
+    },
+    {
+      "module": "src/application/bot/model_config.py",
+      "name": "load_bot_read_scope",
+      "reason": "Retired compatibility forwarding wrapper; callers import load_bot_read_scope directly from src/application/bot/control/config_loader.py."
+    },
+    {
+      "module": "src/application/bot/model_config.py",
+      "name": "model_api_key_configured",
+      "reason": "Retired unused legacy model API key helper with zero production callers."
+    },
+    {
+      "module": "src/application/combo_yield_candidate_snapshot.py",
+      "name": "project_combo_yield_rank_evidence",
+      "reason": "Retired unreferenced baseline-vs-shadow rank evidence projection helper with zero production or test callers."
+    },
+    {
+      "module": "src/application/ledger/bootstrap.py",
+      "name": "apply_bootstrap_snapshot",
+      "reason": "Retired dead legacy position_lots snapshot bootstrap importer with zero production callers; local trade_events are the sole ledger source of truth."
+    },
+    {
+      "module": "src/application/ledger/bootstrap.py",
+      "name": "materialize_bootstrap_events",
+      "reason": "Retired dead legacy position_lots snapshot bootstrap materializer with zero production callers."
+    },
+    {
+      "module": "src/application/ledger/combo_reconciliation.py",
+      "name": "*",
+      "reason": "Retired single-function compatibility adapter module; list_combo_pair_inferences moved to src/application/ledger/queries.py and remains re-exported via src/application/ledger/api.py."
+    },
+    {
+      "module": "src/application/ledger/repository_common.py",
+      "name": "option_positions_bootstrap_from_feishu_enabled",
+      "reason": "Retired hardcoded-False Feishu bootstrap compatibility stub with zero production callers."
+    },
+    {
+      "module": "src/application/ledger/wheel_repository.py",
+      "name": "*",
+      "reason": "Retired single-line compatibility wrapper module; open_wheel_activation_repository moved to src/application/ledger/repository.py and remains re-exported via src/application/ledger/api.py."
+    },
+    {
+      "module": "src/application/reports/prices.py",
+      "name": "RUNTIME_BRIEF_SOURCE",
+      "reason": "Retired unused legacy daily brief price source constant alongside load_runtime_brief_prices."
+    },
+    {
+      "module": "src/application/reports/prices.py",
+      "name": "load_runtime_brief_prices",
+      "reason": "Retired unused legacy daily brief price reader with zero production callers; reports use committed runtime scan prices or explicit prices files."
+    },
+    {
+      "module": "src/application/runtime_config_freshness.py",
+      "name": "build_generated_metadata",
+      "reason": "Retired legacy JSON generated-metadata builder (source_format=legacy) with zero production callers."
+    },
+    {
+      "module": "src/application/runtime_config_freshness.py",
+      "name": "build_inline_generated_metadata",
+      "reason": "Retired legacy inline JSON generated-metadata builder (source_format=legacy) with zero production callers."
+    },
+    {
+      "module": "src/application/strategy_scan_status.py",
+      "name": "load_strategy_scan_status_index_v2",
+      "reason": "Retired unreferenced v2 strategy scan status index file loader with zero production or test callers."
+    },
+    {
+      "module": "src/application/strategy_scan_status.py",
+      "name": "load_strategy_scan_status_index_v3",
+      "reason": "Retired unreferenced v3 strategy scan status index file loader with zero production or test callers."
+    },
+    {
+      "module": "src/application/strategy_scan_status.py",
+      "name": "load_strategy_scan_status_index_v4",
+      "reason": "Retired unreferenced v4 strategy scan status index file loader with zero production or test callers."
+    },
+    {
+      "module": "src/application/tool_allowlist.py",
+      "name": "*",
+      "reason": "Retired 8-line compatibility re-export shim; callers import pure_read_tool_names directly from src/application/agent_tool_registry.py."
+    },
+    {
+      "module": "src/application/trades/lifecycle.py",
+      "name": "resolve_lifecycle_expired_unassigned",
+      "reason": "Retired no-op manual expiration confirmation stub with zero production callers."
+    },
+    {
+      "module": "src/infrastructure/exchange_rates.py",
+      "name": "get_usd_per_cny_exchange_rate",
+      "reason": "Retired unused legacy USD/CNY exchange-rate wrapper with zero production callers."
+    },
+    {
+      "module": "src/infrastructure/exchange_rates.py",
+      "name": "load_exchange_rate_info",
+      "reason": "Retired unused legacy exchange-rate compatibility wrapper with zero production callers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bitable.py",
+      "name": "bitable_list_records",
+      "reason": "Retired legacy Feishu Bitable record listing function with zero production callers after Bitable storage retirement."
+    },
+    {
+      "module": "src/infrastructure/feishu_bitable.py",
+      "name": "bitable_search_records",
+      "reason": "Retired legacy Feishu Bitable record search function with zero production callers after Bitable storage retirement."
+    },
+    {
+      "module": "src/infrastructure/feishu_bitable.py",
+      "name": "merge_note",
+      "reason": "Retired duplicate merge_note helper from feishu_bitable with zero production callers; domain/domain/ledger/position_fields.py::merge_note is the canonical owner."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "WHEEL_EVENT_SCHEMA_V1",
+      "reason": "Retired legacy Wheel v1 event schema constant after Aliyun production verified 0 wheel_event.v1 rows; wheel_event.v2 is the sole event schema."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "WHEEL_EVENT_TYPES_V1",
+      "reason": "Retired legacy Wheel v1 event type subset constant after Aliyun production verified 0 wheel_event.v1 rows; WHEEL_EVENT_TYPES is canonical."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "build_legacy_wheel_called_away_event_from_call_assignment",
+      "reason": "Retired legacy Wheel v1 call-assignment terminal builder after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "build_legacy_wheel_event",
+      "reason": "Retired legacy Wheel v1 event builder after Aliyun production verified 0 wheel_event.v1 rows; build_wheel_event builds wheel_event.v2."
+    },
+    {
+      "module": "domain/domain/wheel/__init__.py",
+      "name": "project_wheel_lifecycles",
+      "reason": "Retired legacy Wheel v1 lifecycle projector after Aliyun production verified 0 wheel_event.v1 rows; project_wheel_branches is canonical."
+    },
+    {
+      "module": "domain/domain/wheel/_common.py",
+      "name": "WHEEL_EVENT_SCHEMA_V1",
+      "reason": "Retired legacy Wheel v1 event schema constant from internal _common module after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "domain/domain/wheel/_common.py",
+      "name": "WHEEL_EVENT_TYPES_V1",
+      "reason": "Retired legacy Wheel v1 event type subset constant from internal _common module after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "domain/domain/wheel/events.py",
+      "name": "build_legacy_wheel_event",
+      "reason": "Retired legacy Wheel v1 event builder from wheel/events.py after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "domain/domain/wheel/intents.py",
+      "name": "build_legacy_wheel_called_away_event_from_call_assignment",
+      "reason": "Retired legacy Wheel v1 called-away event builder from wheel/intents.py after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "domain/domain/wheel/projection.py",
+      "name": "project_wheel_lifecycles",
+      "reason": "Retired legacy Wheel v1 lifecycle projector from wheel/projection.py after Aliyun production verified 0 wheel_event.v1 rows."
+    },
+    {
+      "module": "scripts/benchmark_runtime_portfolio_snapshot.py",
+      "name": "*",
+      "reason": "Retired benchmark script for the unused runtime_portfolio_snapshot shadow subsystem after Aliyun production verified 0 snapshot files."
+    },
+    {
+      "module": "src/application/bot/channel_facade.py",
+      "name": "run_channel_request",
+      "reason": "Retired Stage 0b legacy channel model harness stub that unconditionally returned LEGACY_MODEL_PATH_DISABLED with zero production callers."
+    },
+    {
+      "module": "src/application/bot/control/model_operations.py",
+      "name": "*",
+      "reason": "Retired remaining handle_model_operation Stage 0b stub module after /model control commands were retired and proven unused."
+    },
+    {
+      "module": "src/application/candidate_evidence_history.py",
+      "name": "load_historical_candidate_snapshot_bundle",
+      "reason": "Retired historical candidate snapshot v1/v3 legacy loader after Aliyun production verified 0 v1/v3 candidate manifests across all runs."
+    },
+    {
+      "module": "src/application/config_switch_migration.py",
+      "name": "*",
+      "reason": "Retired completed one-off config switch migration module after Aliyun production verified canonical config.yaml convergence."
+    },
+    {
+      "module": "src/application/daily_decision_brief_repository.py",
+      "name": "list_pending_legacy_daily_brief_deliveries",
+      "reason": "Retired pre-fanout legacy daily brief drain selector after Aliyun production verified 0 pending legacy daily brief delivery state files."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "apply_lifecycle_migration_manifest",
+      "reason": "Retired completed one-off lifecycle migration manifest apply re-export after Aliyun production verified 0 active legacy lifecycle cases."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "apply_trade_attribution_migration",
+      "reason": "Retired completed one-off trade attribution migration apply re-export after Aliyun production verified all scopes on trade_attribution.v2."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "build_lifecycle_migration_inventory",
+      "reason": "Retired completed one-off lifecycle migration inventory re-export after Aliyun production verified lifecycle convergence."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "build_lot_identity_migration_inventory",
+      "reason": "Retired completed one-off lot-identity migration inventory re-export after Aliyun production verified 0 retired columns and 0 missing contract_key lots."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "preview_trade_attribution_migration",
+      "reason": "Retired completed one-off trade attribution migration preview re-export after Aliyun production verified all scopes on trade_attribution.v2."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "select_lifecycle_migration_targets",
+      "reason": "Retired completed one-off lifecycle migration target selector re-export after Aliyun production verified lifecycle convergence."
+    },
+    {
+      "module": "src/application/ledger/api.py",
+      "name": "verify_lot_identity_migration",
+      "reason": "Retired completed one-off lot-identity migration verifier re-export after Aliyun production verified trusted projection heads."
+    },
+    {
+      "module": "src/application/ledger/lifecycle_migration.py",
+      "name": "*",
+      "reason": "Retired completed one-off lifecycle migration module after Aliyun production verified 0 active legacy cases and 0 legacy notification outbox rows."
+    },
+    {
+      "module": "src/application/ledger/lot_identity_migration.py",
+      "name": "*",
+      "reason": "Retired completed one-off lot-identity migration module after Aliyun production verified 0 retired columns, 0 missing contract_keys, and trusted heads."
+    },
+    {
+      "module": "src/application/ledger/trade_attribution_migration.py",
+      "name": "*",
+      "reason": "Retired completed one-off trade attribution v2 migration module after Aliyun production verified all 4 account/market scopes on trade_attribution.v2."
+    },
+    {
+      "module": "src/application/runtime_portfolio_snapshot.py",
+      "name": "*",
+      "reason": "Retired unused runtime_portfolio_snapshot shadow subsystem with zero production readers after Aliyun production verified 0 generated artifacts."
+    },
+    {
+      "module": "src/application/service_drift.py",
+      "name": "migrate_service_credentials",
+      "reason": "Retired completed shared feishu-agent-credential migration workflow after Aliyun production verified per-unit zzzz-secret-credentials.conf convergence."
+    },
+    {
+      "module": "src/application/strategy_scan_status.py",
+      "name": "validate_strategy_scan_status_index_v2",
+      "reason": "Privatized internal experience-mode v2 status index validator to _validate_strategy_scan_status_index_v2 after removing historical v2 public callers."
+    },
+    {
+      "module": "src/application/strategy_scan_status.py",
+      "name": "validate_strategy_scan_status_index_v4",
+      "reason": "Retired unused v4 strategy scan status index validator after Aliyun production verified 0 status index v4 artifacts across all runs."
+    },
+    {
+      "module": "src/application/tick_account_execution.py",
+      "name": "RuntimePortfolioSnapshotShadowTask",
+      "reason": "Retired runtime_portfolio_snapshot shadow task dataclass alongside the unused runtime_portfolio_snapshot subsystem."
+    },
+    {
+      "module": "src/application/tick_account_execution.py",
+      "name": "publish_runtime_portfolio_snapshot_shadows",
+      "reason": "Retired runtime_portfolio_snapshot shadow publisher alongside the unused runtime_portfolio_snapshot subsystem."
+    },
+    {
+      "module": "src/application/trades/attribution.py",
+      "name": "run_attribution_admin",
+      "reason": "Retired completed one-off trade attribution admin migration command handler after all Aliyun scopes converged on trade_attribution.v2."
+    },
+    {
+      "module": "src/application/wheel/candidate_snapshot.py",
+      "name": "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1",
+      "reason": "Retired legacy wheel_candidate_snapshot.v1 schema constant and validation branches after Aliyun production verified 0 v1/v2 snapshots."
     }
   ]
 }

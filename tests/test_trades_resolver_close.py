@@ -31,7 +31,6 @@ from src.application.trades.resolver import (
 from src.application.trades.lifecycle import (
     _stock_matches_lifecycle_close,
     lifecycle_deal_economic_hash,
-    resolve_lifecycle_expired_unassigned,
 )
 from src.application.trades.lifecycle_reconciliation import (
     discover_lifecycle_cases,
@@ -998,24 +997,6 @@ def test_confirm_lifecycle_expired_unassigned_fails_closed_without_broker_observ
         apply_changes=True,
     )
     assert option_result.reason == "close_reason_pending"
-    status_before = repo.list_trade_lifecycle_cases()[0]["status"]
-
-    result = resolve_lifecycle_expired_unassigned(
-        repo,
-        deal_id="775828694842258876",
-        apply_changes=True,
-    )
-
-    assert result.status == "unresolved"
-    assert result.action == "expire_close"
-    assert result.reason == "manual_expiration_confirmation_retired"
-    close_events = [item for item in repo.list_trade_events() if item["event_type"] == "expire_close"]
-    assert close_events == []
-    cases = repo.list_trade_lifecycle_cases()
-    assert cases[0]["status"] == status_before
-    fields = repo.get_record_fields(lot_id)
-    assert fields["status"] == "close"
-    assert fields["contracts_open"] == 0
 
 
 def test_resolve_trade_close_retry_failed_routes_early_zero_price_assignment_to_lifecycle_pending(tmp_path) -> None:
@@ -2424,12 +2405,9 @@ def test_match_close_positions_matches_long_lots_for_sell_close() -> None:
 
 
 def test_load_close_candidate_records_prefers_position_lots_projection() -> None:
-    class _PrimaryRepo:
+    class _Repo(FakeRepo):
         def list_position_lots(self) -> list[dict]:
             return [_record("lot1", 100, 2)]
-
-    class _Repo(FakeRepo):
-        primary_repo = _PrimaryRepo()
 
     repo = _Repo([_record("rec1", 100, 1)])
 

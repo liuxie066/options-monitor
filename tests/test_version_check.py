@@ -366,7 +366,7 @@ def test_bundled_version_checks_published_release_without_git(tmp_path, monkeypa
                                   run_cmd=lambda *a, **k: pytest.fail('Git called by bundled install'))
     assert result['ok'] and result['update_available'] and result['release_tag'] == 'v1.2.4'
     assert calls == [('latest', runtime_bundle.REPOSITORY)]
-    assert manifest_calls == [(tmp_path.resolve(), {'allow_legacy_bundle': True})]
+    assert manifest_calls == [(tmp_path.resolve(), {})]
 
 
 def test_broken_declared_manifest_is_version_failure_without_git(tmp_path):

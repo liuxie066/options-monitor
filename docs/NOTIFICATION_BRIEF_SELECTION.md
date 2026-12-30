@@ -57,16 +57,8 @@ Daily Brief 从全部领域合格平仓行建立来源资格与 action，再由 
 
 先按所需展示量设置新分区键与总额键。旧的混合限额不能表达三个独立限额，因此不复制旧值、不据此生成新值；新键缺省时采用平仓五条、上移与下移各三条、整份四十条。新旧键并存时仅新键分配名额，但旧键仍须通过严格校验，即使新键有效也不例外。默认展示可能从旧混合五条增加到三个持仓分区合计十一条建议，消息可能变长。
 
-沿用现有迁移入口，在目标实例预览：
-
-```bash
-./om config migrate-switches --config-yaml <path> --runtime-root <root>
-```
-
-核对 `changes` 中两个旧通知展示键的路径及原值，连同该命令原有的其它开关迁移、目标文件和哈希。根层和市场层旧键均会删除，已经配置的新键与 `close_advice.max_items_per_account` 保留。非法旧值报 `CONFIG_MIGRATION_CONFLICT`，不会猜测其含义或写入源文件。配置加载不会自动迁移。
-
-使用同一命令加 `--apply --confirm`、`--expected-source-sha256 <before_sha256>`、`--expected-preview-sha256 <preview_sha256>` 才发布；沿用既有事务备份 YAML、重建已配置市场与 Bot 快照并回读。源或预览变化会拒绝旧哈希，需重新预览。再次迁移不重复删除已移除字段。该命令也可能迁移其它历史开关，须一起核对预览；详细边界见[配置开关迁移](../CONFIGURATION_GUIDE.md#配置开关迁移)。
+请直接从 `config.yaml` 删除两个旧通知展示键后，经常规 `om config build` 生成配置快照并回读；配置加载不会自动改写源文件。
 
 系统默认配置和示例不再加入旧通知展示键。保留旧键会产生弃用与新键指引；移除后不再产生这类弃用提示。已准备的历史通知 envelope 按原冻结内容重试，不用新预算改写。
 
-配置由 [`config_defaults.py`](../src/application/config_defaults.py)、[`config_validator.py`](../src/application/config_validator.py) 维护，显式迁移由 [`config_switch_migration.py`](../src/application/config_switch_migration.py) 维护。展示选择由 [`daily_decision_brief_renderer.py`](../src/application/daily_decision_brief_renderer.py) 维护，完整平仓来源与 action 组装由 [`daily_decision_brief_service.py`](../src/application/daily_decision_brief_service.py) 维护，策略资格由 [`close_advice.py`](../domain/domain/close_advice.py) 所属领域 owner 判断。
+配置由 [`config_defaults.py`](../src/application/config_defaults.py)、[`config_validator.py`](../src/application/config_validator.py) 维护。展示选择由 [`daily_decision_brief_renderer.py`](../src/application/daily_decision_brief_renderer.py) 维护，完整平仓来源与 action 组装由 [`daily_decision_brief_service.py`](../src/application/daily_decision_brief_service.py) 维护，策略资格由 [`close_advice.py`](../domain/domain/close_advice.py) 所属领域 owner 判断。

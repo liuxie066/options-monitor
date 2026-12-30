@@ -34,11 +34,7 @@ def data_config_candidates(*, base: Path) -> list[Path]:
 
 
 def default_data_config_path(*, base: Path) -> Path:
-    candidates = data_config_candidates(base=base)
-    for item in candidates:
-        if item.exists():
-            return item
-    return candidates[0]
+    return (Path(base).resolve() / "portfolio.runtime.json").resolve()
 
 
 def resolve_data_config_path(*, base: Path, data_config: str | Path | None) -> Path:

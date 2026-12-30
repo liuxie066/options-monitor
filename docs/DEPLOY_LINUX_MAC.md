@@ -153,39 +153,6 @@ cd "$REPO"
 `OM_SECRET_BACKEND=env`，也不需要修改 Incus 宿主配置。两种安全交付模式都会从服务进程环境中
 移除固定注册表里的旧 secret env 名；env-file 只保留非秘密配置。
 
-以下 `--include-feishu-agent-credential` 是存量迁移兼容路径，不得与推荐开关同时使用：
-
-```bash
---include-feishu-agent-credential
-```
-
-这是显式 opt-in，只支持 systemd。它会把以下不含明文秘密的资产纳入同一个 `service.profile.json` 和 service drift 契约：
-
-- `/etc/systemd/system/options-monitor-feishu-agent-credential.service`；
-- `/usr/local/libexec/options-monitor-materialize-feishu-agent-credential`，权限 `0755`；
-- 每个由该 profile 生成的非 OpenD options-monitor service 下的 `zzzz-feishu-agent-credential.conf` drop-in。
-
-默认读取 `/etc/credstore.encrypted/pm-feishu-agent-app-secret` 和 `/etc/credstore.encrypted/om-feishu-holdings-app-secret`，将解密结果原子写入 tmpfs 上的 `/run/credentials/options-monitor-feishu-agent.env`，权限为 `0440 root:<deploy_user>`。渲染和 drift 不会创建、修改或输出加密凭据；这两个 credential store 必须由运维事先独立配置。OpenD 不读取 Feishu 凭据，因此不会添加该 drop-in。
-
-存量主机不要手工改写 `service.profile.json`。升级到包含新模式的 release 后，使用受控迁移命令：
-
-```bash
-./om service credentials-migrate \
-  --repo-root /opt/options-monitor/current \
-  --runtime-root /var/lib/options-monitor \
-  --secret-credential-delivery runtime-files
-
-# 核对 dry-run 后才执行
-./om service credentials-migrate \
-  --repo-root /opt/options-monitor/current \
-  --runtime-root /var/lib/options-monitor \
-  --secret-credential-delivery runtime-files \
-  --confirm --yes
-```
-
-命令不运行 oneshot/timer 业务服务，不修改加密 store；它会在新长运行消费者重启成功后退役旧共享 env 明文。
-详细的预检、回滚和残余验证契约见 [Secret Storage](SECRET_STORAGE.md)。
-
 如果要启用远端自动升级，建议 `$REPO` 使用 `/opt/options-monitor/current` 这样的 symlink 布局，并额外传：
 
 ```bash
@@ -293,25 +260,6 @@ Linux 定时器每 15 分钟执行一次。启用质量监控时，常规质量�
 
 渲染的 `options-monitor-trade-intake.service` 通过 `OnFailure=options-monitor-trade-intake-alert.service` 处理终止态；告警 unit 是按需触发的 oneshot，不单独 `enable`。它运行 `./om run service-failure-alert`，从生成的 runtime config 选择现有通知路由并记录发送结果。安装新模板及其凭据 drop-in 后仍需按受控部署流程执行 `daemon-reload`；仅更新仓库源码不会改变已安装 unit。
 
-如果 render 时传了 `--include-feishu-agent-credential`，先确认加密凭据已经存在，再安装 helper 和 drop-in：
-
-```bash
-sudo test -f /etc/credstore.encrypted/pm-feishu-agent-app-secret
-sudo test -f /etc/credstore.encrypted/om-feishu-holdings-app-secret
-sudo install -D -m 0755 \
-  /tmp/options-monitor-service/systemd/libexec/options-monitor-materialize-feishu-agent-credential \
-  /usr/local/libexec/options-monitor-materialize-feishu-agent-credential
-while IFS= read -r source; do
-  relative="${source#/tmp/options-monitor-service/systemd/}"
-  sudo install -D -m 0644 "$source" "/etc/systemd/system/$relative"
-done < <(find /tmp/options-monitor-service/systemd -type f -name zzzz-feishu-agent-credential.conf -print)
-sudo systemctl daemon-reload
-sudo systemctl enable --now options-monitor-feishu-agent-credential.service
-sudo systemctl show --property=Result --value options-monitor-feishu-agent-credential.service
-```
-
-最后一条必须输出 `success`。不要在 shell 中解密或回显 credential store 内容。
-
 如果 render 时传了 `--include-auto-upgrade`，再启用升级 timer：
 
 ```bash
@@ -323,16 +271,6 @@ sudo systemctl enable --now options-monitor-upgrade.timer
 `/opt/options-monitor/current`。`service render` 的默认仓库路径也来自调用入口，不再使用当前工作目录。
 管理其他 checkout 或实例时，显式传入 `--repo-root` 和对应的 `--runtime-root`；实例归属检查保持严格。
 已被旧命令改成具体 release 路径的单元，仍需显式指定正确的链接路径，先预览，再按受控流程确认并读回。
-
-对于原先把 credential unit 放在 `/usr/lib/systemd/system/` 的存量主机，升级到首个包含此能力的 release 后需要做一次显式收编：
-
-```bash
-./om service drift --runtime-root "$RUNTIME"
-./om service drift --runtime-root "$RUNTIME" --confirm
-./om service drift --runtime-root "$RUNTIME"
-```
-
-第一条应显示 `legacy_feishu_agent_credential_inferred`；第二条会把 unit 收编到 `/etc/systemd/system/`、补齐 helper/drop-in 并把显式 opt-in 写回 profile；第三条应返回 clean。首次升级进程是由旧 release 启动的，但切换 release 后的这次 reconcile 以子进程调用**新 release 自己的 `om service drift --confirm`**，因此新 release 才提供的收编逻辑会生效；切换**之前**的准备步骤（env 分析、config 重建、凭据物化）仍由旧 release 执行。收编完成后，后续手动和 06:10 自动升级都会从 profile 保留该意图并自动 reconcile。在仍需要回滚到不识别新 profile 字段的旧 release 期间，保留 `/usr/lib/systemd/system/` 下的 legacy unit；drift 不会自动删除它。
 
 `options-monitor-auto-close-us.timer` 每天纽约时间 00:07、`options-monitor-auto-close-hk.timer` 每天香港时间 00:05 检查到期持仓，含周末；systemd 使用 IANA 时区与 `Persistent=true`，自动随美股夏冬令时调整；另有仅用于到期维护的 `OnBootSec=2min`，让重启前已触发但中断的尝试按原预算恢复。Persistent 记录触发时间，不是成功完成标记。服务入口为 `scripts/auto_close_schedule.sh --market us|hk --config <runtime JSON> --accounts <允许账户> --runtime-root <runtime> --apply --yes`。它复用项目 Python selector，仅检查市场时钟与调度 checkpoint，真正到点才调用原 `./om option-positions auto-close-expired --apply --yes --quiet`。人工维护命令没有新增日期门禁或自动重试。这里使用 `--yes` 是因为非交互服务的高风险写入仍须显式确认并输出 `audit_id`。
 

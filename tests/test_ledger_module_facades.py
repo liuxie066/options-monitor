@@ -279,6 +279,7 @@ def test_giant_modules_are_thin_compatibility_facades() -> None:
             "require_option_positions_event_read_repo",
             "require_option_positions_event_write_repo",
             "require_position_projection_publication_repo",
+            "open_wheel_activation_repository",
         ],
         "writer.py": [],
         "current_decision_projection.py": [],

@@ -473,29 +473,28 @@ def test_agent_registry_collects_domain_tool_modules() -> None:
 
 def test_pure_read_allowlist_is_derived_from_registry_metadata() -> None:
     from src.application.agent_tool_registry import AGENT_TOOL_DEFINITIONS, pure_read_tool_names
-    from src.application.tool_allowlist import PURE_READ_TOOLS
 
     expected = frozenset(definition.name for definition in AGENT_TOOL_DEFINITIONS if definition.is_pure_read())
+    pure_read_tools = pure_read_tool_names()
 
-    assert PURE_READ_TOOLS == expected
-    assert pure_read_tool_names() == expected
-    assert "runtime_status" in PURE_READ_TOOLS
-    assert "scheduled_tasks_read" in PURE_READ_TOOLS
-    assert "version_check" in PURE_READ_TOOLS
-    assert "runtime_runs" in PURE_READ_TOOLS
-    assert "runtime_logs" in PURE_READ_TOOLS
-    assert "notification_perception_read" in PURE_READ_TOOLS
-    assert "symbol_resolve" in PURE_READ_TOOLS
-    assert "symbol_config_read" in PURE_READ_TOOLS
-    assert "query_cash_headroom" in PURE_READ_TOOLS
-    assert "candidate_filter_explain" in PURE_READ_TOOLS
-    assert "operation_timeline" in PURE_READ_TOOLS
-    assert "portfolio_assignment_scenario" in PURE_READ_TOOLS
-    assert "portfolio_capital_bridge" not in PURE_READ_TOOLS
-    assert "bot_trace" not in PURE_READ_TOOLS
-    assert "scan_opportunities" not in PURE_READ_TOOLS
-    assert "manage_symbols" not in PURE_READ_TOOLS
-    assert "research" not in PURE_READ_TOOLS
+    assert pure_read_tools == expected
+    assert "runtime_status" in pure_read_tools
+    assert "scheduled_tasks_read" in pure_read_tools
+    assert "version_check" in pure_read_tools
+    assert "runtime_runs" in pure_read_tools
+    assert "runtime_logs" in pure_read_tools
+    assert "notification_perception_read" in pure_read_tools
+    assert "symbol_resolve" in pure_read_tools
+    assert "symbol_config_read" in pure_read_tools
+    assert "query_cash_headroom" in pure_read_tools
+    assert "candidate_filter_explain" in pure_read_tools
+    assert "operation_timeline" in pure_read_tools
+    assert "portfolio_assignment_scenario" in pure_read_tools
+    assert "portfolio_capital_bridge" not in pure_read_tools
+    assert "bot_trace" not in pure_read_tools
+    assert "scan_opportunities" not in pure_read_tools
+    assert "manage_symbols" not in pure_read_tools
+    assert "research" not in pure_read_tools
 
 
 def test_write_request_policy_is_tool_permission_driven() -> None:

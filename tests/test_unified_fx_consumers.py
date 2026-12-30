@@ -173,13 +173,15 @@ def test_legacy_2026_calendar_evidence_remains_valid_for_2026_and_rejected_for_2
         ) == (None, "fx_provenance_invalid")
 
 
-def test_read_only_compatibility_loader_uses_calendar_instead_of_age_cutoff(tmp_path, monkeypatch):
+def test_read_only_cached_projection_uses_calendar_instead_of_age_cutoff(tmp_path, monkeypatch):
     cache = tmp_path / "rate_cache.json"
     cache.write_text(json.dumps(quote()))
     monkeypatch.setattr(fx, "_utc_now", lambda: at("2026-10-07T12:00:00"))
-    assert fx.load_exchange_rate_info(cache_path=cache, max_age_hours=24)["rates"]["HKDCNY"] == 0.92
+    cached = fx.get_cached_exchange_rates(cache_path=cache)
+    assert fx.project_exchange_rate_snapshot(cached, purpose="display")["rates"]["HKDCNY"] == 0.92
     monkeypatch.setattr(fx, "_utc_now", lambda: at("2026-10-08T09:30:00"))
-    assert fx.load_exchange_rate_info(cache_path=cache, max_age_hours=24)["rates"] == {}
+    cached = fx.get_cached_exchange_rates(cache_path=cache)
+    assert fx.project_exchange_rate_snapshot(cached, purpose="display")["rates"] == {}
 
 
 def test_holiday_backfill_preview_apply_replay_and_later_quote_preserve_snapshot(tmp_path):

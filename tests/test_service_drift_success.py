@@ -189,7 +189,7 @@ def runtime_drift_query(tmp_path, monkeypatch, request):
     ):
         monkeypatch.setattr(status_owner, name, forbidden(name))
     if getattr(request, "param", None) != "actual-owner":
-        for name in ("_expected_bundle_from_profile", "_effective_profile_with_legacy_feishu_credential"):
+        for name in ("_expected_bundle_from_profile",):
             monkeypatch.setattr(drift_owner, name, forbidden(name))
     for module in (status_owner, drift_owner):
         monkeypatch.setattr(module, "subprocess", SimpleNamespace(
@@ -433,21 +433,6 @@ def test_runtime_status_retains_actual_unknown_drift(runtime_drift_query, tmp_pa
         assert target not in output
         assert source["profile_path"] not in output
     assert fixture["inventory"]() == before
-
-
-@pytest.mark.parametrize("include_timer", [
-    pytest.param(False, id="credential-only"), pytest.param(True, id="credential-and-timer"),
-])
-def test_secret_migration_unknown_filter_preserves_credential_exclusion(include_timer):
-    from src.application.service_drift import FEISHU_AGENT_CREDENTIAL_SERVICE, _unrelated_secret_migration_drift
-
-    timer = "options-monitor-projection-verify.timer"
-    units = [FEISHU_AGENT_CREDENTIAL_SERVICE, *([timer] if include_timer else [])]
-    source = {"activation_unknown_units": units}
-    before = deepcopy(source)
-    result = _unrelated_secret_migration_drift(source)
-    assert result == ({"activation_unknown_units": [timer]} if include_timer else {})
-    assert source == before
 
 
 @pytest.mark.parametrize("action", ["is-active", "is-enabled", "show"])

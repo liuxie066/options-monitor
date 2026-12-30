@@ -840,7 +840,7 @@ def _delegated_lifecycle_cases_by_deal(
     )
     if not accounts:
         return {}
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if not callable(getattr(candidate, "read_lifecycle_account_rows", None)):
         # A repository without the coherent reader cannot prove delegation. Keep
         # pending rows actionable while preserving terminal-evidence repair.

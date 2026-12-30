@@ -191,7 +191,7 @@ def test_evidence_refresh_keeps_market_time_and_revalidates(monkeypatch, tmp_pat
     monkeypatch.setattr(mod, 'build_ready_futu_quote_gateway', lambda **kw: _ListGateway())
     monkeypatch.setattr(mod, 'get_underlier_observations', lambda *a, **kw: {'US.NVDA': observation})
     result = _refresh(mod, cfg={}, host='localhost', port=11111, base_dir=tmp_path,
-                      now_ms=lambda: stamp, preserve_evidence=True)
+                      now_ms=lambda: stamp)
     quote = result.quote_snapshots[0]
     assert quote['quote_time_ms'] == stamp - 30_000
     assert quote['quote_observed_at_ms'] == stamp

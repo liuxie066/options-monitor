@@ -165,27 +165,45 @@ def test_capacity_counts_booked_calls_once_and_refuses_mismatch_or_stale():
     assert "broker_ledger_positions_mismatch" in mismatched["reason_codes"]
     assert mismatched["evidence_complete"] is False
     assert "account_stock_capacity_exceeded" not in mismatched["reason_codes"]
-    from test_wheel_strategy import _started_event, _assignment_trade, _assigned_stock
-    from domain.domain.wheel import build_legacy_wheel_event, project_wheel_branches
-    intent = build_legacy_wheel_event(event_id="invalid-units", account="lx", lot_id="assigned-stock-assign-put",
+    from test_wheel_strategy import _assignment_trade, _assigned_stock
+    from domain.domain.wheel import build_wheel_event, project_wheel_branches
+    branch_events = [
+        build_wheel_event(
+            event_id="branch-created", account="lx",
+            wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
+            event_type="wheel_branch_created", occurred_at_ms=2000, recorded_at_ms=2001,
+            source_trade_event_id="assign-put",
+            payload={"direction": "call", "symbol": "NVDA", "request_id": "assignment:assign-put"},
+        ),
+        build_wheel_event(
+            event_id="branch-started", account="lx",
+            wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
+            event_type="wheel_branch_decided", occurred_at_ms=2001, recorded_at_ms=2002,
+            payload={"decision": "start", "actor": "tester", "request_id": "start-1"},
+        ),
+    ]
+    intent = build_wheel_event(event_id="invalid-units", account="lx",
+        wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
         event_type="wheel_call_intent_created",
         occurred_at_ms=2100, recorded_at_ms=2101, intent_id="invalid-units",
         payload={"contracts": 1, "multiplier": "100.5", "expires_at_ms": now + 9000})
     branches = project_wheel_branches(
-        [_started_event(), intent], [_assignment_trade()], [], _assigned_stock(), now)
+        [*branch_events, intent], [_assignment_trade()], [], _assigned_stock(), now)
     unknown = trade_attribution_capacity_check(**{**args, "wheel_read_model": {"wheel_branches": branches}}, now_ms=now)
     assert "capacity_basis_unavailable" in unknown["reason_codes"]
     for conflict_type in ("creation", "consumption"):
-        created = build_legacy_wheel_event(event_id="created", account="lx", lot_id="assigned-stock-assign-put",
+        created = build_wheel_event(event_id="created", account="lx",
+            wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
             event_type="wheel_call_intent_created",
             occurred_at_ms=2100, recorded_at_ms=2100, intent_id="conflicted",
             payload={"contracts": 1, "multiplier": 100, "expires_at_ms": now + 9000})
-        conflicting = build_legacy_wheel_event(event_id="conflicting", account="lx", lot_id="assigned-stock-assign-put",
+        conflicting = build_wheel_event(event_id="conflicting", account="lx",
+            wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
             event_type="wheel_call_intent_created" if conflict_type == "creation" else "wheel_call_intent_consumed",
             occurred_at_ms=2200, recorded_at_ms=2200, intent_id="conflicted", source_trade_event_id="unknown-fill",
             payload={"contracts": 1, "multiplier": 100, "expires_at_ms": now + 9000})
         branch = project_wheel_branches(
-            [_started_event(), created, conflicting], [_assignment_trade()], [], _assigned_stock(), now)[0]
+            [*branch_events, created, conflicting], [_assignment_trade()], [], _assigned_stock(), now)[0]
         assert not branch["active_intent_ids"] and branch["active_intent_reserved_shares"] is None
         assert "intent_" + conflict_type + "_conflict" in branch["reason_codes"]
         check = lambda value: trade_attribution_capacity_check(**{**args, "wheel_read_model": {"wheel_branches": [value]}}, now_ms=now)

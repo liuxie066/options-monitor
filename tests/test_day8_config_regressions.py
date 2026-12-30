@@ -647,7 +647,7 @@ def test_stage2_hard_rejects_all_combo_yield_and_combo_reconciliation_in_yaml_an
 
     # YAML authoring hard-rejects even inert combo_yield: {enabled: False} / False.
     for val in (False, {"enabled": False}, True, {"enabled": True}):
-        with pytest.raises(AgentToolError, match=r"combo_yield has been retired; run om config migrate-switches"):
+        with pytest.raises(AgentToolError, match=r"combo_yield has been retired; remove it explicitly from config.yaml"):
             _yaml_config(tmp_path, override={"combo_yield": val})
 
     # Runtime JSON validator hard-rejects all combo_yield values, including {enabled: False}.
@@ -662,7 +662,7 @@ def test_stage2_hard_rejects_all_combo_yield_and_combo_reconciliation_in_yaml_an
 
     # Runtime JSON validator hard-rejects trade_intake.combo_reconciliation, even all 'off'.
     for bad_recon in ({"accounts": {"lx": "off"}}, {"accounts": {}}, {}, None, False):
-        with pytest.raises(SystemExit, match=r"trade_intake\.combo_reconciliation has been retired; run om config migrate-switches"):
+        with pytest.raises(SystemExit, match=r"trade_intake\.combo_reconciliation has been retired; remove it explicitly from config.yaml"):
             validate_config(_runtime(accounts=["lx"], trade_intake={"combo_reconciliation": bad_recon}))
 
 

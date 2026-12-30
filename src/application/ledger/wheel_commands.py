@@ -6,7 +6,7 @@ from typing import Any, Mapping
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.wheel import (
-    plan_wheel_manual_end, plan_wheel_branch_decision, build_legacy_wheel_event, build_wheel_event,
+    plan_wheel_manual_end, plan_wheel_branch_decision, build_wheel_event,
     project_wheel_linkage_candidates,
 )
 from src.application.ledger.assigned_stock_projection import (
@@ -1576,11 +1576,6 @@ def _reject_wheel_call_linkage(
             expected_input_hash=values["expected_input_hash"],
             expected_batch_generation_hash=values["expected_batch_generation_hash"],
         )
-        batch = next(
-            item
-            for item in model["batches"]
-            if item["stock_lot_id"] == values["stock_lot_id"]
-        )
         digest = canonical_sha256(
             {
                 "account": values["account"],
@@ -1589,12 +1584,7 @@ def _reject_wheel_call_linkage(
                 "request_id": values["request_id"],
             }
         )[:24]
-        event_builder = (
-            build_legacy_wheel_event
-            if batch.get("legacy_call_adapter")
-            else build_wheel_event
-        )
-        event = event_builder(
+        event = build_wheel_event(
             event_id=f"wheel-call-linkage-rejected:{digest}",
             account=values["account"],
             lot_id=values["stock_lot_id"],

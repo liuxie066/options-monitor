@@ -191,10 +191,6 @@ from src.application.ledger.lot_resolver import (
     contract_key_from_lot_fields,
     lot_contract_value,
 )
-from src.application.ledger.lot_identity_migration import (
-    build_lot_identity_migration_inventory,
-    verify_lot_identity_migration,
-)
 from src.application.ledger.position_projection_migration import (
     ACCEPTANCE_SCHEMA as POSITION_PROJECTION_ACCEPTANCE_SCHEMA,
     activate_position_projection_checkpoints,
@@ -283,13 +279,8 @@ from src.application.ledger.combo_membership import (
     validate_combo_group_membership,
     validate_combo_pair_success,
 )
-from src.application.ledger.combo_reconciliation import (
+from src.application.ledger.queries import (
     list_combo_pair_inferences,
-)
-from src.application.ledger.lifecycle_migration import (
-    apply_lifecycle_migration_manifest,
-    build_lifecycle_migration_inventory,
-    select_lifecycle_migration_targets,
 )
 from src.application.ledger.lifecycle_overlay import (
     lifecycle_evidence_facts,
@@ -339,10 +330,10 @@ from src.application.ledger.notification_outbox import (
 )
 from src.application.ledger.repository import (
     POSITION_PROJECTION_SCHEMA,
+    open_wheel_activation_repository,
     with_sqlite_repo_transaction,
     with_sqlite_repo_writer_lock,
 )
-from src.application.ledger.wheel_repository import open_wheel_activation_repository
 from src.application.ledger.writer import (
     record_lifecycle_attempt_audit_atomically,
     record_lifecycle_observation_attempt_atomically,
@@ -379,7 +370,6 @@ from .trade_attribution import (
     record_trade_attribution_conflicts,
     trade_attribution_facts_from_events,
 )
-from .trade_attribution_migration import preview_trade_attribution_migration, apply_trade_attribution_migration
 
 from src.application.ledger.wheel_commands import (
     end_wheel_lifecycle, decide_wheel_branch, reject_wheel_call_linkage, reject_wheel_linkage,
@@ -495,7 +485,6 @@ __all__ = [
     "read_trade_attribution_snapshot",
     "open_trade_attribution_snapshot_reader",
     "read_trade_attribution_policy",
-    "preview_trade_attribution_migration", "apply_trade_attribution_migration",
     "trade_attribution_facts_from_events", "record_trade_attribution_conflict",
     "record_trade_attribution_conflicts",
     "contract_key_from_lot_fields",
@@ -514,7 +503,6 @@ __all__ = [
     "accept_option_close_evidence",
     "advance_lifecycle_case_state",
     "build_source_consumption_claim",
-    "apply_lifecycle_migration_manifest",
     "CashConversionBackfillResult",
     "ActualOrderFee",
     "backfill_cash_conversions",
@@ -533,7 +521,6 @@ __all__ = [
     "read_wheel_activation_windows_read_only",
     "broker_execution_identity",
     "execution_identity_from_input",
-    "build_lifecycle_migration_inventory",
     "BATCH_RENDERER_VERSION",
     "BATCH_RETRY_BACKOFF_MS",
     "CLAIM_LEASE_MS",
@@ -574,7 +561,6 @@ __all__ = [
     "activate_position_projection_checkpoints",
     "apply_position_projection_migration",
     "build_position_projection_migration_inventory",
-    "build_lot_identity_migration_inventory",
     "decision_state_snapshot",
     "decision_state_snapshot_from_rows",
     "decision_state_snapshots_from_rows_many",
@@ -722,7 +708,6 @@ __all__ = [
     "resolve_manual_position_close_target",
     "resolve_position_lot_snapshots",
     "run_position_projection_in_transaction",
-    "select_lifecycle_migration_targets",
     "summarize_position_lot_shadow_status",
     "summarize_broker_trade_close_candidates",
     "finalize_current_decision_projection",
@@ -747,7 +732,6 @@ __all__ = [
     "verify_current_decision_projection_migration",
     "verify_lifecycle_attempt_run_seal",
     "verify_position_lot_projection",
-    "verify_lot_identity_migration",
     "verify_position_projection_migration",
     "verify_current_decision_projection",
     "with_sqlite_repo_transaction",

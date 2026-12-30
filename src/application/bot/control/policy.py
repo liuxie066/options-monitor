@@ -6,10 +6,11 @@ from typing import Callable
 from typing import Any
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.agent_tool_registry import get_tool_definition
+from src.application.agent_tool_registry import get_tool_definition, pure_read_tool_names
 from src.application.bot.control.config_loader import require_inbound_channel
 from src.application.settings import build_effective_env
-from src.application.tool_allowlist import PURE_READ_TOOLS
+
+PURE_READ_TOOLS = pure_read_tool_names()
 
 
 @dataclass(frozen=True)

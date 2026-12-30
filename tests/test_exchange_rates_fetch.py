@@ -120,16 +120,6 @@ def test_exchange_rate_observation_without_timestamp_is_stale() -> None:
     )
 
 
-def test_load_exchange_rate_info_rejects_cache_without_pair_times(tmp_path: Path) -> None:
-    from src.infrastructure.exchange_rates import load_exchange_rate_info
-
-    cache_path = _write_cache(tmp_path / "rate_cache.json", {"USDCNY": 7.21}, OPEND_SOURCE)
-
-    out = load_exchange_rate_info(cache_path=cache_path, fetch_latest_on_miss=False)
-
-    assert out is None
-
-
 def test_exchange_rate_cache_rejects_non_opend_source(tmp_path: Path) -> None:
     from src.infrastructure.exchange_rates import get_cached_exchange_rates
 
@@ -163,22 +153,6 @@ def test_exchange_rate_boundaries_reject_invalid_present_rate(
 
     assert exchange_rate_observation_status(payload, max_age_hours=24) == "unavailable"
     assert get_cached_exchange_rates(cache_path=cache_path, max_age_hours=24) is None
-
-def test_get_usd_per_cny_uses_shared_state_cache(tmp_path: Path, monkeypatch) -> None:
-    from src.infrastructure import exchange_rates
-
-    calls: list[Path] = []
-
-    def _fake_rates(*, cache_path: Path, **_kwargs):  # type: ignore[no-untyped-def]
-        calls.append(Path(cache_path))
-        return {"rates": {"USDCNY": 7.25}}
-
-    monkeypatch.setattr(exchange_rates, "get_exchange_rates_or_fetch_latest", _fake_rates)
-
-    out = exchange_rates.get_usd_per_cny_exchange_rate(tmp_path)
-
-    assert out == 1.0 / 7.25
-    assert calls == [(tmp_path / "output_shared" / "state" / "rate_cache.json").resolve()]
 
 
 def test_parse_tencent_response() -> None:

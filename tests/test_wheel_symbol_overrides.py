@@ -227,12 +227,12 @@ def test_sealed_policy_evidence_and_brief_use_same_snapshot(tmp_path):
 @pytest.mark.parametrize('field,value', [('effective_policy', []), ('policy_rejections', {}),
                                        ('policy_rejections', [{'stage': 3}])])
 def test_snapshot_rejects_malformed_optional_evidence(field, value):
-    from src.application.wheel.candidate_snapshot import _batches, WHEEL_CANDIDATE_SNAPSHOT_SCHEMA
+    from src.application.wheel.candidate_snapshot import _batches
     from src.application.candidate_snapshot_contract import CandidateSnapshotContractError
     row = {'wheel_branch_id': 'one', 'direction': 'call', 'account': 'lx', 'batch_generation_hash': 'a'*64,
            'projection_hash': 'b'*64, field: value}
     with pytest.raises(CandidateSnapshotContractError):
-        _batches([row], account='lx', schema_version=WHEEL_CANDIDATE_SNAPSHOT_SCHEMA)
+        _batches([row], account='lx')
 
 
 def test_empty_overlay_matches_preimplementation_hashes():
@@ -280,13 +280,13 @@ def test_unscanned_sibling_does_not_inherit_contract_evidence(direction, skip):
 
 @pytest.mark.parametrize('stage', [True, False])
 def test_snapshot_rejects_boolean_stage(stage):
-    from src.application.wheel.candidate_snapshot import _batches, WHEEL_CANDIDATE_SNAPSHOT_SCHEMA
+    from src.application.wheel.candidate_snapshot import _batches
     from src.application.candidate_snapshot_contract import CandidateSnapshotContractError
     row = {'wheel_branch_id': 'one', 'direction': 'call', 'account': 'lx', 'batch_generation_hash': 'a'*64,
            'projection_hash': 'b'*64, 'policy_rejections': [{'stage': stage, 'rule': 'risk_delta',
              'threshold': .3, 'contract_count': 1, 'sample': {'contract_symbol': 'one'}}]}
     with pytest.raises(CandidateSnapshotContractError):
-        _batches([row], account='lx', schema_version=WHEEL_CANDIDATE_SNAPSHOT_SCHEMA)
+        _batches([row], account='lx')
 
 
 @pytest.mark.parametrize('key', ['NVDA.other', 'NVDA.cc', 'NVDA.csp', 'NVDA.CALL', 'BRK.B.foo', 'nvda.other', 'brk.b.foo'])

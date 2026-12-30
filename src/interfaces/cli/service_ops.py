@@ -22,7 +22,6 @@ from src.application.service_deploy import (
 )
 from src.application.service_drift import (
     SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
-    migrate_service_credentials,
     service_drift,
     export_service_drift,
     set_service_auto_upgrade,
@@ -89,7 +88,6 @@ def handle_service_update_command(
     service_drift_fn: Callable[..., dict[str, Any]] = service_drift,
     set_service_auto_upgrade_fn: Callable[..., dict[str, Any]] = set_service_auto_upgrade,
     capture_preserved_timer_activation_states_fn: Callable[..., dict[str, dict[str, str]]] = capture_preserved_timer_activation_states,
-    migrate_service_credentials_fn: Callable[..., dict[str, Any]] = migrate_service_credentials,
     service_cleanup_fn: Callable[..., dict[str, Any]] = service_cleanup,
     service_lifecycle_fn: Callable[..., dict[str, Any]] = service_lifecycle,
     service_upgrade_check_fn: Callable[..., dict[str, Any]] = service_upgrade_check,
@@ -197,7 +195,6 @@ def handle_service_update_command(
             wechat_clawbot_label=args.wechat_clawbot_label,
             wechat_clawbot_allowed_senders=args.wechat_clawbot_allowed_senders,
             include_quality_monitoring=bool(args.include_quality_monitoring),
-            include_feishu_agent_credential=bool(args.include_feishu_agent_credential),
             include_secret_credentials=bool(args.include_secret_credentials),
             secret_credential_delivery=args.secret_credential_delivery,
             secret_credential_store_root=args.secret_credential_store_root,
@@ -295,31 +292,6 @@ def handle_service_update_command(
             ok=bool(data.get("ok")),
             data=data,
         )
-
-    if args.command == "service" and args.service_command == "credentials-migrate":
-        confirmed = _confirmed(args)
-        data = migrate_service_credentials_fn(
-            repo_root=args.repo_root or repo_base_fn(),
-            runtime_root=args.runtime_root,
-            profile_path=args.profile_path,
-            secret_credential_delivery=args.secret_credential_delivery,
-            secret_credential_store_root=args.secret_credential_store_root,
-            confirm=confirmed,
-        )
-        data = _service_write_contract(
-            data,
-            confirmed=confirmed,
-            rollback_hint=(
-                "restore the reported service.profile.json backup and run service drift; "
-                "encrypted credential files are not modified"
-            ),
-        )
-        return build_response(
-            tool_name="service.credentials-migrate",
-            ok=bool(data.get("ok")),
-            data=data,
-        )
-
     if args.command == "service" and args.service_command == "cleanup":
         confirmed = _confirmed(args)
         data = service_cleanup_fn(

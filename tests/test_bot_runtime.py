@@ -39,7 +39,7 @@ def test_unknown_source_freeform_and_replay_never_execute(monkeypatch, tmp_path,
     def forbidden(*args, **kwargs):
         pytest.fail("unexpected model or business execution")
 
-    monkeypatch.setattr(channel_facade, "run_channel_request", forbidden)
+    assert not hasattr(channel_facade, "run_channel_request")
     for replay in (False, True):
         result = handle_bot_turn(_request(tmp_path, text), allowed_senders="u_runtime",
                                  settings=BotSettings(enabled=True), execute_tool_fn=forbidden)

@@ -45,7 +45,6 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "apply_current_decision_projection_migration": ("src.application.ledger.api", "apply_current_decision_projection_migration"),
     "apply_position_projection_migration": ("src.application.ledger.api", "apply_position_projection_migration"),
     "build_current_decision_projection_migration_inventory": ("src.application.ledger.api", "build_current_decision_projection_migration_inventory"),
-    "build_lot_identity_migration_inventory": ("src.application.ledger.api", "build_lot_identity_migration_inventory"),
     "build_position_projection_migration_inventory": ("src.application.ledger.api", "build_position_projection_migration_inventory"),
     "current_decision_projection_migration_status": ("src.application.ledger.api", "current_decision_projection_migration_status"),
     "deactivate_position_projection_checkpoints": ("src.application.ledger.api", "deactivate_position_projection_checkpoints"),
@@ -68,11 +67,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "preview_trade_event_void": ("src.application.ledger.api", "preview_trade_event_void"),
     "verify_position_lot_projection": ("src.application.ledger.api", "verify_position_lot_projection"),
     "verify_current_decision_projection_migration": ("src.application.ledger.api", "verify_current_decision_projection_migration"),
-    "verify_lot_identity_migration": ("src.application.ledger.api", "verify_lot_identity_migration"),
     "verify_position_projection_migration": ("src.application.ledger.api", "verify_position_projection_migration"),
-    "apply_lifecycle_migration_manifest": ("src.application.ledger.api", "apply_lifecycle_migration_manifest"),
-    "build_lifecycle_migration_inventory": ("src.application.ledger.api", "build_lifecycle_migration_inventory"),
-    "select_lifecycle_migration_targets": ("src.application.ledger.api", "select_lifecycle_migration_targets"),
     "run_option_positions_auto_close": ("src.application.positions.auto_close", "main"),
     "ManualCloseMatchError": ("src.application.positions.workflows", "ManualCloseMatchError"),
     "execute_manual_adjust": ("src.application.positions.workflows", "execute_manual_adjust"),
@@ -198,7 +193,6 @@ def _register_projection_parsers(sub: Any) -> None:
         {
             "rebuild",
             "projection-migration",
-            "lot-identity-migration",
             "decision-projection",
             "inspect",
         },
@@ -263,7 +257,6 @@ def _resolve_write_controls(args: argparse.Namespace) -> tuple[str, dict[str, di
     elif args.cmd == "lifecycle" and (
         getattr(args, "lifecycle_cmd", None)
         in {
-            "confirm-expired",
             "reconcile",
             "reconcile-due",
             "resolve-ambiguous",
@@ -274,20 +267,13 @@ def _resolve_write_controls(args: argparse.Namespace) -> tuple[str, dict[str, di
             getattr(args, "lifecycle_cmd", None) == "receipts"
             and getattr(args, "receipt_cmd", None) in {"reconcile", "dispatch"}
         )
-        or (
-            getattr(args, "lifecycle_cmd", None) == "migration"
-            and getattr(args, "migration_cmd", None) == "apply"
-        )
     ):
         lifecycle_command = str(args.lifecycle_cmd)
         if lifecycle_command == "receipts":
             lifecycle_command = f"receipts:{str(args.receipt_cmd)}"
-        if lifecycle_command == "migration":
-            lifecycle_command = f"migration:{str(args.migration_cmd)}"
         write_control_key = f"lifecycle:{lifecycle_command}"
         if (
-            lifecycle_command != "confirm-expired"
-            and (bool(getattr(args, "confirm", False)) or bool(getattr(args, "yes", False)))
+            (bool(getattr(args, "confirm", False)) or bool(getattr(args, "yes", False)))
             and not bool(getattr(args, "apply", False))
         ):
             raise SystemExit(
@@ -395,7 +381,7 @@ def main(argv: list[str] | None = None) -> int:
             deps=deps,
         )
 
-    if args.cmd in {"decision-projection", "lot-identity-migration", "projection-migration"}:
+    if args.cmd in {"decision-projection", "projection-migration"}:
         from src.interfaces.cli.option_positions_maintenance import handle_pre_repo_migration
 
         handled = handle_pre_repo_migration(

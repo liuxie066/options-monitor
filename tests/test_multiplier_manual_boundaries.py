@@ -6,7 +6,6 @@ from decimal import Decimal
 import pytest
 
 from src.application.ledger import api
-from src.application.ledger.bootstrap import apply_bootstrap_snapshot
 from src.application.ledger.errors import LedgerPreflightError
 from src.application.ledger.migration import import_position_lot_snapshot
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
@@ -136,19 +135,9 @@ def test_repair_valid_source_allows_explicit_actual_replacement(tmp_path):
 
 
 @pytest.mark.parametrize("multiplier", [None, True, "100.00000000000000001"])
-def test_bootstrap_invalid_second_row_has_no_partial_economic_writes(tmp_path, multiplier):
-    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
+def test_snapshot_import_invalid_second_row_emits_diagnostic(multiplier):
     records = [dict(record_id="good", fields=_seed_fields(multiplier=500)),
                dict(record_id="bad", fields=_seed_fields(multiplier=multiplier))]
-    before = _dump(repo)
-    applied = apply_bootstrap_snapshot(
-        repo, records=records, source_name="local_fixture", success_status="ok",
-        success_message="imported {count}", failure_status="failed",
-        failure_message="failed: {error}", failure_log_prefix="fixture bootstrap")
-    assert applied is False
-    assert repo.bootstrap_status == "failed"
-    assert "multiplier" in repo.bootstrap_message
-    assert _dump(repo) == before
     events, diagnostics = import_position_lot_snapshot(records)
     assert len(events) == 1
     assert events[0].multiplier == 500

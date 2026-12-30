@@ -32,7 +32,7 @@ from src.infrastructure.performance_evidence_sqlite import PerformanceEvidenceSQ
 
 
 def load_cash_fx_payload(repo: Any, *, conn: Any | None = None, persist: bool = True) -> dict[str, Any] | None:
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     db_path = getattr(candidate, "db_path", None)
     if db_path in (None, ""):
         return None

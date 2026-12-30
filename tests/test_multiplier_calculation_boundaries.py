@@ -12,7 +12,7 @@ from cash_evidence_helpers import cash_portfolio
 
 from domain.domain.engine.candidate_engine import CandidateCalculationError, calculate_opening_candidate_metrics
 from domain.domain.risk_capacity import (
-    allocate_opening_share_capacity, allocate_portfolio_capacity_shadow,
+    allocate_opening_share_capacity,
     compute_sell_call_share_capacity, compute_short_call_locked_shares,
     compute_short_put_cash_secured,
 )
@@ -74,8 +74,6 @@ def test_risk_capacity_original_multiplier_at_all_quantity_boundaries(raw):
         [claim],
     )
     assert allocations[0]["granted_shares"] == (raw if valid else 0)
-    shadow = allocate_portfolio_capacity_shadow([{**claim, "shares_available_for_cover": 2000}])[0]
-    assert shadow["allocated_contracts"] == int(valid)
 
 
 def _blob(multiplier, *, raw_csv=False):

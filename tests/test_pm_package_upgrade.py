@@ -378,32 +378,6 @@ def test_validation_executes_installed_package_against_target_core(
     assert operations[-1]["ok"] is ok
 
 
-@pytest.mark.parametrize("enabled,alias", [(True, False), (True, True), (False, False)])
-def test_legacy_builtin_pm_migrates_from_effective_profile_config(transition, enabled, alias):
-    previous, target, current, events = transition
-    (previous / "plugins/portfolio-management/pyproject.toml").unlink()
-    client = previous / "src/infrastructure/portfolio_management_client.py"
-    client.parent.mkdir()
-    client.write_text("# old built-in transport\n")
-    runtime = current.parent / "runtime"
-    runtime.mkdir()
-    config = runtime / "selected.json"
-    document = ({"trade_intake": {"holdings_sync": {"enabled": enabled}}} if alias else
-                {"portfolio_management": {"enabled": enabled}})
-    config.write_text(json.dumps(document))
-    (runtime / "service.profile.json").write_text(json.dumps({
-        "service_provider": "systemd", "markets": ["us"], "config_paths": {"us": str(config)},
-    }))
-    # A repo-local decoy must not override the effective service profile.
-    (previous / "config.us.json").write_text(json.dumps({"portfolio_management": {"enabled": not enabled}}))
-    runner = OfflineRuntime(previous, installed=False)
-
-    result = _upgrade(transition, runner)
-
-    assert result["ok"], result
-    assert bool(runner.pm_installs) is enabled
-
-
 def test_plugin_release_enabled_config_does_not_undo_explicit_uninstall(transition):
     previous, target, current, events = transition
     runtime = current.parent / "runtime"
@@ -418,47 +392,6 @@ def test_plugin_release_enabled_config_does_not_undo_explicit_uninstall(transiti
 
     assert result["ok"], result
     assert not runner.pm_installs
-
-
-def test_legacy_builtin_pm_uses_runtime_root_without_profile(transition):
-    previous, target, current, events = transition
-    (previous / "plugins/portfolio-management/pyproject.toml").unlink()
-    client = previous / "src/infrastructure/portfolio_management_client.py"
-    client.parent.mkdir()
-    client.write_text("# old built-in transport\n")
-    runtime = current.parent / "runtime"
-    runtime.mkdir()
-    (runtime / "config.hk.json").write_text('{"portfolio_management":{"enabled":true}}')
-    runner = OfflineRuntime(previous, installed=False)
-
-    result = _upgrade(transition, runner)
-
-    assert result["ok"], result
-    assert runner.pm_installs
-
-
-@pytest.mark.parametrize("contents", [None, "not json", '[]', '{"portfolio_management":{"enabled":"false"}}'])
-def test_legacy_pm_unknown_config_blocks_before_runtime_preparation(transition, contents):
-    previous, target, current, events = transition
-    (previous / "plugins/portfolio-management/pyproject.toml").unlink()
-    client = previous / "src/infrastructure/portfolio_management_client.py"
-    client.parent.mkdir()
-    client.write_text("# old built-in transport\n")
-    runtime = current.parent / "runtime"
-    runtime.mkdir()
-    config = runtime / "selected.json"
-    if contents is not None:
-        config.write_text(contents)
-    (runtime / "service.profile.json").write_text(json.dumps({"config_paths": {"us": str(config)}}))
-    runner = OfflineRuntime(previous, installed=False)
-
-    result = _upgrade(transition, runner)
-
-    assert not result["ok"]
-    assert "could not determine legacy PM integration" in result["error"]
-    assert current.resolve() == previous
-    assert events == []
-    assert not (current.parent / "cache/venvs").exists()
 
 
 @pytest.mark.parametrize("installed", [False, True])

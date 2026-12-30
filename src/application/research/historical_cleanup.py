@@ -14,7 +14,7 @@ from typing import Any, Callable, Mapping, Sequence
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.payload_helpers import strict_json_object
 from src.application.ledger.api import (
-    apply_lifecycle_migration_manifest,
+    canonical_payload_hash,
     current_decision_projection_migration_status,
     position_projection_migration_status,
 )
@@ -297,11 +297,29 @@ def _current_decision_gate(ledger: Path) -> dict[str, Any]:
     }
 
 
+def _validate_lifecycle_migration_manifest_hash(manifest: Mapping[str, Any]) -> str:
+    payload = dict(manifest or {})
+    if str(payload.get("schema_version") or "") != "lifecycle_cutover_manifest.v1":
+        raise ValueError("lifecycle migration manifest schema is invalid")
+    raw_rows = payload.get("rows")
+    if not isinstance(raw_rows, list) or any(not isinstance(item, dict) for item in raw_rows):
+        raise ValueError("lifecycle migration manifest rows must be objects")
+    rows = [dict(item) for item in raw_rows]
+    manifest_hash = canonical_payload_hash(
+        {"schema_version": "lifecycle_cutover_manifest.v1", "rows": rows}
+    )
+    if str(payload.get("manifest_hash") or "") != manifest_hash:
+        raise ValueError("lifecycle migration manifest hash mismatch")
+    if any("seed_final_intent" in row and row["seed_final_intent"] is not False for row in rows):
+        raise ValueError("historical lifecycle migration cannot seed final notifications")
+    return manifest_hash
+
+
 def _lifecycle_gate(path: str | Path, *, ledger: Path) -> dict[str, Any]:
     try:
         payload = _strict_json_object(_read_regular(path, limit=_MAX_INVENTORY_BYTES))
         manifest = payload.get("manifest") if isinstance(payload.get("manifest"), dict) else payload
-        dry_run = apply_lifecycle_migration_manifest(None, manifest=dict(manifest), apply_changes=False)
+        manifest_hash = _validate_lifecycle_migration_manifest_hash(manifest)
         rows = [dict(item) for item in manifest.get("rows") or [] if isinstance(item, dict)]
         identities = [str(item.get("target_key") or "").strip() for item in rows]
         if any(not item for item in identities) or len(identities) != len(set(identities)):
@@ -349,7 +367,7 @@ def _lifecycle_gate(path: str | Path, *, ledger: Path) -> dict[str, Any]:
             if not coverage_matches
             else "lifecycle_targets_need_review"
         ),
-        "manifest_hash": dry_run["manifest_hash"],
+        "manifest_hash": manifest_hash,
         "row_count": len(rows),
         "exact_count": len(rows) - review_count,
         "review_count": review_count,

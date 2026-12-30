@@ -787,7 +787,7 @@ def _has_persisted_execution(repo: Any, execution_id: str, payload: dict[str, An
         structured_deal_ids_from_ledger_event,
     )
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     reads = [getattr(candidate, name, None) for name in ("list_trade_events", "list_assigned_stock_events")]
     if not execution_id.startswith("execution:v1:") or not all(callable(read) for read in reads):
         return None

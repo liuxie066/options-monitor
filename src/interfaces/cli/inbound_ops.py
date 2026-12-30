@@ -102,11 +102,6 @@ def handle_inbound_command(
                 environ=os.environ,
                 env_file=resolved_env_file,
             )
-        if args.credential_env_file and not args.check:
-            raise AgentToolError(
-                code="INPUT_ERROR",
-                message="--credential-env-file is only supported with --check",
-            )
         settings = build_feishu_ws_settings_fn(
             config_key=args.config_key,
             config_path=args.config_path,
@@ -118,7 +113,6 @@ def handle_inbound_command(
             queue_size=args.queue_size,
             environ=os.environ,
             env_file=resolved_env_file,
-            credential_env_file=args.credential_env_file,
             metadata_only=bool(args.check),
         )
         if args.check:

@@ -405,22 +405,6 @@ def test_wechat_binding_rotation_does_not_retarget_old_pending_obligation(tmp_pa
     assert final["has_retryable_children"]
 
 
-@pytest.mark.parametrize("provider,expected", [("feishu_app", (True, False)), ("wechat_clawbot", (False, True))])
-@pytest.mark.parametrize("enabled", [None, True, False])
-def test_legacy_upgrade_selection_preserves_old_missing_enabled_default_without_writes(tmp_path, provider, expected, enabled):
-    from src.application.service_upgrade import _legacy_message_channels_enabled
-    notifications = {"provider": provider}
-    if enabled is not None:
-        notifications["enabled"] = enabled
-    config = tmp_path / "effective.us.json"
-    config.write_text(json.dumps({"notifications": notifications}))
-    profile = tmp_path / "service.profile.json"
-    profile.write_text(json.dumps({"config_paths": {"us": str(config)}}))
-    before = {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()}
-    assert _legacy_message_channels_enabled(runtime_root=tmp_path) == (expected if enabled is not False else (False, False))
-    assert {p.name: p.read_bytes() for p in tmp_path.iterdir() if p.is_file()} == before
-
-
 def test_mixed_fanout_process_loss_retries_only_explicit_failure(tmp_path):
     from src.application import notification_fanout as owner
     from src.application.notification_fanout_delivery import send_notification_fanout

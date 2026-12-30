@@ -197,7 +197,7 @@ def enrich_order_fees(
 ) -> dict[str, Any]:
     """Freeze legacy estimates and upgrade admitted order groups to actual fees."""
 
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     if not isinstance(candidate, SQLiteOptionPositionsRepository):
         raise TypeError("order fee enrichment requires the canonical SQLite ledger")
     account_value = _required_text(account, field="account").lower()

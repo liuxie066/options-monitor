@@ -90,51 +90,6 @@ def test_cli_service_render_no_content_still_writes_files(capsys, tmp_path: Path
     assert payload["data"]["files"][0].get("content") is None
     assert "ExecStart=" in (output_dir / "systemd" / "options-monitor-tick-us.service").read_text(encoding="utf-8")
 
-def test_cli_service_render_can_include_feishu_agent_credential(
-    capsys,
-    tmp_path: Path,
-) -> None:
-    from src.interfaces.cli.main import main
-
-    output_dir = tmp_path / "rendered"
-    rc = main([
-        "service",
-        "render",
-        "--target",
-        "systemd",
-        "--repo-root",
-        str(tmp_path / "repo"),
-        "--runtime-root",
-        str(tmp_path / "runtime"),
-        "--markets",
-        "us",
-        "--config-yaml",
-        str(tmp_path / "runtime" / "config.yaml"),
-        "--include-feishu-agent-credential",
-        "--output-dir",
-        str(output_dir),
-        "--no-content",
-    ])
-
-    assert rc == 0
-    payload = json.loads(capsys.readouterr().out)
-    assert payload["ok"] is True
-    profile = json.loads(
-        (output_dir / "service.profile.json").read_text(encoding="utf-8")
-    )
-    helper = (
-        output_dir
-        / "systemd"
-        / "libexec"
-        / "options-monitor-materialize-feishu-agent-credential"
-    )
-    assert profile["feishu_agent_credential"]["enabled"] is True
-    assert helper.stat().st_mode & 0o777 == 0o755
-    assert (
-        output_dir
-        / "systemd"
-        / "options-monitor-feishu-agent-credential.service"
-    ).is_file()
 
 def test_cli_service_render_can_select_runtime_file_secret_delivery(
     capsys,
@@ -403,44 +358,3 @@ def test_cli_run_trade_intake_delegates_runtime_root(monkeypatch, tmp_path: Path
         ]
     ]
 
-def test_cli_service_credentials_migrate_passes_explicit_delivery(tmp_path: Path) -> None:
-    from src.interfaces.cli.main import parse_args
-    from src.interfaces.cli.service_ops import handle_service_update_command
-
-    args = parse_args(
-        [
-            "service",
-            "credentials-migrate",
-            "--repo-root",
-            str(tmp_path / "repo"),
-            "--runtime-root",
-            str(tmp_path / "runtime"),
-            "--secret-credential-delivery",
-            "runtime-files",
-        ]
-    )
-    calls: list[dict[str, object]] = []
-
-    def _migrate(**kwargs):  # type: ignore[no-untyped-def]
-        calls.append(kwargs)
-        return {"ok": True, "status": "dry_run", "changed": False}
-
-    out = handle_service_update_command(
-        args,
-        migrate_service_credentials_fn=_migrate,
-    )
-
-    assert out["ok"] is True
-    assert out["tool_name"] == "service.credentials-migrate"
-    assert out["data"]["dry_run"] is True
-    assert out["data"]["write_applied"] is False
-    assert calls == [
-        {
-            "repo_root": str(tmp_path / "repo"),
-            "runtime_root": str(tmp_path / "runtime"),
-            "profile_path": None,
-            "secret_credential_delivery": "runtime-files",
-            "secret_credential_store_root": None,
-            "confirm": False,
-        }
-    ]

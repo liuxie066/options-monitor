@@ -24,7 +24,6 @@ from ._common import _finite_float, _wheel_market
 from .events import (
     _positive_int,
     _required_text,
-    build_legacy_wheel_event,
     build_wheel_event,
 )
 from .projection import (
@@ -185,136 +184,6 @@ def _stock_settlement(event: Mapping[str, Any]) -> dict[str, Any]:
     stock = payload.get("stock_settlement")
     return persisted_stock_settlement(stock)
 
-def build_legacy_wheel_started_event_from_assignment(
-    terminal_event: Any,
-    source_put_lot: Mapping[str, Any],
-    *,
-    recorded_at_ms: int,
-) -> dict[str, Any] | None:
-    event = _trade_event_fact(terminal_event)
-    if _event_type(event) != "assignment":
-        return None
-    fields = _lot_fields(source_put_lot)
-    contract_key = lot_contract_key(fields)
-    if (
-        str(contract_key.get("option_type") or "").strip().lower() != "put"
-        or str(fields.get("position_side") or "").strip().lower()
-        != "short"
-    ):
-        return None
-    event_id = _required_text(event.get("event_id"), "source_trade_event_id")
-    account = _required_text(
-        event.get("account") or contract_key.get("account"),
-        "account",
-    ).lower()
-    stock = _stock_settlement(event)
-    if str(stock.get("side") or "").strip().lower() != "buy":
-        raise ValueError("Wheel start requires buy-side Short Put assignment settlement")
-    contracts = _positive_int(event.get("contracts"), "assignment contracts")
-    try:
-        multiplier = _positive_int(event.get("multiplier"), "assignment multiplier")
-        shares = _positive_int(stock.get("shares"), "settlement shares")
-        price = float(stock.get("price"))
-    except (TypeError, ValueError):
-        raise ValueError("Wheel start assignment settlement is incomplete") from None
-    if multiplier <= 0 or shares != contract_share_quantity(contracts, multiplier) or price < 0:
-        raise ValueError("Wheel start assignment settlement quantity or price is invalid")
-    occurred_at_ms = _positive_int(
-        stock.get("event_time_ms") or event.get("event_time_ms"),
-        "assignment occurred_at_ms",
-    )
-    lot_id = assigned_stock_lot_id_for_event(event_id)
-    return build_legacy_wheel_event(
-        event_id=f"wheel-started:{event_id}",
-        account=account,
-        lot_id=lot_id,
-        event_type="wheel_started",
-        occurred_at_ms=occurred_at_ms,
-        recorded_at_ms=recorded_at_ms,
-        source_trade_event_id=event_id,
-        payload={
-            "schema_version": "wheel_started.v1",
-            "source_option_lot_id": str(event.get("target_lot_id") or "").strip(),
-            "shares": shares,
-            "assignment_price": price,
-            "currency": str(stock.get("currency") or event.get("currency") or "").strip().upper(),
-        },
-    )
-
-def build_legacy_wheel_called_away_event_from_call_assignment(
-    terminal_event: Any,
-    source_call_lot: Mapping[str, Any],
-    stock_lot_before: Mapping[str, Any] | None,
-    stock_lot_after: Mapping[str, Any] | None,
-    *,
-    recorded_at_ms: int,
-) -> dict[str, Any] | None:
-    event = _trade_event_fact(terminal_event)
-    if _event_type(event) != "assignment":
-        return None
-    fields = _lot_fields(source_call_lot)
-    contract_key = lot_contract_key(fields)
-    strategy = str(fields.get("strategy") or "").strip().lower()
-    leg_role = str(fields.get("leg_role") or "").strip().lower()
-    lot_id = str(fields.get("source_stock_lot_id") or "").strip()
-    if strategy != "wheel" and leg_role != "wheel_call" and not lot_id:
-        return None
-    if (
-        strategy != "wheel"
-        or leg_role != "wheel_call"
-        or not lot_id
-        or str(fields.get("strategy_group_id") or "").strip()
-        or str(contract_key.get("option_type") or "").strip().lower() != "call"
-        or str(fields.get("position_side") or "").strip().lower()
-        != "short"
-    ):
-        raise ValueError("Wheel Call assignment has incomplete or conflicting linkage")
-    stock = _stock_settlement(event)
-    if str(stock.get("side") or "").strip().lower() != "sell":
-        raise ValueError("Wheel Call assignment requires sell-side stock settlement")
-    contracts = _positive_int(event.get("contracts"), "assignment contracts")
-    try:
-        multiplier = _positive_int(event.get("multiplier"), "assignment multiplier")
-        shares = _positive_int(stock.get("shares"), "settlement shares")
-        before = int((stock_lot_before or {}).get("shares_remaining"))
-        after = int((stock_lot_after or {}).get("shares_remaining"))
-    except (TypeError, ValueError):
-        raise ValueError("Wheel Call assignment stock-lot evidence is incomplete") from None
-    if multiplier <= 0 or shares != contract_share_quantity(contracts, multiplier):
-        raise ValueError("Wheel Call assignment settlement quantity is invalid")
-    if (
-        str((stock_lot_before or {}).get("stock_lot_id") or "") != lot_id
-        or str((stock_lot_after or {}).get("stock_lot_id") or "") != lot_id
-        or before - after != shares
-        or after < 0
-    ):
-        raise ValueError("Wheel Call assignment did not exactly reduce its stock batch")
-    if after > 0:
-        return None
-    source_event_id = _required_text(event.get("event_id"), "source_trade_event_id")
-    account = _required_text(
-        event.get("account") or contract_key.get("account"),
-        "account",
-    ).lower()
-    occurred_at_ms = _positive_int(
-        stock.get("event_time_ms") or event.get("event_time_ms"),
-        "assignment occurred_at_ms",
-    )
-    return build_legacy_wheel_event(
-        event_id=f"wheel-called-away:{source_event_id}:{lot_id}",
-        account=account,
-        lot_id=lot_id,
-        event_type="wheel_called_away",
-        occurred_at_ms=occurred_at_ms,
-        recorded_at_ms=recorded_at_ms,
-        source_trade_event_id=source_event_id,
-        payload={
-            "schema_version": "wheel_called_away.v1",
-            "source_call_lot_id": str(event.get("target_lot_id") or "").strip(),
-            "shares": shares,
-        },
-    )
-
 def plan_wheel_manual_end(
     wheel_batch: Mapping[str, Any],
     request_id: str,
@@ -343,12 +212,7 @@ def plan_wheel_manual_end(
             "request_id": request,
         }
     )[:24]
-    event_builder = (
-        build_legacy_wheel_event
-        if wheel_batch.get("legacy_call_adapter")
-        else build_wheel_event
-    )
-    return event_builder(
+    return build_wheel_event(
         event_id=f"wheel-manual-ended:{event_digest}",
         account=account_value,
         lot_id=lot_id,
@@ -605,12 +469,7 @@ def _plan_intent_create(
         intent_payload["cash_reservation_currency"] = binding["currency"]
     intent_payload["expires_at_ms"] = expiry
     intent_payload["broker_order_id"] = str(broker_order_id or "").strip() or None
-    event_builder = (
-        build_legacy_wheel_event
-        if call_side and source.get("legacy_call_adapter")
-        else build_wheel_event
-    )
-    return event_builder(
+    return build_wheel_event(
         event_id=f"wheel-{direction}-intent-created:{digest}",
         account=account,
         wheel_branch_id=None if call_side else intent_owner_id,
@@ -765,12 +624,7 @@ def _plan_intent_cancel(
         cancellation_payload["cash_reservation_currency"] = intent_payload.get(
             "cash_reservation_currency"
         )
-    event_builder = (
-        build_legacy_wheel_event
-        if direction == "call" and source.get("legacy_call_adapter")
-        else build_wheel_event
-    )
-    return event_builder(
+    return build_wheel_event(
         event_id=f"wheel-{direction}-intent-cancelled:{digest}",
         account=account,
         wheel_branch_id=None if direction == "call" else intent_owner_id,
@@ -940,12 +794,7 @@ def _build_intent_consumed_event(
         if direction == "call"
         else _required_text(source.get("wheel_branch_id"), "wheel_branch_id")
     )
-    event_builder = (
-        build_legacy_wheel_event
-        if direction == "call" and source.get("legacy_call_adapter")
-        else build_wheel_event
-    )
-    return event_builder(
+    return build_wheel_event(
         event_id=f"wheel-{direction}-intent-consumed:{intent_id}:{fill_event_id}",
         account=account,
         wheel_branch_id=None if direction == "call" else intent_owner_id,

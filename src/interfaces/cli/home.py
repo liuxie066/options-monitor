@@ -46,7 +46,7 @@ def command_guide() -> str:
   om help all                        查看全部顶层命令
 
 外部 Agent / 脚本使用原生 CLI：om --version；om --schema；om <resource> <action> --json（详见 SKILL.md）。
-om bot 是内置自然语言与斜杠命令助手：om bot run --text "评价一下我的持仓"；om agent、om assistant 是 bot 的兼容别名。
+om bot 是内置斜杠命令与控制助手（om bot --help）；om agent、om assistant 是 bot 的兼容别名。
 Feishu 接入用 om channel feishu，inbound 保留兼容。
 
 在交互式终端直接运行 om，可按首次安装或日常管理选择任务；写入操作遵循各命令的预览和确认要求。

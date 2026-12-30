@@ -21,14 +21,9 @@ from __future__ import annotations
 
 from ._common import (
     WHEEL_EVENT_SCHEMA,
-    WHEEL_EVENT_SCHEMA_V1,
     WHEEL_EVENT_SCHEMA_V2,
     WHEEL_EVENT_TYPES,
-    WHEEL_EVENT_TYPES_V1,
     WHEEL_PROJECTION_SCHEMA,
-    _finite_float,
-    _wheel_abs_delta_bounds,
-    _wheel_market,
 )
 from .evaluation import (
     build_wheel_call_rank_key,
@@ -38,9 +33,6 @@ from .evaluation import (
     evaluate_wheel_put_candidate,
 )
 from .events import (
-    _positive_int,
-    _required_text,
-    build_legacy_wheel_event,
     build_wheel_branch_created_event,
     build_wheel_event,
     deterministic_wheel_branch_id,
@@ -49,10 +41,6 @@ from .events import (
     wheel_event_payload_hash,
 )
 from .intents import (
-    _coverage_capacity,
-    _stock_settlement,
-    _trade_event_fact,
-    _validate_put_intent_reservation,
     build_wheel_intent_capacity_binding,
     plan_wheel_branch_decision,
     plan_wheel_call_intent_cancel,
@@ -62,22 +50,9 @@ from .intents import (
     plan_wheel_put_intent_cancel,
     plan_wheel_put_intent_consume,
     plan_wheel_put_intent_create,
-    build_legacy_wheel_called_away_event_from_call_assignment,
-    build_legacy_wheel_started_event_from_assignment,
 )
 from .projection import (
     STRATEGY_METADATA_KEYS,
-    _active_trade_events,
-    _contracts_open,
-    _event_type,
-    _intent_contracts,
-    _intent_state,
-    _lot_fields,
-    _stable_stock_fact,
-    _trade_account,
-    _trade_option_type,
-    _trade_position_side,
-    _trade_symbol,
     attach_lot_strategy_metadata,
     effective_wheel_events,
     project_wheel_coverage,
@@ -89,24 +64,18 @@ from .projection import (
     project_wheel_call_intents,
     project_wheel_call_linkage_candidates,
     project_wheel_intents,
-    project_wheel_lifecycles,
     project_wheel_linkage_candidates,
 )
 
 
 __all__ = [
     "WHEEL_EVENT_SCHEMA",
-    "WHEEL_EVENT_SCHEMA_V1",
     "WHEEL_EVENT_SCHEMA_V2",
     "WHEEL_EVENT_TYPES",
-    "WHEEL_EVENT_TYPES_V1",
     "WHEEL_PROJECTION_SCHEMA",
     "build_wheel_intent_capacity_binding",
     "build_wheel_call_rank_key",
     "build_wheel_put_rank_key",
-    "build_legacy_wheel_event",
-    "build_legacy_wheel_called_away_event_from_call_assignment",
-    "build_legacy_wheel_started_event_from_assignment",
     "build_wheel_event",
     "build_wheel_branch_created_event",
     "deterministic_wheel_branch_id",
@@ -128,7 +97,6 @@ __all__ = [
     "project_wheel_call_intents",
     "project_wheel_intents",
     "project_wheel_linkage_candidates",
-    "project_wheel_lifecycles",
     "project_wheel_branches",
     "wheel_event_payload_hash",
 ]

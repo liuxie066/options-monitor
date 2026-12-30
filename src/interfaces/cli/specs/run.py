@@ -18,11 +18,8 @@ def get_trade_intake_action() -> ActionSpec:
         help="run OpenD trade intake listener",
         public=False,
         parameters=(
-            ParamSpec("action", ("action",), nargs="?", default="listen", enum=("listen", "attribution-migrate")),
-            ParamSpec("effective_from_ms", ("--effective-from-ms",), "integer", default=None),
+            ParamSpec("action", ("action",), nargs="?", default="listen", enum=("listen",)),
             ParamSpec("actor", ("--actor",), default=None),
-            ParamSpec("manifest", ("--manifest",), default=None),
-            ParamSpec("backup_path", ("--backup-path",), default=None),
             ParamSpec("writers_stopped", ("--writers-stopped",), "boolean", action="store_true"),
             ParamSpec("config", ("--config",), required=True),
             ParamSpec("data_config", ("--data-config",), default=None),

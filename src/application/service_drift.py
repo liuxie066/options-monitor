@@ -16,41 +16,24 @@ from src.application.service_deploy import (
     has_group_query_deployment,
     is_group_query_unit,
     _systemd_properties,
-    DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE,
-    DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER,
-    DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE,
-    DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE,
-    DEFAULT_SECRET_CREDENTIAL_HELPER,
-    DEFAULT_SECRET_CREDENTIAL_DELIVERY,
-    DEFAULT_SECRET_CREDENTIAL_STORE_ROOT,
-    FEISHU_AGENT_CREDENTIAL_DROPIN,
-    FEISHU_AGENT_CREDENTIAL_SERVICE,
     SECRET_CREDENTIAL_DROPIN,
     load_service_profile,
     render_service_bundle_from_profile as _expected_bundle_from_profile,
     _bundle_profile,
     _service_names_from_profile,
     managed_systemd_unit_names,
-    normalize_secret_credential_delivery,
-    render_service_bundle,
 )
-from src.application.secret_store import credential_spec
 from domain.storage.json_io import atomic_write_private_json
 
 
 SYSTEMD_REQUIRED_MAINTENANCE_UNITS = (
-    FEISHU_AGENT_CREDENTIAL_SERVICE,
     "options-monitor-projection-verify.timer",
 )
 LAUNCHD_REQUIRED_MAINTENANCE_UNITS = (
     "com.options-monitor.projection-verify",)
-LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH = Path(
-    "/usr/lib/systemd/system/options-monitor-feishu-agent-credential.service"
-)
 SYSTEMD_MANAGED_DROPIN_KINDS = frozenset(
     {"systemd_dropin", "systemd_secret_dropin"}
 )
-SECRET_BACKEND_COMPAT_DROPIN = "zzzzz-secret-backend-compat.conf"
 AUTO_UPGRADE_SYSTEMD_TIMER = "options-monitor-upgrade.timer"
 AUTO_UPGRADE_SYSTEMD_SERVICE = "options-monitor-upgrade.service"
 AUTO_UPGRADE_SYSTEMD_UNITS = (
@@ -219,637 +202,24 @@ def service_drift_status(
         }
 
 
-def migrate_service_credentials(
-    *,
-    repo_root: str | Path | None = None,
-    runtime_root: str | Path | None = None,
-    profile_path: str | Path | None = None,
-    secret_credential_delivery: str,
-    secret_credential_store_root: str | Path | None = None,
-    confirm: bool = False,
-    systemd_unit_root: str | Path | None = None,
-    managed_root_uid: int = 0,
-    managed_root_gid: int = 0,
-    run_cmd: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Migrate the deprecated shared secret env materializer to per-unit credentials.
-
-    The command is dry-run by default. Confirmed execution validates every required
-    encrypted credential without emitting plaintext, reconciles the target profile,
-    restarts only active long-running credential consumers, and retires the legacy
-    tmpfs env file after the new path has started successfully. A failed transition
-    attempts to restore the original profile and restart the previously active set.
-    """
-
-    delivery = normalize_secret_credential_delivery(secret_credential_delivery)
-    command_runner = run_cmd or subprocess.run
-    initial = _load_profile_and_paths(
-        repo_root=repo_root,
-        runtime_root=runtime_root,
-        profile_path=profile_path,
-        profile=None,
-        systemd_unit_root=systemd_unit_root,
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-    )
-    initial["run_cmd"] = command_runner
-    initial["run_cmd_injected"] = run_cmd is not None
-    original_profile = copy.deepcopy(initial["profile"])
-    if any(has_group_query_deployment(initial.get(key) or {}) for key in ("profile", "profile_on_disk")):
-        return _credential_migration_result(
-            initial, delivery=delivery, confirm=confirm, ok=False, supported=False,
-            status=GROUP_QUERY_REVIEW, reason=GROUP_QUERY_REVIEW,
-        )
-    provider = str(initial.get("provider") or "").strip().lower()
-    if provider != "systemd":
-        return _credential_migration_result(
-            initial,
-            delivery=delivery,
-            confirm=confirm,
-            ok=False,
-            supported=False,
-            status="blocked",
-            reason=(
-                "service_profile_missing"
-                if not provider
-                else "credential_migration_requires_systemd"
-            ),
-        )
-
-    rollback_profile, _compatibility_warnings = (
-        _effective_profile_with_legacy_feishu_credential(
-            original_profile,
-            ctx=initial,
-        )
-    )
-    rollback_profile = copy.deepcopy(rollback_profile)
-    target_profile = _secret_credential_migration_profile(
-        rollback_profile,
-        delivery=delivery,
-        store_root=secret_credential_store_root,
-    )
-    original_drift = service_drift(
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-        profile_path=initial["profile_path"],
-        profile=original_profile,
-        confirm=False,
-        systemd_unit_root=initial["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=command_runner,
-    )
-    unrelated_drift = _unrelated_secret_migration_drift(original_drift)
-    if unrelated_drift:
-        return _credential_migration_result(
-            initial,
-            delivery=delivery,
-            confirm=confirm,
-            ok=False,
-            supported=True,
-            status="blocked",
-            reason="unrelated_service_drift_must_be_reconciled_first",
-            precondition_drift=original_drift,
-            unrelated_drift=unrelated_drift,
-            remediation=[
-                "reconcile ordinary service drift before changing credential delivery",
-            ],
-        )
-
-    target_bundle = _expected_bundle_from_profile(
-        target_profile,
-        provider=provider,
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-    )
-    expected_profile = _bundle_profile(target_bundle)
-    credential_ids = _profile_systemd_credential_ids(expected_profile)
-    if not credential_ids:
-        return _credential_migration_result(
-            initial,
-            delivery=delivery,
-            confirm=confirm,
-            ok=False,
-            supported=True,
-            status="blocked",
-            reason="no_registered_credential_consumers",
-            precondition_drift=original_drift,
-        )
-
-    target_drift = service_drift(
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-        profile_path=initial["profile_path"],
-        profile=target_profile,
-        confirm=False,
-        systemd_unit_root=initial["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=command_runner,
-    )
-    restart_consumers = _credential_restart_consumers(expected_profile)
-    active_probe = _active_credential_consumers(
-        initial,
-        profile=expected_profile,
-        service_names=restart_consumers,
-        run_cmd=command_runner,
-    )
-    legacy_paths = _legacy_secret_runtime_paths(rollback_profile)
-    legacy_detected = _legacy_secret_delivery_detected(
-        rollback_profile,
-        original_drift=original_drift,
-        legacy_paths=legacy_paths,
-    )
-    current_secret_raw = rollback_profile.get("secret_credentials")
-    current_secret = current_secret_raw if isinstance(current_secret_raw, dict) else {}
-    current_delivery = (
-        normalize_secret_credential_delivery(current_secret.get("delivery"))
-        if current_secret.get("enabled")
-        else None
-    )
-    if current_delivery is not None and current_delivery != delivery:
-        return _credential_migration_result(
-            initial,
-            delivery=delivery,
-            confirm=confirm,
-            ok=False,
-            supported=True,
-            status="blocked",
-            reason="existing_secure_delivery_transition_not_supported",
-            precondition_drift=original_drift,
-            target_drift=target_drift,
-            current_secret_credential_delivery=current_delivery,
-            remediation=[
-                "use a dedicated credential-delivery transition that verifies and retires the previous per-unit runtime",
-            ],
-        )
-    already_migrated = bool(
-        not legacy_detected
-        and current_secret.get("enabled")
-        and str(current_secret.get("delivery") or "").strip().lower() == delivery
-        and target_drift.get("summary", {}).get("ok")
-    )
-    base = _credential_migration_result(
-        initial,
-        delivery=delivery,
-        confirm=confirm,
-        ok=True,
-        supported=True,
-        status="already_migrated" if already_migrated else "dry_run",
-        reason=None,
-        precondition_drift=original_drift,
-        target_drift=target_drift,
-        credential_ids=credential_ids,
-        restart_consumers=restart_consumers,
-        active_consumer_probe=active_probe,
-        legacy_paths=[str(path) for path in legacy_paths],
-        oneshot_consumers=_credential_oneshot_consumers(expected_profile),
-    )
-    if already_migrated or not confirm:
-        return base
-    if not active_probe.get("supported"):
-        return {
-            **base,
-            "ok": False,
-            "status": "blocked",
-            "reason": "active_consumer_probe_unavailable",
-        }
-    if active_probe.get("errors"):
-        return {
-            **base,
-            "ok": False,
-            "status": "blocked",
-            "reason": "active_consumer_probe_failed",
-        }
-
-    preflight = _preflight_encrypted_credentials(
-        delivery=delivery,
-        store_root=Path(str(expected_profile["secret_credentials"]["store_root"])),
-        credential_ids=credential_ids,
-        run_cmd=command_runner,
-    )
-    if not preflight.get("ok"):
-        return {
-            **base,
-            "ok": False,
-            "status": "blocked",
-            "reason": "encrypted_credential_preflight_failed",
-            "preflight": preflight,
-        }
-
-    try:
-        backup_path = _backup_service_profile(initial["profile_path"])
-    except Exception as exc:
-        return {
-            **base,
-            "ok": False,
-            "status": "blocked",
-            "reason": "service_profile_backup_failed",
-            "error": f"{type(exc).__name__}: {exc}",
-            "preflight": preflight,
-        }
-
-    active_services = list(active_probe.get("active") or [])
-    target_helper_path = _runtime_credential_helper_path(expected_profile)
-    target_helper_existed = bool(
-        target_helper_path is not None
-        and (target_helper_path.exists() or target_helper_path.is_symlink())
-    )
-    reconcile = service_drift(
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-        profile_path=initial["profile_path"],
-        profile=target_profile,
-        confirm=True,
-        systemd_unit_root=initial["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=command_runner,
-    )
-    if _service_drift_apply_failed(reconcile):
-        rollback = _rollback_secret_credential_migration(
-            initial,
-            original_profile=rollback_profile,
-            target_profile=expected_profile,
-            target_helper_existed=target_helper_existed,
-            active_services=active_services,
-            managed_root_uid=managed_root_uid,
-            managed_root_gid=managed_root_gid,
-            run_cmd=command_runner,
-        )
-        return {
-            **base,
-            "ok": False,
-            "status": "rolled_back" if rollback.get("ok") else "rollback_failed",
-            "changed": bool(reconcile.get("changed")),
-            "reason": "target_service_reconcile_failed",
-            "backup_path": str(backup_path),
-            "preflight": preflight,
-            "service_reconcile": reconcile,
-            "rollback": rollback,
-        }
-
-    restart = _restart_and_verify_credential_consumers(
-        initial,
-        profile=expected_profile,
-        service_names=active_services,
-        run_cmd=command_runner,
-    )
-    if not restart.get("ok"):
-        rollback = _rollback_secret_credential_migration(
-            initial,
-            original_profile=rollback_profile,
-            target_profile=expected_profile,
-            target_helper_existed=target_helper_existed,
-            active_services=active_services,
-            managed_root_uid=managed_root_uid,
-            managed_root_gid=managed_root_gid,
-            run_cmd=command_runner,
-        )
-        return {
-            **base,
-            "ok": False,
-            "status": "rolled_back" if rollback.get("ok") else "rollback_failed",
-            "changed": True,
-            "reason": "credential_consumer_restart_failed",
-            "backup_path": str(backup_path),
-            "preflight": preflight,
-            "service_reconcile": reconcile,
-            "restart": restart,
-            "rollback": rollback,
-        }
-
-    post_restart_drift = service_drift(
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-        profile_path=initial["profile_path"],
-        confirm=False,
-        systemd_unit_root=initial["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=command_runner,
-    )
-    if not post_restart_drift.get("summary", {}).get("ok"):
-        rollback = _rollback_secret_credential_migration(
-            initial,
-            original_profile=rollback_profile,
-            target_profile=expected_profile,
-            target_helper_existed=target_helper_existed,
-            active_services=active_services,
-            managed_root_uid=managed_root_uid,
-            managed_root_gid=managed_root_gid,
-            run_cmd=command_runner,
-        )
-        return {
-            **base,
-            "ok": False,
-            "status": "rolled_back" if rollback.get("ok") else "rollback_failed",
-            "changed": True,
-            "reason": "post_restart_target_drift_failed",
-            "backup_path": str(backup_path),
-            "preflight": preflight,
-            "service_reconcile": reconcile,
-            "restart": restart,
-            "post_restart_drift": post_restart_drift,
-            "rollback": rollback,
-        }
-
-    cleanup = _retire_legacy_secret_runtime_paths(
-        initial,
-        paths=legacy_paths,
-        run_cmd=command_runner,
-    )
-    final_drift = service_drift(
-        repo_root=initial["repo_root"],
-        runtime_root=initial["runtime_root"],
-        profile_path=initial["profile_path"],
-        confirm=False,
-        systemd_unit_root=initial["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=command_runner,
-    )
-    complete = bool(cleanup.get("ok") and final_drift.get("summary", {}).get("ok"))
-    return {
-        **base,
-        "ok": complete,
-        "status": "migrated" if complete else "migration_incomplete",
-        "changed": True,
-        "reason": None if complete else "post_migration_cleanup_or_drift_failed",
-        "backup_path": str(backup_path),
-        "preflight": preflight,
-        "service_reconcile": reconcile,
-        "restart": restart,
-        "post_restart_drift": post_restart_drift,
-        "legacy_cleanup": cleanup,
-        "final_drift": final_drift,
-    }
 
 
-def _credential_migration_result(
-    ctx: dict[str, Any],
-    *,
-    delivery: str,
-    confirm: bool,
-    ok: bool,
-    supported: bool,
-    status: str,
-    reason: str | None,
-    **extra: Any,
-) -> dict[str, Any]:
-    return {
-        "checked": True,
-        "supported": supported,
-        "ok": ok,
-        "status": status,
-        "reason": reason,
-        "confirmed": bool(confirm),
-        "changed": False,
-        "secret_credential_delivery": delivery,
-        "profile_path": str(ctx["profile_path"]),
-        "repo_root": str(ctx["repo_root"]),
-        "runtime_root": str(ctx["runtime_root"]),
-        "values_exposed": False,
-        **extra,
-    }
 
 
-def _secret_credential_migration_profile(
-    profile: dict[str, Any],
-    *,
-    delivery: str,
-    store_root: str | Path | None,
-) -> dict[str, Any]:
-    target = copy.deepcopy(profile)
-    services = target.get("services")
-    if isinstance(services, list):
-        target["services"] = [
-            item
-            for item in services
-            if str(item.get("name") if isinstance(item, dict) else item or "").strip()
-            != FEISHU_AGENT_CREDENTIAL_SERVICE
-        ]
-    target["feishu_agent_credential"] = {"enabled": False}
-    current_raw = target.get("secret_credentials")
-    current = current_raw if isinstance(current_raw, dict) else {}
-    selected_store = Path(
-        str(
-            store_root
-            or current.get("store_root")
-            or DEFAULT_SECRET_CREDENTIAL_STORE_ROOT
-        )
-    ).expanduser()
-    if not selected_store.is_absolute() or ".." in selected_store.parts:
-        raise ValueError("secret credential store root must be an absolute normalized path")
-    target["secret_credentials"] = {
-        "enabled": True,
-        "backend": "systemd",
-        "delivery": delivery,
-        "store_root": str(selected_store),
-        "legacy_env_materializer_enabled": False,
-    }
-    return target
 
 
-def _profile_systemd_credential_ids(profile: dict[str, Any]) -> list[str]:
-    secret_raw = profile.get("secret_credentials")
-    secret = secret_raw if isinstance(secret_raw, dict) else {}
-    bindings_raw = secret.get("service_credentials")
-    bindings = bindings_raw if isinstance(bindings_raw, dict) else {}
-    credential_ids: set[str] = set()
-    for raw_names in bindings.values():
-        names = raw_names if isinstance(raw_names, list) else []
-        for logical_name in names:
-            spec = credential_spec(str(logical_name or ""))
-            if spec is None:
-                raise ValueError("rendered service profile contains an unknown credential")
-            credential_ids.add(spec.systemd_credential_id)
-    return sorted(credential_ids)
 
 
-def _credential_restart_consumers(profile: dict[str, Any]) -> list[str]:
-    secret_raw = profile.get("secret_credentials")
-    secret = secret_raw if isinstance(secret_raw, dict) else {}
-    bindings_raw = secret.get("service_credentials")
-    bindings = bindings_raw if isinstance(bindings_raw, dict) else {}
-    restart_raw = profile.get("restart")
-    restart = restart_raw if isinstance(restart_raw, dict) else {}
-    restart_names_raw = restart.get("services")
-    restart_names = restart_names_raw if isinstance(restart_names_raw, list) else []
-    return sorted(
-        {
-            str(name)
-            for name in restart_names
-            if str(name) in bindings and str(name).endswith(".service")
-        }
-    )
 
 
-def _credential_oneshot_consumers(profile: dict[str, Any]) -> list[str]:
-    secret_raw = profile.get("secret_credentials")
-    secret = secret_raw if isinstance(secret_raw, dict) else {}
-    bindings_raw = secret.get("service_credentials")
-    bindings = bindings_raw if isinstance(bindings_raw, dict) else {}
-    restartable = set(_credential_restart_consumers(profile))
-    return sorted(
-        name
-        for name in bindings
-        if str(name).endswith(".service") and name not in restartable
-    )
 
 
-def _credential_managed_path(path: str) -> bool:
-    name = Path(path).name
-    return name in {
-        FEISHU_AGENT_CREDENTIAL_DROPIN,
-        SECRET_CREDENTIAL_DROPIN,
-        SECRET_BACKEND_COMPAT_DROPIN,
-        DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER.name,
-        DEFAULT_SECRET_CREDENTIAL_HELPER.name,
-    }
 
 
-def _unrelated_secret_migration_drift(drift: dict[str, Any]) -> dict[str, list[str]]:
-    out: dict[str, list[str]] = {}
-    for key in (
-        "missing_profile_units",
-        "missing_installed_units",
-        "extra_profile_units",
-        "extra_installed_units",
-        "mismatched_units",
-        "activation_drift_units",
-        "activation_unknown_units",
-        "execution_drift_units",
-    ):
-        values = [
-            str(item)
-            for item in drift.get(key) or []
-            if str(item) != FEISHU_AGENT_CREDENTIAL_SERVICE
-        ]
-        if values:
-            out[key] = values
-    for key in (
-        "missing_managed_files",
-        "extra_managed_files",
-        "mismatched_managed_files",
-        "mode_mismatched_managed_files",
-    ):
-        values = [
-            str(item)
-            for item in drift.get(key) or []
-            if not _credential_managed_path(str(item))
-        ]
-        if values:
-            out[key] = values
-    return out
 
 
-def _active_credential_consumers(
-    ctx: dict[str, Any],
-    *,
-    profile: dict[str, Any],
-    service_names: list[str],
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    probe_ctx = {**ctx, "profile": profile, "run_cmd": run_cmd, "run_cmd_injected": ctx.get("run_cmd_injected", False)}
-    if not _live_systemctl_enabled(probe_ctx):
-        return {"supported": False, "active": [], "inactive": [], "states": {}, "errors": []}
-    active: list[str] = []
-    inactive: list[str] = []
-    states: dict[str, str] = {}
-    errors: list[str] = []
-    for name in service_names:
-        result = _run_systemctl(probe_ctx, ["is-active", name], run_cmd=run_cmd)
-        text = str(result.get("stdout") or result.get("stderr") or "").strip().lower()
-        state = text.splitlines()[0].strip() if text else "unknown"
-        states[name] = state
-        if state in {"active", "reloading"}:
-            active.append(name)
-        elif state in {"inactive", "deactivating"}:
-            inactive.append(name)
-        else:
-            errors.append(name)
-    return {
-        "supported": True,
-        "active": active,
-        "inactive": inactive,
-        "states": states,
-        "errors": errors,
-    }
 
 
-def _preflight_encrypted_credentials(
-    *,
-    delivery: str,
-    store_root: Path,
-    credential_ids: list[str],
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    checks: list[dict[str, Any]] = []
-    if delivery == "runtime-files":
-        command = [
-            "/usr/bin/findmnt",
-            "--noheadings",
-            "--output",
-            "FSTYPE",
-            "--target",
-            "/run",
-        ]
-        try:
-            proc = run_cmd(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-                text=True,
-                timeout=10,
-                check=False,
-            )
-            fstype = str(getattr(proc, "stdout", "") or "").strip()
-            ok = int(getattr(proc, "returncode", 1)) == 0 and fstype == "tmpfs"
-        except Exception:
-            ok = False
-        checks.append({"check": "runtime_tmpfs", "ok": ok})
-        if not ok:
-            return {"ok": False, "checks": checks, "values_exposed": False}
-
-    try:
-        is_root = os.geteuid() == 0
-    except (AttributeError, OSError):
-        is_root = False
-    prefix = [] if is_root else ["sudo", "-n"]
-    for credential_id in credential_ids:
-        source = store_root / credential_id
-        command = [
-            *prefix,
-            "/usr/bin/systemd-creds",
-            "decrypt",
-            f"--name={credential_id}",
-            str(source),
-            "/dev/null",
-        ]
-        try:
-            proc = run_cmd(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
-            )
-            ok = int(getattr(proc, "returncode", 1)) == 0
-        except Exception:
-            ok = False
-        checks.append(
-            {
-                "check": "encrypted_credential_decrypt",
-                "credential_id": credential_id,
-                "ok": ok,
-            }
-        )
-        if not ok:
-            return {"ok": False, "checks": checks, "values_exposed": False}
-    return {"ok": True, "checks": checks, "values_exposed": False}
 
 
 def _atomic_write_text_preserve_metadata(path: Path, content: str) -> None:
@@ -1553,231 +923,18 @@ def _service_drift_apply_failed(result: dict[str, Any]) -> bool:
     )
 
 
-def _restart_and_verify_credential_consumers(
-    ctx: dict[str, Any],
-    *,
-    profile: dict[str, Any],
-    service_names: list[str],
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    restart_ctx = {**ctx, "profile": profile}
-    restarted: list[str] = []
-    checks: list[dict[str, Any]] = []
-    errors: list[str] = []
-    for name in service_names:
-        restart_result = _run_systemctl(restart_ctx, ["restart", name], run_cmd=run_cmd)
-        checks.append({"service": name, "action": "restart", "ok": bool(restart_result.get("ok"))})
-        if not restart_result.get("ok"):
-            errors.append(name)
-            break
-        active_result = _run_systemctl(restart_ctx, ["is-active", name], run_cmd=run_cmd)
-        active_state = str(active_result.get("stdout") or "").strip().lower().splitlines()
-        active_ok = bool(active_result.get("ok") and active_state and active_state[0] == "active")
-        checks.append({"service": name, "action": "is-active", "ok": active_ok})
-        if not active_ok:
-            errors.append(name)
-            break
-        restarted.append(name)
-    return {"ok": not errors, "restarted": restarted, "checks": checks, "errors": errors}
 
 
-def _rollback_secret_credential_migration(
-    ctx: dict[str, Any],
-    *,
-    original_profile: dict[str, Any],
-    target_profile: dict[str, Any],
-    target_helper_existed: bool,
-    active_services: list[str],
-    managed_root_uid: int,
-    managed_root_gid: int,
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    reconcile = service_drift(
-        repo_root=ctx["repo_root"],
-        runtime_root=ctx["runtime_root"],
-        profile_path=ctx["profile_path"],
-        profile=original_profile,
-        confirm=True,
-        systemd_unit_root=ctx["systemd_unit_root"],
-        managed_root_uid=managed_root_uid,
-        managed_root_gid=managed_root_gid,
-        run_cmd=run_cmd,
-    )
-    restart = _restart_and_verify_credential_consumers(
-        ctx,
-        profile=original_profile,
-        service_names=active_services,
-        run_cmd=run_cmd,
-    )
-    target_cleanup = _cleanup_rolled_back_runtime_credentials(
-        profile=target_profile,
-        helper_existed_before=target_helper_existed,
-        run_cmd=run_cmd,
-    )
-    ok = bool(
-        not _service_drift_apply_failed(reconcile)
-        and restart.get("ok")
-        and target_cleanup.get("ok")
-    )
-    return {
-        "ok": ok,
-        "service_reconcile": reconcile,
-        "restart": restart,
-        "target_cleanup": target_cleanup,
-    }
 
 
-def _runtime_credential_helper_path(profile: dict[str, Any]) -> Path | None:
-    secret_raw = profile.get("secret_credentials")
-    secret = secret_raw if isinstance(secret_raw, dict) else {}
-    if str(secret.get("delivery") or "").strip().lower() != "runtime-files":
-        return None
-    raw_path = str(secret.get("helper_path") or DEFAULT_SECRET_CREDENTIAL_HELPER)
-    path = Path(raw_path).expanduser()
-    if (
-        not path.is_absolute()
-        or ".." in path.parts
-        or path.name != DEFAULT_SECRET_CREDENTIAL_HELPER.name
-    ):
-        raise ValueError("unsafe runtime credential helper path in service profile")
-    return path
 
 
-def _cleanup_rolled_back_runtime_credentials(
-    *,
-    profile: dict[str, Any],
-    helper_existed_before: bool,
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    helper_path = _runtime_credential_helper_path(profile)
-    if helper_path is None:
-        return {"ok": True, "status": "not_applicable", "cleaned_units": []}
-    if not helper_path.exists() or helper_path.is_symlink():
-        return {
-            "ok": not helper_path.is_symlink(),
-            "status": "helper_missing" if not helper_path.is_symlink() else "unsafe_helper",
-            "cleaned_units": [],
-        }
-    secret_raw = profile.get("secret_credentials")
-    secret = secret_raw if isinstance(secret_raw, dict) else {}
-    bindings_raw = secret.get("service_credentials")
-    bindings = bindings_raw if isinstance(bindings_raw, dict) else {}
-    try:
-        is_root = os.geteuid() == 0
-    except (AttributeError, OSError):
-        is_root = False
-    prefix = [] if is_root else ["sudo", "-n"]
-    cleaned_units: list[str] = []
-    errors: list[str] = []
-    for service_name, raw_logical_names in sorted(bindings.items()):
-        logical_names = raw_logical_names if isinstance(raw_logical_names, list) else []
-        credential_ids: list[str] = []
-        for logical_name in logical_names:
-            spec = credential_spec(str(logical_name or ""))
-            if spec is None:
-                errors.append(str(service_name))
-                break
-            credential_ids.append(spec.systemd_credential_id)
-        if not credential_ids or str(service_name) in errors:
-            continue
-        command = [
-            *prefix,
-            str(helper_path),
-            "cleanup",
-            "--unit",
-            str(service_name),
-        ]
-        for credential_id in credential_ids:
-            command.extend(["--credential-id", credential_id])
-        try:
-            proc = run_cmd(
-                command,
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.DEVNULL,
-                stderr=subprocess.DEVNULL,
-                timeout=30,
-                check=False,
-            )
-            ok = int(getattr(proc, "returncode", 1)) == 0
-        except Exception:
-            ok = False
-        if ok:
-            cleaned_units.append(str(service_name))
-        else:
-            errors.append(str(service_name))
-    helper_retired = False
-    if not errors and not helper_existed_before:
-        delete_result = _delete_unit_with_sudo_fallback(helper_path, run_cmd=run_cmd)
-        helper_retired = bool(delete_result.get("ok"))
-        if not helper_retired:
-            errors.append(str(helper_path))
-    return {
-        "ok": not errors,
-        "status": "cleaned" if not errors else "cleanup_failed",
-        "cleaned_units": cleaned_units,
-        "helper_retired": helper_retired,
-        "errors": errors,
-    }
 
 
-def _legacy_secret_runtime_paths(profile: dict[str, Any]) -> list[Path]:
-    credential_raw = profile.get("feishu_agent_credential")
-    credential = credential_raw if isinstance(credential_raw, dict) else {}
-    candidates = (
-        (
-            credential.get("helper_path") or DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER,
-            DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER.name,
-        ),
-        (
-            credential.get("runtime_env_file") or DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE,
-            DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE.name,
-        ),
-    )
-    paths: list[Path] = []
-    for raw_path, required_name in candidates:
-        path = Path(str(raw_path)).expanduser()
-        if not path.is_absolute() or ".." in path.parts or path.name != required_name:
-            raise ValueError(f"unsafe legacy credential migration path: {required_name}")
-        paths.append(path)
-    return paths
 
 
-def _legacy_secret_delivery_detected(
-    profile: dict[str, Any],
-    *,
-    original_drift: dict[str, Any],
-    legacy_paths: list[Path],
-) -> bool:
-    credential_raw = profile.get("feishu_agent_credential")
-    credential = credential_raw if isinstance(credential_raw, dict) else {}
-    if credential.get("enabled") or FEISHU_AGENT_CREDENTIAL_SERVICE in _service_names_from_profile(profile):
-        return True
-    if any(path.exists() or path.is_symlink() for path in legacy_paths):
-        return True
-    return any(
-        Path(str(path)).name
-        in {FEISHU_AGENT_CREDENTIAL_DROPIN, SECRET_BACKEND_COMPAT_DROPIN}
-        for path in original_drift.get("installed_managed_files") or []
-    )
 
 
-def _retire_legacy_secret_runtime_paths(
-    ctx: dict[str, Any],
-    *,
-    paths: list[Path],
-    run_cmd: Callable[..., Any],
-) -> dict[str, Any]:
-    retired: list[str] = []
-    operations: list[dict[str, Any]] = []
-    errors: list[str] = []
-    for path in paths:
-        result = _delete_unit_with_sudo_fallback(path, run_cmd=run_cmd)
-        operations.append(result)
-        if result.get("ok"):
-            retired.append(str(path))
-        else:
-            errors.append(str(path))
-    return {"ok": not errors, "retired": retired, "errors": errors, "operations": operations}
 
 
 def _load_profile_and_paths(
@@ -1823,48 +980,6 @@ def _load_profile_and_paths(
     }
 
 
-def _effective_profile_with_legacy_feishu_credential(
-    profile: dict[str, Any],
-    *,
-    ctx: dict[str, Any],
-) -> tuple[dict[str, Any], list[dict[str, Any]]]:
-    if str(ctx.get("provider") or "").strip().lower() != "systemd":
-        return profile, []
-    if "feishu_agent_credential" in profile:
-        return profile, []
-
-    profile_services = set(_service_names_from_profile(profile))
-    inferred_from_profile = FEISHU_AGENT_CREDENTIAL_SERVICE in profile_services
-    unit_path = LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH
-    dropin_root = Path(ctx["systemd_unit_root"])
-    legacy_dropins = sorted(
-        path
-        for path in dropin_root.glob(
-            f"options-monitor-*.service.d/{FEISHU_AGENT_CREDENTIAL_DROPIN}"
-        )
-        if path.is_file() and not is_group_query_unit(path.parent.name)
-    ) if dropin_root.exists() else []
-    inferred_from_legacy = unit_path.is_file() and bool(legacy_dropins)
-    if not inferred_from_profile and not inferred_from_legacy:
-        return profile, []
-
-    effective = dict(profile)
-    effective["feishu_agent_credential"] = {
-        "enabled": True,
-        "service_name": FEISHU_AGENT_CREDENTIAL_SERVICE,
-        "helper_path": str(DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER),
-        "agent_store": str(DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE),
-        "holdings_store": str(DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE),
-        "runtime_env_file": str(DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE),
-    }
-    return effective, [
-        {
-            "code": "legacy_feishu_agent_credential_inferred",
-            "source": "profile_service" if inferred_from_profile else "installed_assets",
-            "unit_path": str(unit_path),
-            "dropin_count": len(legacy_dropins),
-        }
-    ]
 
 
 def _activation_preservation_status(
@@ -1998,10 +1113,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
                 "activation_unknown_count": 0,
             },
         }
-    effective_profile, profile_compatibility_warnings = _effective_profile_with_legacy_feishu_credential(
-        profile,
-        ctx=ctx,
-    )
+    effective_profile = profile
     ctx["effective_profile"] = effective_profile
     bundle = _expected_bundle_from_profile(
         effective_profile,
@@ -2010,7 +1122,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         runtime_root=ctx["runtime_root"],
     )
     compatibility_warnings_raw = bundle.get("compatibility_warnings")
-    compatibility_warnings = list(profile_compatibility_warnings)
+    compatibility_warnings: list[dict[str, Any]] = []
     if isinstance(compatibility_warnings_raw, list):
         compatibility_warnings.extend(
             dict(item)
@@ -2036,7 +1148,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         installed = set(installed_units)
         probe_units = [
             name for name in sorted(expected_files)
-            if name in installed and (name.endswith(".timer") or name == FEISHU_AGENT_CREDENTIAL_SERVICE)
+            if name in installed and name.endswith(".timer")
         ]
         ctx = {**ctx, "systemd_properties": _systemd_properties(probe_units)}
     missing_profile_units = sorted(set(expected_services) - set(profile_services))
@@ -2075,12 +1187,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         installed_units=installed_units,
         ctx=ctx,
     )
-    execution_states = _execution_states(
-        provider=provider,
-        expected_files=expected_files,
-        installed_units=installed_units,
-        ctx=ctx,
-    )
+    execution_states: dict[str, str] = {}
     observed_activation_drift_units = sorted(
         name
         for name in set(activation_states) | set(active_states)
@@ -2251,16 +1358,11 @@ def _installed_managed_files(
     }
     root = Path(ctx["systemd_unit_root"])
     if root.exists():
-        for dropin_name in (
-            FEISHU_AGENT_CREDENTIAL_DROPIN,
-            SECRET_CREDENTIAL_DROPIN,
-            SECRET_BACKEND_COMPAT_DROPIN,
-        ):
-            for path in root.glob(f"options-monitor-*.service.d/{dropin_name}"):
-                if is_group_query_unit(path.parent.name) or not path.is_file():
-                    continue
-                relative = path.relative_to(root)
-                installed.add(str(Path("/etc/systemd/system") / relative))
+        for path in root.glob(f"options-monitor-*.service.d/{SECRET_CREDENTIAL_DROPIN}"):
+            if is_group_query_unit(path.parent.name) or not path.is_file():
+                continue
+            relative = path.relative_to(root)
+            installed.add(str(Path("/etc/systemd/system") / relative))
     return sorted(installed)
 
 
@@ -2399,10 +1501,7 @@ def _activation_states(
     installed = set(installed_units)
     states: dict[str, str] = {}
     for name in sorted(expected_files):
-        if (
-            not name.endswith(".timer")
-            and name != FEISHU_AGENT_CREDENTIAL_SERVICE
-        ) or name not in installed:
+        if not name.endswith(".timer") or name not in installed:
             continue
         state = _observed_systemd_state(ctx, name, action="is-enabled", property_name="UnitFileState")
         if state not in {"enabled", "enabled-runtime", "disabled", "masked", "masked-runtime", "static", "indirect", "generated", "transient"}:
@@ -2453,40 +1552,6 @@ def _observed_systemd_state(ctx: dict[str, Any], name: str, *, action: str, prop
     return output[0].strip() if output else ""
 
 
-def _execution_states(
-    *,
-    provider: str,
-    expected_files: dict[str, dict[str, Any]],
-    installed_units: list[str],
-    ctx: dict[str, Any],
-) -> dict[str, str]:
-    if provider != "systemd" or not _live_systemctl_enabled(ctx):
-        return {}
-    installed = set(installed_units)
-    if (
-        FEISHU_AGENT_CREDENTIAL_SERVICE not in expected_files
-        or FEISHU_AGENT_CREDENTIAL_SERVICE not in installed
-    ):
-        return {}
-    properties = ctx.get("systemd_properties", {})
-    if FEISHU_AGENT_CREDENTIAL_SERVICE in properties:
-        result_name = properties[FEISHU_AGENT_CREDENTIAL_SERVICE].get("Result")
-        return {FEISHU_AGENT_CREDENTIAL_SERVICE: str(result_name).strip().lower() if result_name else "query_failed"}
-    result = _run_systemctl(
-        ctx,
-        [
-            "show",
-            "--property=Result",
-            "--value",
-            FEISHU_AGENT_CREDENTIAL_SERVICE,
-        ],
-        run_cmd=ctx.get("run_cmd") or subprocess.run,
-    )
-    if not result.get("ok"):
-        return {FEISHU_AGENT_CREDENTIAL_SERVICE: "query_failed"}
-    state = str(result.get("stdout") or "").strip().lower().splitlines()
-    value = state[0].strip() if state else ""
-    return {FEISHU_AGENT_CREDENTIAL_SERVICE: value or "unknown"}
 
 
 def _profile_content_changed(profile: dict[str, Any], bundle: dict[str, Any]) -> bool:
@@ -2508,7 +1573,6 @@ def _profile_content_changed(profile: dict[str, Any], bundle: dict[str, Any]) ->
         "feishu_ws",
         "wechat_clawbot",
         "quality_monitoring",
-        "feishu_agent_credential",
         "secret_credentials",
         "restart",
     )
@@ -2861,7 +1925,6 @@ def _apply_service_drift(
     preserved_activation = set(
         before.get("preserved_activation_units") or []
     )
-    execution_drift = set(before.get("execution_drift_units") or [])
     live_systemctl = _live_systemctl_enabled(ctx)
     systemd_definition_changed = bool(
         written_units
@@ -2891,47 +1954,14 @@ def _apply_service_drift(
         for item in missing | activation_drift
         if item not in preserved_activation
         and live_systemctl
-        and (
-            item.endswith(".timer")
-            or item == FEISHU_AGENT_CREDENTIAL_SERVICE
-        )
+        and item.endswith(".timer")
     ):
         result = _run_systemctl(ctx, ["enable", "--now", name], run_cmd=run_cmd)
         operations.append(result)
         if result.get("ok"):
-            if name.endswith(".timer"):
-                enabled_timers.append(name)
-            else:
-                enabled_services.append(name)
+            enabled_timers.append(name)
         else:
             errors.append(f"enable {name}: {result.get('stderr') or result.get('stdout') or result.get('returncode')}")
-    credential_refresh_needed = bool(
-        FEISHU_AGENT_CREDENTIAL_SERVICE in mismatched
-        or FEISHU_AGENT_CREDENTIAL_SERVICE in execution_drift
-        or any(
-            expected_managed_files.get(key, {}).get("kind") == "systemd_executable"
-            for key in written_managed_files
-        )
-    )
-    if (
-        live_systemctl
-        and credential_refresh_needed
-        and FEISHU_AGENT_CREDENTIAL_SERVICE not in missing
-        and FEISHU_AGENT_CREDENTIAL_SERVICE not in activation_drift
-    ):
-        result = _run_systemctl(
-            ctx,
-            ["start", FEISHU_AGENT_CREDENTIAL_SERVICE],
-            run_cmd=run_cmd,
-        )
-        operations.append(result)
-        if result.get("ok"):
-            started_services.append(FEISHU_AGENT_CREDENTIAL_SERVICE)
-        else:
-            errors.append(
-                f"start {FEISHU_AGENT_CREDENTIAL_SERVICE}: "
-                f"{result.get('stderr') or result.get('stdout') or result.get('returncode')}"
-            )
     for name in sorted(
         item
         for item in mismatched
@@ -3294,7 +2324,6 @@ def _systemctl_prefix(profile: dict[str, Any]) -> list[str]:
 
 
 __all__ = [
-    "migrate_service_credentials",
     "service_drift",
     "service_drift_status",
     "set_service_auto_upgrade",

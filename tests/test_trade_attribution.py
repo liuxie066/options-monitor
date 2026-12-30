@@ -130,57 +130,10 @@ def test_legacy_execution_identity_requires_exact_source_alias():
         assert legacy_open_execution_input_from_event(changed) == {}
 
 
-def test_v2_cutover_preserves_v1_and_is_append_only(tmp_path):
-    import sqlite3
-    import time
-    import pytest
-    from src.application.ledger.api import read_trade_attribution_policy
-    from src.application.ledger.repository import SQLiteOptionPositionsRepository
-    from src.application.ledger.trade_attribution_migration import (
-        preview_trade_attribution_migration, apply_trade_attribution_migration,
-    )
-
-    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
-    scope = dict(broker="futu", physical_account_id="1001", environment="REAL", account="lx", market="hk")
-    t0 = int(time.time() * 1000)
-    with repo._writer_connection(begin_immediate=True) as conn:
-        conn.execute("""INSERT INTO trade_attribution_policy_enablings
-            (broker, physical_account_id, environment, account, market, policy_version,
-             effective_from_ms, created_at_ms, actor, request_id, request_hash)
-            VALUES ('futu', '1001', 'REAL', 'lx', 'hk', 'trade_attribution.v1', ?, ?, 'legacy', 'old', ?)""",
-            (t0, t0, "a" * 64))
-    t2 = t0 + 30_000
-    with pytest.raises(ValueError, match="cannot precede v1"):
-        preview_trade_attribution_migration(repo.db_path, scope=scope, effective_from_ms=t0 - 1)
-    preview = preview_trade_attribution_migration(repo.db_path, scope=scope, effective_from_ms=t2)
-    assert preview["t0_effective_from_ms"] == t0
-    assert preview["v2_existing_effective_from_ms"] is None
-    applied = apply_trade_attribution_migration(repo.db_path, manifest=preview,
-        backup_path=tmp_path / "backup.sqlite3", writers_stopped=True)
-    assert applied["rules_enabled"] is True
-    assert read_trade_attribution_policy(repo, scope=scope)["effective_from_ms"] == t2
-    repeat_preview = preview_trade_attribution_migration(repo.db_path, scope=scope, effective_from_ms=t2)
-    duplicate_backup = tmp_path / "duplicate-backup.sqlite3"
-    with pytest.raises(ValueError, match="already exists"):
-        apply_trade_attribution_migration(repo.db_path, manifest=repeat_preview,
-            backup_path=duplicate_backup, writers_stopped=True)
-    assert not duplicate_backup.exists()
-    with sqlite3.connect(repo.db_path) as conn:
-        from src.application.ledger.repository_schema import initialize_ledger_connection
-        initialize_ledger_connection(conn)
-        assert conn.execute("SELECT COUNT(*) FROM trade_attribution_policy_enablings").fetchone()[0] == 2
-        for statement in ("UPDATE trade_attribution_policy_enablings SET effective_from_ms = 4000",
-                          "DELETE FROM trade_attribution_policy_enablings"):
-            with pytest.raises(sqlite3.IntegrityError, match="append-only"):
-                conn.execute(statement)
-
-
-
 def test_old_store_is_not_implicitly_migrated_or_enabled(tmp_path):
     import sqlite3
     from src.application.ledger.api import read_trade_attribution_policy
     from src.application.ledger.repository import SQLiteOptionPositionsRepository
-    from src.application.ledger.trade_attribution_migration import preview_trade_attribution_migration
 
     path = tmp_path / "ledger.sqlite3"
     SQLiteOptionPositionsRepository(path)
@@ -189,9 +142,6 @@ def test_old_store_is_not_implicitly_migrated_or_enabled(tmp_path):
     repo = SQLiteOptionPositionsRepository(path)
     scope = dict(broker="futu", physical_account_id="1001", environment="REAL", account="lx", market="hk")
     assert read_trade_attribution_policy(repo, scope=scope) is None
-    preview = preview_trade_attribution_migration(path, scope=scope, effective_from_ms=2_000)
-    assert preview["policy_schema_present"] is False
-    assert preview["v2_existing_effective_from_ms"] is None
 
 
 def test_manual_wheel_choice_ignores_alternatives_but_preserves_real_conflicts():

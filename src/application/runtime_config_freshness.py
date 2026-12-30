@@ -285,114 +285,6 @@ def build_rebuild_command(
     return " ".join(shlex.quote(part) for part in command)
 
 
-def build_generated_metadata(
-    *,
-    repo_root: Path,
-    market: str,
-    system_config_path: Path,
-    user_config_path: Path,
-    common_user_config_path: Path | None,
-    common_user_config_loaded: bool,
-    common_user_config_enabled: bool,
-    common_user_config_auto_candidate: bool,
-) -> dict[str, Any]:
-    version_path = repo_root / "VERSION"
-    version = version_path.read_text(encoding="utf-8").strip() if version_path.exists() else None
-
-    def source(
-        *,
-        role: str,
-        path: Path | None,
-        loaded: bool,
-        optional: bool = False,
-        enabled: bool = True,
-        auto_candidate: bool = False,
-    ) -> dict[str, Any]:
-        item: dict[str, Any] = {
-            "role": role,
-            "loaded": bool(loaded),
-            "optional": bool(optional),
-            "enabled": bool(enabled),
-        }
-        if auto_candidate:
-            item["auto_candidate"] = True
-        if path is not None:
-            resolved = path.resolve()
-            item["path"] = _path_for_metadata(resolved, repo_root=repo_root)
-            item["sha256"] = _file_sha256(resolved) if loaded else None
-        return item
-
-    return {
-        "schema_version": GENERATED_SCHEMA_VERSION,
-        "generator": "options-monitor",
-        "source_format": "legacy",
-        "version": version,
-        "market": str(market),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "sources": [
-            source(role="system", path=system_config_path, loaded=True),
-            source(
-                role="common_user",
-                path=common_user_config_path,
-                loaded=common_user_config_loaded,
-                optional=True,
-                enabled=common_user_config_enabled,
-                auto_candidate=common_user_config_auto_candidate,
-            ),
-            source(role="market_user", path=user_config_path, loaded=True),
-        ],
-    }
-
-
-def build_inline_generated_metadata(
-    *,
-    repo_root: Path,
-    market: str,
-    system_config_path: Path,
-    user_config: dict[str, Any],
-    user_config_ref: str,
-    rebuild_command: str | None = None,
-) -> dict[str, Any]:
-    version_path = repo_root / "VERSION"
-    version = version_path.read_text(encoding="utf-8").strip() if version_path.exists() else None
-    generated: dict[str, Any] = {
-        "schema_version": GENERATED_SCHEMA_VERSION,
-        "generator": "options-monitor",
-        "source_format": "legacy",
-        "version": version,
-        "market": str(market),
-        "generated_at": datetime.now(timezone.utc).isoformat(),
-        "sources": [
-            {
-                "role": "system",
-                "loaded": True,
-                "optional": False,
-                "enabled": True,
-                "path": _path_for_metadata(system_config_path.resolve(), repo_root=repo_root),
-                "sha256": _file_sha256(system_config_path.resolve()),
-            },
-            {
-                "role": "common_user",
-                "loaded": False,
-                "optional": True,
-                "enabled": False,
-            },
-            {
-                "role": "market_user",
-                "loaded": True,
-                "optional": False,
-                "enabled": True,
-                "inline": True,
-                "ref": str(user_config_ref),
-                "sha256": _payload_sha256(user_config),
-            },
-        ],
-    }
-    if rebuild_command is not None and str(rebuild_command).strip():
-        generated["rebuild_command"] = str(rebuild_command).strip()
-    return generated
-
-
 @lru_cache(maxsize=32)
 def _yaml_source_cache(path: Path, market: str) -> dict[str, tuple]:
     return {}
@@ -749,8 +641,6 @@ __all__ = [
     "RUNTIME_MARKETS",
     "RuntimeConfigFreshnessError",
     "RuntimeConfigIdentityError",
-    "build_generated_metadata",
-    "build_inline_generated_metadata",
     "build_rebuild_command",
     "check_runtime_config_identity",
     "check_runtime_config_freshness",

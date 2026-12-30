@@ -44,7 +44,7 @@ class Gateway:
         self.closed = True
 
 
-def refresh(monkeypatch, tmp_path, *, clock=NOW, preserve_evidence=True):
+def refresh(monkeypatch, tmp_path, *, clock=NOW):
     gateway = Gateway()
     monkeypatch.setattr(quotes, 'build_ready_futu_quote_gateway', lambda **kw: gateway)
 
@@ -63,7 +63,7 @@ def refresh(monkeypatch, tmp_path, *, clock=NOW, preserve_evidence=True):
     result = quotes.refresh_assigned_stock_quote_snapshots(
         [{'symbol': c[0], 'shares_remaining': 100} for c in CASES], cfg={},
         host='isolated', port=11111, base_dir=tmp_path, state_base_dir=tmp_path,
-        preserve_evidence=preserve_evidence, now_ms=lambda: stamp)
+        now_ms=lambda: stamp)
     return result, gateway, stamp
 
 
@@ -419,7 +419,7 @@ def test_shared_close_quote_and_default_refresh_accept_terminal_history_pages(mo
     def history(self, **kwargs):
         return {**original(self, **kwargs), 'page_req_key': terminal}
     monkeypatch.setattr(Gateway, 'request_history_kline', history)
-    result, _, stamp = refresh(monkeypatch, tmp_path, preserve_evidence=False)
+    result, _, stamp = refresh(monkeypatch, tmp_path)
     assert len(result.quote_snapshots) == 5
     assert all(quotes.assigned_stock_quote_is_usable(q, stamp) for q in result.quote_snapshots)
 

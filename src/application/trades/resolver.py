@@ -1003,7 +1003,7 @@ def _inference_order_problem(repo: Any, deal: Any) -> str | None:
             continue
         if int(event.get("event_time_ms") or event.get("trade_time_ms") or 0) >= deal.trade_time_ms:
             return "later_or_same_time_ledger_event"
-    candidate = getattr(repo, "primary_repo", repo)
+    candidate = repo
     rows = [{"broker_deal_key": broker_deal_key_from_payload(payload, account_mapping=None),
              "payload_json": json.dumps(payload)}
             for payload in getattr(repo, "inference_pending_payloads", [])]

@@ -36,9 +36,6 @@ from tests.service_deploy_test_support import (
     _drift_roots,
     _fake_systemd_query_runner,
     _synthetic_drift_context,
-    _guard_original_credential_migration,
-    _legacy_credential_migration_fixture,
-    _credential_migration_runner,
 )
 
 _DETERMINISTIC_BOT_SMOKE_IMPORT = (
@@ -56,107 +53,6 @@ def _offline_published_release_metadata(
 ) -> None:
     _mock_published_releases(monkeypatch)
 
-def test_render_systemd_bundle_can_own_feishu_agent_credential_assets(
-    tmp_path: Path,
-) -> None:
-    from src.application.service_deploy import (
-        FEISHU_AGENT_CREDENTIAL_DROPIN,
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
-        render_service_bundle,
-        write_service_bundle,
-    )
-
-    repo = tmp_path / "repo"
-    runtime = tmp_path / "runtime"
-    helper = tmp_path / "installed" / "libexec" / "credential-helper"
-    agent_store = tmp_path / "credstore" / "agent"
-    holdings_store = tmp_path / "credstore" / "holdings"
-    runtime_env = tmp_path / "run" / "options-monitor-feishu-agent.env"
-    repo.mkdir()
-
-    bundle = _render_bundle(
-        repo, runtime, accounts=["lx"], markets=["us"], include_opend=True, opend_root=tmp_path / "opend", include_feishu_agent_credential=True,
-        feishu_agent_credential_helper_path=helper, feishu_agent_credential_store=agent_store,
-        feishu_holdings_credential_store=holdings_store, feishu_agent_credential_env_file=runtime_env,
-        deploy_user="liuxie",
-    )
-    files = {item["relative_path"]: item for item in bundle["files"]}
-    unit = files[f"systemd/{FEISHU_AGENT_CREDENTIAL_SERVICE}"]
-    helper_item = files[
-        "systemd/libexec/options-monitor-materialize-feishu-agent-credential"
-    ]
-    profile = json.loads(files["service.profile.json"]["content"])
-    credential_profile = profile["feishu_agent_credential"]
-    dropins = [
-        item
-        for item in bundle["files"]
-        if item.get("kind") == "systemd_dropin"
-    ]
-
-    assert unit["install_path"] == f"/etc/systemd/system/{FEISHU_AGENT_CREDENTIAL_SERVICE}"
-    assert f"ExecStart={helper}" in unit["content"]
-    assert "UMask=0077" in unit["content"]
-    assert f"--agent-store {agent_store}" in unit["content"]
-    assert f"--holdings-store {holdings_store}" in unit["content"]
-    assert f"--runtime-env-file {runtime_env}" in unit["content"]
-    assert "--deploy-group liuxie" in unit["content"]
-    assert helper_item["install_path"] == str(helper)
-    assert helper_item["mode"] == 0o755
-    assert "systemd-creds decrypt" in helper_item["content"]
-    assert "OM_FEISHU_APP_SECRET=%s" in helper_item["content"]
-    assert "OM_FEISHU_BOT_APP_SECRET=%s" in helper_item["content"]
-    assert "^[A-Za-z0-9_-]+$" in helper_item["content"]
-    syntax = subprocess.run(
-        ["bash", "-n"],
-        input=helper_item["content"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert syntax.returncode == 0, syntax.stderr
-    assert credential_profile == {
-        "enabled": True,
-        "service_name": FEISHU_AGENT_CREDENTIAL_SERVICE,
-        "helper_path": str(helper),
-        "agent_store": str(agent_store),
-        "holdings_store": str(holdings_store),
-        "runtime_env_file": str(runtime_env),
-        "consumer_services": credential_profile["consumer_services"],
-    }
-    assert credential_profile["consumer_services"]
-    assert FEISHU_AGENT_CREDENTIAL_SERVICE not in credential_profile["consumer_services"]
-    assert not any(
-        name.startswith("options-monitor-opend")
-        for name in credential_profile["consumer_services"]
-    )
-    assert len(dropins) == len(credential_profile["consumer_services"])
-    assert all(
-        f"Before={consumer}" in unit["content"]
-        for consumer in credential_profile["consumer_services"]
-    )
-    assert {
-        Path(item["install_path"]).parent.name.removesuffix(".d")
-        for item in dropins
-    } == set(credential_profile["consumer_services"])
-    assert all(
-        Path(item["install_path"]).name == FEISHU_AGENT_CREDENTIAL_DROPIN
-        for item in dropins
-    )
-    assert all(
-        f"EnvironmentFile={runtime_env}" in item["content"]
-        and f"Requires={FEISHU_AGENT_CREDENTIAL_SERVICE}" in item["content"]
-        for item in dropins
-    )
-    assert (
-        f"systemctl enable --now {FEISHU_AGENT_CREDENTIAL_SERVICE}"
-        in bundle["commands"]["enable"]
-    )
-
-    output_dir = tmp_path / "rendered"
-    written = write_service_bundle(bundle, output_dir)
-    rendered_helper = output_dir / helper_item["relative_path"]
-    assert str(rendered_helper) in written
-    assert rendered_helper.stat().st_mode & 0o777 == 0o755
 
 def test_deepseek_credential_is_bound_only_to_selected_bot_service(
     tmp_path: Path,
@@ -204,125 +100,6 @@ def test_deepseek_credential_is_bound_only_to_selected_bot_service(
     assert "om-inbound-operation-hmac-key" in assistant
     assert "om-copilot-cursor-hmac-key" not in assistant
 
-def test_service_drift_installs_and_repairs_feishu_agent_credential_assets(
-    tmp_path: Path,
-) -> None:
-    from src.application.service_deploy import (
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
-        render_service_bundle,
-    )
-
-    repo = tmp_path / "repo"
-    runtime = tmp_path / "runtime"
-    systemd_root = tmp_path / "systemd"
-    helper = tmp_path / "libexec" / "credential-helper"
-    repo.mkdir()
-    runtime.mkdir()
-    bundle = _render_bundle(
-        repo, runtime, accounts=["lx"], markets=["us"], include_feishu_agent_credential=True,
-        feishu_agent_credential_helper_path=helper, feishu_agent_credential_store=tmp_path / "credstore" / "agent",
-        feishu_holdings_credential_store=tmp_path / "credstore" / "holdings",
-        feishu_agent_credential_env_file=tmp_path / "run" / "credential.env", use_default_deploy_user=False,
-    )
-    files = {item["relative_path"]: item for item in bundle["files"]}
-    profile = json.loads(files["service.profile.json"]["content"])
-    (runtime / "service.profile.json").write_text(
-        json.dumps(profile, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    _write_systemd_units_from_bundle(
-        bundle,
-        systemd_root,
-        skip={FEISHU_AGENT_CREDENTIAL_SERVICE},
-    )
-    calls: list[list[str]] = []
-    execution_result = {"value": "success"}
-
-    def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
-        command = list(command)
-        calls.append(command)
-        if "is-enabled" in command:
-            return subprocess.CompletedProcess(command, 0, stdout="enabled\n", stderr="")
-        if "is-active" in command:
-            return subprocess.CompletedProcess(command, 0, stdout="active\n", stderr="")
-        if "show" in command and "--property=Result" in command:
-            return subprocess.CompletedProcess(
-                command,
-                0,
-                stdout=f"{execution_result['value']}\n",
-                stderr="",
-            )
-        if command[-2:] == ["start", FEISHU_AGENT_CREDENTIAL_SERVICE]:
-            execution_result["value"] = "success"
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
-
-    before = _drift_at(repo, runtime, systemd_root, run_cmd=_run_cmd)
-
-    assert before["summary"]["status"] == "error"
-    assert before["missing_required_units"] == [FEISHU_AGENT_CREDENTIAL_SERVICE]
-    assert str(helper) in before["missing_managed_files"]
-    assert before["missing_managed_files"]
-
-    out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
-
-    assert out["summary"]["status"] == "ok"
-    assert out["changed"] is True
-    assert out["missing_managed_files"] == []
-    assert out["mismatched_managed_files"] == []
-    assert out["mode_mismatched_managed_files"] == []
-    assert out["execution_states"] == {FEISHU_AGENT_CREDENTIAL_SERVICE: "success"}
-    assert (systemd_root / FEISHU_AGENT_CREDENTIAL_SERVICE).is_file()
-    assert helper.is_file()
-    assert helper.stat().st_mode & 0o777 == 0o755
-    for consumer in profile["feishu_agent_credential"]["consumer_services"]:
-        assert (
-            systemd_root
-            / f"{consumer}.d"
-            / "zzzz-feishu-agent-credential.conf"
-        ).is_file()
-    assert any(
-        command[-3:] == ["enable", "--now", FEISHU_AGENT_CREDENTIAL_SERVICE]
-        for command in calls
-    )
-
-    helper.chmod(0o644)
-    execution_result["value"] = "exit-code"
-    mode_drift = _drift_at(repo, runtime, systemd_root, run_cmd=_run_cmd)
-    assert mode_drift["mode_mismatched_managed_files"] == [str(helper)]
-    assert mode_drift["execution_drift_units"] == [
-        FEISHU_AGENT_CREDENTIAL_SERVICE
-    ]
-
-    repaired = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
-    assert repaired["summary"]["status"] == "ok"
-    assert helper.stat().st_mode & 0o777 == 0o755
-    assert repaired["applied"]["started_services"] == [
-        FEISHU_AGENT_CREDENTIAL_SERVICE
-    ]
-    assert any(
-        command[-2:] == ["start", FEISHU_AGENT_CREDENTIAL_SERVICE]
-        for command in calls
-    )
-
-    stale_dropin = (
-        systemd_root
-        / "options-monitor-retired.service.d"
-        / "zzzz-feishu-agent-credential.conf"
-    )
-    stale_dropin.parent.mkdir(parents=True)
-    stale_dropin.write_text("stale\n", encoding="utf-8")
-    stale_key = str(
-        Path("/etc/systemd/system")
-        / stale_dropin.parent.name
-        / stale_dropin.name
-    )
-    stale_drift = _drift_at(repo, runtime, systemd_root, run_cmd=_run_cmd)
-    assert stale_drift["extra_managed_files"] == [stale_key]
-
-    retired = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
-    assert retired["summary"]["status"] == "ok"
-    assert retired["applied"]["retired_managed_files"] == [stale_key]
-    assert not stale_dropin.exists()
 
 def test_service_drift_manages_per_unit_secret_credential_dropins(
     tmp_path: Path,
@@ -450,105 +227,6 @@ def test_service_drift_manages_runtime_credential_helper_and_dropins(
     symlinked = _drift_at(repo, runtime, systemd_root, managed_root_uid=os.getuid(), managed_root_gid=os.getgid())
     assert str(helper_path) in symlinked["mode_mismatched_managed_files"]
 
-def test_service_drift_adopts_legacy_feishu_agent_credential_installation(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    import src.application.service_drift as service_drift_module
-    from src.application.service_deploy import (
-        FEISHU_AGENT_CREDENTIAL_DROPIN,
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
-        render_service_bundle,
-    )
-
-    repo = tmp_path / "repo"
-    runtime = tmp_path / "runtime"
-    systemd_root = tmp_path / "systemd"
-    helper = tmp_path / "libexec" / "credential-helper"
-    legacy_unit = tmp_path / "usr-lib-systemd" / FEISHU_AGENT_CREDENTIAL_SERVICE
-    repo.mkdir()
-    runtime.mkdir()
-    legacy_unit.parent.mkdir(parents=True)
-    legacy_unit.write_text("[Service]\nType=oneshot\n", encoding="utf-8")
-    monkeypatch.setattr(
-        service_drift_module,
-        "LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH",
-        legacy_unit,
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER",
-        helper,
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_STORE",
-        tmp_path / "credstore" / "agent",
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_FEISHU_HOLDINGS_CREDENTIAL_STORE",
-        tmp_path / "credstore" / "holdings",
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_ENV_FILE",
-        tmp_path / "run" / "credential.env",
-    )
-
-    base_bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"], use_default_deploy_user=False)
-    files = {item["relative_path"]: item for item in base_bundle["files"]}
-    profile = json.loads(files["service.profile.json"]["content"])
-    (runtime / "service.profile.json").write_text(
-        json.dumps(profile, ensure_ascii=False),
-        encoding="utf-8",
-    )
-    _write_systemd_units_from_bundle(base_bundle, systemd_root)
-    legacy_dropin = (
-        systemd_root
-        / "options-monitor-tick-us.service.d"
-        / FEISHU_AGENT_CREDENTIAL_DROPIN
-    )
-    legacy_dropin.parent.mkdir(parents=True)
-    legacy_dropin.write_text("legacy\n", encoding="utf-8")
-    calls: list[list[str]] = []
-
-    _run_cmd = _fake_systemd_query_runner(lambda command, _kwargs: calls.append(command))
-
-    before = service_drift_module.service_drift(
-        repo_root=repo,
-        runtime_root=runtime,
-        systemd_unit_root=systemd_root,
-        run_cmd=_run_cmd,
-    )
-
-    assert before["missing_profile_units"] == [FEISHU_AGENT_CREDENTIAL_SERVICE]
-    assert before["compatibility_warnings"] == [
-        {
-            "code": "legacy_feishu_agent_credential_inferred",
-            "source": "installed_assets",
-            "unit_path": str(legacy_unit),
-            "dropin_count": 1,
-        }
-    ]
-
-    adopted = service_drift_module.service_drift(
-        repo_root=repo,
-        runtime_root=runtime,
-        systemd_unit_root=systemd_root,
-        confirm=True,
-        run_cmd=_run_cmd,
-    )
-    refreshed = json.loads(
-        (runtime / "service.profile.json").read_text(encoding="utf-8")
-    )
-
-    assert adopted["summary"]["status"] == "ok"
-    assert refreshed["feishu_agent_credential"]["enabled"] is True
-    assert refreshed["feishu_agent_credential"]["helper_path"] == str(helper)
-    assert {"name": FEISHU_AGENT_CREDENTIAL_SERVICE} in refreshed["services"]
-    assert (systemd_root / FEISHU_AGENT_CREDENTIAL_SERVICE).is_file()
-    assert legacy_unit.is_file()
 
 def _seed_missing_projection_units(bundle: dict, runtime: Path, systemd_root: Path) -> None:
     profile = json.loads({item["relative_path"]: item for item in bundle["files"]}["service.profile.json"]["content"])
@@ -2255,24 +1933,14 @@ def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
     current.symlink_to(v100, target_is_directory=True)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    credential_helper = tmp_path / "libexec" / "credential-helper"
     (runtime / "service.profile.json").write_text(
         json.dumps(
             {
                 "service_provider": "systemd",
                 "restart": {"requires_sudo": False},
-                "feishu_agent_credential": {
-                    "enabled": True,
-                    "service_name": "options-monitor-feishu-agent-credential.service",
-                    "helper_path": str(credential_helper),
-                    "agent_store": str(tmp_path / "credstore" / "agent"),
-                    "holdings_store": str(tmp_path / "credstore" / "holdings"),
-                    "runtime_env_file": str(tmp_path / "run" / "credential.env"),
-                },
                 "services": [
                     {"name": "options-monitor-tick-us.timer"},
                     {"name": "options-monitor-trade-intake.service"},
-                    {"name": "options-monitor-feishu-agent-credential.service"},
                 ],
             }
         ),
@@ -2282,11 +1950,6 @@ def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
     _run_cmd = _fake_upgrade_release_runner(
         lambda command, _kwargs: calls.append(command),
         clone_release=_write_cloned_release_with_server_deps,
-        tail=lambda command: (
-            subprocess.CompletedProcess(command, 0, stdout="success\n", stderr="")
-            if "show" in command and "--property=Result" in command
-            else None
-        ),
     )
 
     dry = service_upgrade(
@@ -2339,36 +2002,16 @@ def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
     assert ["systemctl", "is-active", "options-monitor-trade-intake.service"] in calls
     assert ["systemctl", "is-enabled", "options-monitor-trade-intake.service"] in calls
     assert ["systemctl", "enable", "--now", "options-monitor-projection-verify.timer"] in calls
-    assert [
-        "systemctl",
-        "enable",
-        "--now",
-        "options-monitor-feishu-agent-credential.service",
-    ] in calls
     refreshed_profile = json.loads((runtime / "service.profile.json").read_text(encoding="utf-8"))
     assert {"name": "options-monitor-projection-verify.timer"} in refreshed_profile["services"]
     assert not any(
         "position-advice" in str(item.get("name") or "")
         for item in refreshed_profile["services"]
     )
-    assert refreshed_profile["feishu_agent_credential"]["enabled"] is True
-    assert refreshed_profile["feishu_agent_credential"]["helper_path"] == str(
-        credential_helper
-    )
     assert (systemd_root / "options-monitor-projection-verify.timer").exists()
     assert not (
         systemd_root / "options-monitor-position-advice-promotion.timer"
     ).exists()
-    assert (
-        systemd_root / "options-monitor-feishu-agent-credential.service"
-    ).exists()
-    assert credential_helper.is_file()
-    assert credential_helper.stat().st_mode & 0o777 == 0o755
-    assert (
-        systemd_root
-        / "options-monitor-trade-intake.service.d"
-        / "zzzz-feishu-agent-credential.conf"
-    ).is_file()
     assert out["service_reconcile"]["summary"]["status"] == "ok"
     assert out["service_health"]["status"] == "ok"
     assert out["release_materialize"]["method"] == "git_cache_archive"
@@ -4422,291 +4065,12 @@ def test_service_cleanup_reports_journal_command_failure(tmp_path: Path) -> None
     assert out["freed_bytes"] == 0
     assert out["changed"] is False
 
-def test_service_credential_migration_dry_run_is_read_only(monkeypatch, tmp_path: Path) -> None:
-    from src.application.service_drift import migrate_service_credentials
 
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    calls: list[list[str]] = []
-    profile_before = (fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8")
 
-    out = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls),
-    )
 
-    assert out["ok"] is True
-    assert out["status"] == "dry_run"
-    assert out["changed"] is False
-    assert out["values_exposed"] is False
-    assert out["secret_credential_delivery"] == "runtime-files"
-    assert out["credential_ids"]
-    assert (fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8") == profile_before
-    assert fixture["legacy_env"].is_file()
-    assert fixture["legacy_helper"].is_file()
-    assert not fixture["target_helper"].exists()
-    assert not any("systemd-creds" in part for command in calls for part in command)
-    assert not list(fixture["runtime"].glob("service.profile.json.pre-credential-migration-*.bak"))
 
-def test_service_credential_migration_preflight_failure_changes_nothing(monkeypatch, tmp_path: Path) -> None:
-    from src.application.service_drift import migrate_service_credentials
 
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    calls: list[list[str]] = []
-    profile_before = (fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8")
 
-    out = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls, decrypt_ok=False),
-    )
-
-    assert out["ok"] is False
-    assert out["status"] == "blocked"
-    assert out["reason"] == "encrypted_credential_preflight_failed"
-    assert out["preflight"]["values_exposed"] is False
-    assert (fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8") == profile_before
-    assert fixture["legacy_env"].is_file()
-    assert fixture["legacy_helper"].is_file()
-    assert not fixture["target_helper"].exists()
-    assert "must-not-be-captured" not in json.dumps(out)
-
-def test_service_credential_migration_retires_legacy_env_after_verified_restart(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.service_deploy import FEISHU_AGENT_CREDENTIAL_SERVICE
-    from src.application.service_drift import migrate_service_credentials
-
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    calls: list[list[str]] = []
-
-    out = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls),
-    )
-
-    profile = json.loads((fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8"))
-    assert out["ok"] is True
-    assert out["status"] == "migrated"
-    assert out["post_restart_drift"]["summary"]["status"] == "ok"
-    assert out["final_drift"]["summary"]["status"] == "ok"
-    assert out["restart"]["restarted"]
-    assert profile["secret_credentials"]["delivery"] == "runtime-files"
-    assert "feishu_agent_credential" not in profile
-    assert not fixture["legacy_env"].exists()
-    assert not fixture["legacy_helper"].exists()
-    assert not fixture["compat"].exists()
-    assert fixture["target_helper"].is_file()
-    assert not (fixture["systemd_root"] / FEISHU_AGENT_CREDENTIAL_SERVICE).exists()
-    assert list(fixture["runtime"].glob("service.profile.json.pre-credential-migration-*.bak"))
-    assert "must-not-be-captured" not in json.dumps(out)
-
-def test_service_credential_migration_restart_failure_restores_legacy_profile(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.service_deploy import FEISHU_AGENT_CREDENTIAL_SERVICE
-    from src.application.service_drift import migrate_service_credentials
-
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    calls: list[list[str]] = []
-
-    out = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls, restart_failures=[1]),
-    )
-
-    profile = json.loads((fixture["runtime"] / "service.profile.json").read_text(encoding="utf-8"))
-    assert out["ok"] is False
-    assert out["status"] == "rolled_back"
-    assert out["reason"] == "credential_consumer_restart_failed"
-    assert out["rollback"]["ok"] is True
-    assert profile["feishu_agent_credential"]["enabled"] is True
-    assert "secret_credentials" not in profile
-    assert fixture["legacy_env"].is_file()
-    assert fixture["legacy_helper"].is_file()
-    assert not fixture["target_helper"].exists()
-    assert (fixture["systemd_root"] / FEISHU_AGENT_CREDENTIAL_SERVICE).is_file()
-    legacy_dropins = list(fixture["systemd_root"].glob("options-monitor-*.service.d/zzzz-feishu-agent-credential.conf"))
-    assert legacy_dropins
-    assert all("Environment=OM_SECRET_BACKEND=env" in path.read_text(encoding="utf-8") for path in legacy_dropins)
-
-def test_service_credential_migration_verifies_target_drift_before_legacy_cleanup(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    import copy
-
-    import src.application.service_drift as service_drift_module
-
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    real_service_drift = service_drift_module.service_drift
-    drift_calls = 0
-
-    def _service_drift_with_post_restart_failure(**kwargs):  # type: ignore[no-untyped-def]
-        nonlocal drift_calls
-        drift_calls += 1
-        result = real_service_drift(**kwargs)
-        if drift_calls == 4:
-            result = copy.deepcopy(result)
-            result["summary"]["ok"] = False
-            result["summary"]["status"] = "error"
-        return result
-
-    monkeypatch.setattr(
-        service_drift_module,
-        "service_drift",
-        _service_drift_with_post_restart_failure,
-    )
-    calls: list[list[str]] = []
-
-    out = service_drift_module.migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls),
-    )
-
-    assert out["ok"] is False
-    assert out["status"] == "rolled_back"
-    assert out["reason"] == "post_restart_target_drift_failed"
-    assert out["rollback"]["ok"] is True
-    assert fixture["legacy_env"].is_file()
-    assert fixture["legacy_helper"].is_file()
-    assert not fixture["target_helper"].exists()
-
-def test_service_credential_migration_restart_failure_restores_inferred_legacy_profile(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    import src.application.service_drift as service_drift_module
-    from src.application.service_deploy import FEISHU_AGENT_CREDENTIAL_SERVICE
-
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    profile_path = fixture["runtime"] / "service.profile.json"
-    profile = json.loads(profile_path.read_text(encoding="utf-8"))
-    profile.pop("feishu_agent_credential")
-    profile["services"] = [
-        item
-        for item in profile["services"]
-        if item["name"] != FEISHU_AGENT_CREDENTIAL_SERVICE
-    ]
-    profile_path.write_text(json.dumps(profile), encoding="utf-8")
-    monkeypatch.setattr(
-        service_drift_module,
-        "LEGACY_FEISHU_AGENT_CREDENTIAL_UNIT_PATH",
-        fixture["systemd_root"] / FEISHU_AGENT_CREDENTIAL_SERVICE,
-    )
-    monkeypatch.setattr(
-        service_drift_module,
-        "DEFAULT_FEISHU_AGENT_CREDENTIAL_HELPER",
-        fixture["legacy_helper"],
-    )
-    calls: list[list[str]] = []
-
-    out = service_drift_module.migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls, restart_failures=[1]),
-    )
-
-    restored = json.loads(profile_path.read_text(encoding="utf-8"))
-    assert out["status"] == "rolled_back"
-    assert out["rollback"]["ok"] is True
-    assert restored["feishu_agent_credential"]["enabled"] is True
-    assert {item["name"] for item in restored["services"]} >= {
-        FEISHU_AGENT_CREDENTIAL_SERVICE,
-    }
-    assert (fixture["systemd_root"] / FEISHU_AGENT_CREDENTIAL_SERVICE).is_file()
-    assert fixture["legacy_helper"].is_file()
-    assert fixture["legacy_env"].is_file()
-
-def test_service_credential_migration_blocks_cross_delivery_transition(
-    monkeypatch,
-    tmp_path: Path,
-) -> None:
-    from src.application.service_drift import migrate_service_credentials
-
-    fixture = _legacy_credential_migration_fixture(monkeypatch, tmp_path)
-    calls: list[list[str]] = []
-    first = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="runtime-files",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls),
-    )
-    assert first["status"] == "migrated"
-    profile_path = fixture["runtime"] / "service.profile.json"
-    profile_before = profile_path.read_text(encoding="utf-8")
-    backup_count = len(
-        list(fixture["runtime"].glob("service.profile.json.pre-credential-migration-*.bak"))
-    )
-    calls.clear()
-
-    out = migrate_service_credentials(
-        repo_root=fixture["repo"],
-        runtime_root=fixture["runtime"],
-        secret_credential_delivery="load-credential-encrypted",
-        secret_credential_store_root=fixture["store"],
-        confirm=True,
-        systemd_unit_root=fixture["systemd_root"],
-        managed_root_uid=os.getuid(),
-        managed_root_gid=os.getgid(),
-        run_cmd=_credential_migration_runner(calls),
-    )
-
-    assert out["ok"] is False
-    assert out["status"] == "blocked"
-    assert out["reason"] == "existing_secure_delivery_transition_not_supported"
-    assert out["current_secret_credential_delivery"] == "runtime-files"
-    assert profile_path.read_text(encoding="utf-8") == profile_before
-    assert fixture["target_helper"].is_file()
-    assert len(
-        list(fixture["runtime"].glob("service.profile.json.pre-credential-migration-*.bak"))
-    ) == backup_count
-    assert not any("systemd-creds" in part for command in calls for part in command)
 
 
 @pytest.mark.parametrize("operation", ["apply", "rollback"])
@@ -6213,33 +5577,6 @@ def test_service_drift_nonqueried_boundary_has_no_unknown(unknown_drift_case):
         assert fixture["commands"] and all(cmd[-1] != missing for cmd in fixture["commands"])
 
 
-@pytest.mark.parametrize("confirm", [pytest.param(False, id="preview"), pytest.param(True, id="confirm")])
-def test_service_credential_migration_blocks_unknown_before_target_work(unknown_drift_case, monkeypatch, confirm):
-    from src.application import service_drift as owner
-
-    fixture = unknown_drift_case
-    target = "options-monitor-projection-verify.timer"
-    fixture["observed"].update({("is-enabled", target): "masked", ("is-active", target): ""})
-    original_calls, render_calls = _guard_original_credential_migration(monkeypatch, fixture)
-    result = owner.migrate_service_credentials(
-        repo_root=fixture["repo"], runtime_root=fixture["runtime"], profile_path=fixture["profile_path"],
-        systemd_unit_root=fixture["units"], secret_credential_delivery="load-credential-encrypted",
-        secret_credential_store_root=fixture["runtime"] / "synthetic-credstore",
-        confirm=confirm, run_cmd=fixture["run_cmd"],
-    )
-    assert result["ok"] is False and result["status"] == "blocked"
-    assert result["reason"] == "unrelated_service_drift_must_be_reconciled_first"
-    assert result["confirmed"] is confirm and result["changed"] is False
-    assert result["values_exposed"] is False
-    assert result["unrelated_drift"] == {"activation_unknown_units": [target]}
-    source = result["precondition_drift"]
-    assert source["activation_drift_units"] == []
-    assert source["observed_activation_drift_units"] == [target]
-    assert source["activation_unknown_units"] == [target]
-    assert source["summary"]["ok"] is False
-    assert source["profile_content_changed"] is False
-    assert len(original_calls) == len(render_calls) == 1
-    assert all(cmd[1] in {"is-enabled", "is-active"} for cmd in fixture["commands"])
 
 
 def _published_upgrade_case(tmp_path):

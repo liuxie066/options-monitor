@@ -8,9 +8,10 @@ import shutil
 import sqlite3
 from typing import Any
 
-from src.application.ledger.lifecycle_migration import MIGRATION_SCHEMA
 from src.application.ledger.notification_outbox import canonical_payload_hash
 from src.application.research import historical_cleanup as module
+
+MIGRATION_SCHEMA = "lifecycle_cutover_manifest.v1"
 
 
 NOW = datetime(2030, 2, 1, tzinfo=timezone.utc)

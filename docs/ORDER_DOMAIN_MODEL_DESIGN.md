@@ -189,9 +189,9 @@ Combo / Wheel 投影 & 元数据  ───────────────�
 
 代码语义收敛和列退役窗口已经完成。当前普通 repository 不双写旧表形状，也不在开库时执行破坏性重建。历史缺少 `asset_type` 的期权事件兼容读仍保留，不能与旧 SQLite 结构兼容混为一谈。
 
-- `src/application/ledger/lot_identity_migration.py` 保留只读 `inventory`、`verify`；写入 apply 已退役。
+- 一次性 lot-identity 迁移模块（原 `lot_identity_migration`）已在生产收敛后退役；普通开库结构守卫留在 `src/application/ledger/repository_core.py`。
 - `src/application/ledger/sqlite_row_codec.py` 定义最终列集合；`docs/retired_column_sql_registry.json` 与相应质量测试约束旧列 SQL。
-- 验证入口包括 `tests/test_trade_execution_input.py`、`tests/test_ledger_projection.py`、`tests/test_lot_identity_migration.py`、`tests/test_ledger_lot_identity_schema_guard.py`。
+- 验证入口包括 `tests/test_trade_execution_input.py`、`tests/test_ledger_projection.py`、`tests/test_ledger_lot_identity_schema_guard.py`。
 
 恢复迁移前的备份须使用匹配的历史受控流程，历史 R1 配方见 §9.4–§12；当前版本不提供旧窗口的破坏性写功能。
 
@@ -516,7 +516,7 @@ D1/D2 的重建应照搬 `wheel_events` v1→v2 的校验型顺序（`repository
 
 ### 13.2 诊断 owner 与命令归属
 
-原复用清单第 8 项的约定继续有效：lot-identity 的 `inventory` / `verify` 与 projection-migration 的 checkpoint/tail 命令职责不同，不能因为名称相同混用。owner 为 `src/application/ledger/lot_identity_migration.py`，两者均不写入旧库。
+原复用清单第 8 项的约定继续有效：lot-identity 历史迁移（已完成并退役）与 projection-migration 的 checkpoint/tail 命令职责不同，不能混用；当前普通开库只读结构守卫由 `src/application/ledger/repository_core.py` 承担。
 
 ### 13.3 验证语义
 
@@ -526,7 +526,7 @@ payload 丢键不自动等于丢事实。`verify` 将非空旧字段分类为已
 
 ### 13.4 隔离验证
 
-`tests/test_lot_identity_migration.py` 覆盖载体分布、非空丢键分类、真实丢失及只读大小不变。合成 fixture 只证明对应行为，不证明真实旧备份的所有载体。
+历史一次性 lot-identity 迁移测试已随生产收敛退役；当前普通开库结构守卫由 `tests/test_ledger_lot_identity_schema_guard.py` 覆盖。合成 fixture 只证明对应行为，不证明真实旧备份的所有载体。
 
 ### 13.5 历史载体与恢复边界
 

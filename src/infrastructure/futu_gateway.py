@@ -939,12 +939,6 @@ class _FutuAPIBackend:
             )
         return self._trade_client
 
-    def _ensure_clients(self) -> tuple[Any, Any]:
-        """Backward-compatible combined access; capability paths do not use it."""
-        self._ensure_quote_client()
-        self._ensure_trade_client()
-        return self._quote_client, self._trade_client
-
 
 class _FutuAPIClient:
     def __init__(self, backend: Any, *, is_option_chain_cache_enabled: bool) -> None:
@@ -955,33 +949,25 @@ class _FutuAPIClient:
         from src.application.plugin_runtime import require_plugin
 
         require_plugin("market-opend")
-        ensure = getattr(self.backend, "_ensure_quote_client", None)
-        if callable(ensure):
-            control = _FETCH_CONTROL.get()
-            kwargs = {}
-            if control is not None and isinstance(self.backend, _FutuAPIBackend):
-                deadline, cancelled = control
-                if deadline is not None or cancelled is not None:
-                    kwargs = {"deadline": deadline, "cancelled": cancelled}
-            return ensure(**kwargs)
-        quote, _trade = self.backend._ensure_clients()
-        return quote
+        control = _FETCH_CONTROL.get()
+        kwargs = {}
+        if control is not None and isinstance(self.backend, _FutuAPIBackend):
+            deadline, cancelled = control
+            if deadline is not None or cancelled is not None:
+                kwargs = {"deadline": deadline, "cancelled": cancelled}
+        return self.backend._ensure_quote_client(**kwargs)
 
     def _trade(self) -> Any:
         from src.application.plugin_runtime import require_plugin
 
         require_plugin("broker-futu")
-        ensure = getattr(self.backend, "_ensure_trade_client", None)
-        if callable(ensure):
-            control = _FETCH_CONTROL.get()
-            kwargs = {}
-            if control is not None and isinstance(self.backend, _FutuAPIBackend):
-                deadline, cancelled = control
-                if deadline is not None or cancelled is not None:
-                    kwargs = {"deadline": deadline, "cancelled": cancelled}
-            return ensure(**kwargs)
-        _quote, trade = self.backend._ensure_clients()
-        return trade
+        control = _FETCH_CONTROL.get()
+        kwargs = {}
+        if control is not None and isinstance(self.backend, _FutuAPIBackend):
+            deadline, cancelled = control
+            if deadline is not None or cancelled is not None:
+                kwargs = {"deadline": deadline, "cancelled": cancelled}
+        return self.backend._ensure_trade_client(**kwargs)
 
     @staticmethod
     def _trade_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:
@@ -1397,15 +1383,10 @@ class FutuGateway:
 
         require_plugin("market-opend")
         try:
-            ensure = getattr(self.backend, "_ensure_quote_client", None)
-            if callable(ensure):
-                controls = {"deadline": deadline, "cancelled": cancelled} if isinstance(self.backend, _FutuAPIBackend) and (deadline is not None or cancelled is not None) else {}
-                if isinstance(self.backend, _FutuAPIBackend) and before_request is not None:
-                    controls["before_request"] = before_request
-                quote = ensure(**controls)
-                check_fetch_control(deadline, cancelled)
-                return quote
-            quote, _ = self.backend._ensure_clients()
+            controls = {"deadline": deadline, "cancelled": cancelled} if isinstance(self.backend, _FutuAPIBackend) and (deadline is not None or cancelled is not None) else {}
+            if isinstance(self.backend, _FutuAPIBackend) and before_request is not None:
+                controls["before_request"] = before_request
+            quote = self.backend._ensure_quote_client(**controls)
             check_fetch_control(deadline, cancelled)
             return quote
         except Exception as exc:
@@ -1422,14 +1403,10 @@ class FutuGateway:
 
         require_plugin("broker-futu")
         try:
-            ensure = getattr(self.backend, "_ensure_trade_client", None)
-            if callable(ensure):
-                controls = {}
-                if isinstance(self.backend, _FutuAPIBackend) and (deadline is not None or cancelled is not None):
-                    controls = {"deadline": deadline, "cancelled": cancelled}
-                trade = ensure(**controls)
-            else:
-                _, trade = self.backend._ensure_clients()
+            controls = {}
+            if isinstance(self.backend, _FutuAPIBackend) and (deadline is not None or cancelled is not None):
+                controls = {"deadline": deadline, "cancelled": cancelled}
+            trade = self.backend._ensure_trade_client(**controls)
             check_fetch_control(deadline, cancelled)
             return trade
         except Exception as exc:

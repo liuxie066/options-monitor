@@ -108,7 +108,7 @@ F2 修订依据（2026-09-30）：对 `liuxie-incus:/var/lib/options-monitor` �
 | 配置 TTL | `src/application/config_defaults.py::cash_snapshot_ttl_sec` |
 | 身份、缓存/刷新、FX 注入及消费结论 | `src/application/portfolio_context_service.py` |
 | 纯现金判定 | `domain/domain/risk_capacity.py::evaluate_cash_snapshot` |
-| 封存与公开投影 | `src/application/prepared_portfolio_context.py`、`src/application/runtime_portfolio_snapshot.py`、`src/application/agent_tools/materialization.py` |
+| 封存与公开投影 | `src/application/prepared_portfolio_context.py`、`src/application/agent_tools/materialization.py` |
 
 扫描、查询、Wheel、归属及指派情景消费共享 `cash_snapshot` 结论；股票、FX、账本结算和策略预留保留各自约束。
 
@@ -190,7 +190,7 @@ broker_positions.v2 在正式组装与封存重建时共用 portfolio_position_s
 | A6 既有资金安全 | 可信现金不能清除未决结算/预留；确认原事实超龄/TTL身份变化被拒绝，持久幂等读回不受事后超龄影响；缓存命中新 FX 生效、明确缺失不回用旧 FX；持仓门槛及 FX hash 保留 | Wheel preview/confirm、成交归属、CSP/Combo、汇率回归 |
 | A7 唯一实现 | 所有 Futu 账户现金读取经共享 owner，无场景 ttl=0、独立 300 秒现金规则、reliable-only 批准或动态入口遗漏 | 真实消费者清单、静态调用/导出复核及 A1 集成用例 |
 
-当前验证入口：`tests/test_cash_snapshot_contract.py`、`tests/test_futu_portfolio_context.py`、`tests/test_prepared_portfolio_context.py`、`tests/test_query_sell_put_cash_futu.py`、`tests/test_runtime_portfolio_snapshot.py`、`tests/test_portfolio_assignment_application.py` 及 Wheel 确认测试。
+当前验证入口：`tests/test_cash_snapshot_contract.py`、`tests/test_futu_portfolio_context.py`、`tests/test_prepared_portfolio_context.py`、`tests/test_query_sell_put_cash_futu.py`、`tests/test_portfolio_assignment_application.py` 及 Wheel 确认测试。
 
 旧缓存缺独立现金时间须刷新；旧封存缺必要证据明确不可用。持仓完整性/60 秒门槛不因现金缓存复用而放宽，历史 schema 的 hash/source binding 不因新 cash 字段放宽。目标环境现金、配置及服务未由本契约核验。
 

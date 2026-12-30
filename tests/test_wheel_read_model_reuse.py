@@ -3,7 +3,7 @@ from dataclasses import replace
 
 import pytest
 
-from domain.domain.wheel import build_legacy_wheel_event, build_wheel_event
+from domain.domain.wheel import build_wheel_branch_created_event, build_wheel_event
 from src.application.ledger import assigned_stock_projection as assigned
 from src.application.ledger import publisher
 from src.application.wheel import read_model as model
@@ -23,11 +23,21 @@ def _mixed_rows():
                       contract_key=replace(contract, option_type='call'), currency=currency)
         events.extend({**item.to_dict(), "position_side": "short"} for item in (opened, assigned_event, call))
         if account == 'lx':
-            wheel_events.append(build_legacy_wheel_event(
-                event_id=f'wheel-{key}',
-                account=account, lot_id=f'assigned-stock-assign-{key}', event_type='wheel_started',
-                occurred_at_ms=2000, recorded_at_ms=2001, source_trade_event_id=f'assign-{key}',
-                payload={'request_id': f'assignment:assign-{key}'},
+            wheel_events.append(build_wheel_branch_created_event(
+                account=account,
+                source_assignment_event_id=f'assign-{key}',
+                direction='call',
+                occurred_at_ms=2000,
+                recorded_at_ms=2001,
+                symbol=symbol,
+                contracts=1,
+                multiplier=100,
+                multiplier_source='broker_settlement_pair',
+                multiplier_evidence_hash='a' * 64,
+                currency=currency,
+                principal_anchor=None,
+                lot_id=f'assigned-stock-assign-{key}',
+                lifecycle_status='active',
             ))
     return {'trade_events': events, 'account_wheel_events': wheel_events}
 
@@ -535,48 +545,6 @@ def test_legacy_wheel_reuses_first_event_validation_with_shuffled_sources(monkey
     monkeypatch.setattr(projection, "effective_wheel_events", counted)
     assert model.build_wheel_read_model_from_rows(rows, account="lx", as_of_ms=4000) == expected
     assert calls == [4000]
-
-
-@pytest.mark.parametrize("mixed", [False, True])
-def test_historical_v2_wheel_only_builds_legacy_batches_for_mixed_sources(monkeypatch, mixed):
-    from domain.domain.wheel import projection
-
-    rows = _mixed_rows()
-    legacy = rows["account_wheel_events"][0]
-    created = build_wheel_event(
-        event_id="v2-created", account="lx", lot_id=None, wheel_branch_id="v2-put-branch",
-        event_type="wheel_branch_created", occurred_at_ms=2000, recorded_at_ms=2001,
-        payload={"direction": "put", "symbol": "NVDA"},
-    )
-    voided = build_wheel_event(
-        event_id="v2-void", account="lx", lot_id=None, wheel_branch_id="v2-put-branch",
-        event_type="wheel_event_voided", occurred_at_ms=3500, recorded_at_ms=3501,
-        payload={"target_wheel_event_id": "v2-created"},
-    )
-    rows["account_wheel_events"] = [created, voided] + ([legacy] if mixed else [])
-    instants = [3000, 4000]
-    expected = [
-        model.build_wheel_read_model_from_rows(rows, account="lx", as_of_ms=at, _historical=True)
-        for at in instants
-    ]
-    assert [len(item["wheel_branches"]) for item in expected] == [1 + int(mixed), int(mixed)]
-    original = projection.project_wheel_lifecycles
-    legacy_calls = []
-
-    def counted(*args, **kwargs):
-        legacy_calls.append(args[4])
-        return original(*args, **kwargs)
-
-    monkeypatch.setattr(projection, "project_wheel_lifecycles", counted)
-    scope = assigned._HistoricalTradeRows.from_rows(rows)
-    assert scope is not None
-    assert [
-        model.build_wheel_read_model_from_rows(
-            rows, account="lx", as_of_ms=at, _historical=True, _historical_rows=scope,
-        )
-        for at in instants
-    ] == expected
-    assert legacy_calls == (instants if mixed else [])
 
 
 @pytest.mark.parametrize('side', [0, 1])

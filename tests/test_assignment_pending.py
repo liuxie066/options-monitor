@@ -109,9 +109,9 @@ def fetch_live(monkeypatch, cnh_row, *, account="lx"):
     (float("inf"), None),
 ])
 def test_retained_number_parser_accepts_finite_decimals_only(raw, expected):
-    from domain.domain.assignment_pending import number
+    from src.application.futu_portfolio_context import _finite_decimal
 
-    assert number(raw) == expected
+    assert _finite_decimal(raw) == expected
 
 
 def test_buyback_debit_is_not_credited_from_order_history(monkeypatch):

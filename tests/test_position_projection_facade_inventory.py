@@ -116,12 +116,6 @@ def test_projection_runtime_facade_modes_are_fully_inventoried() -> None:
                 "'forced_full'",
             ): 1,
             ("src/application/ledger/trade_attribution.py", "write_trade_attribution_decision", "'forced_full'"): 1,
-            ("src/application/ledger/trade_attribution_migration.py", "apply_trade_attribution_migration", "'forced_full'"): 1,
-            (
-                "src/application/ledger/bootstrap.py",
-                "materialize_bootstrap_events>_run",
-                "'forced_full'",
-            ): 1,
             (
                 "src/application/ledger/bootstrap.py",
                 "load_option_positions_repo>_recover",
@@ -227,11 +221,6 @@ def test_full_projection_calls_are_explicitly_classified() -> None:
                 "project_stored_trade_events_to_position_lots",
             ): 1,
             ("src/application/ledger/trade_attribution.py", "trade_attribution_facts_from_events", "project_stored_trade_events_to_position_lots"): 1,
-            (
-                "src/application/ledger/bootstrap.py",
-                "materialize_bootstrap_events>_run",
-                "project_stored_trade_events_to_position_lots",
-            ): 1,
                 (
                         "src/application/ledger/current_decision_oracle.py",
                     "_oracle_assigned_stock_report",
@@ -240,16 +229,6 @@ def test_full_projection_calls_are_explicitly_classified() -> None:
                 (
                     "src/application/ledger/decision_snapshot.py",
                 "__init__",
-                "project_stored_trade_events_to_position_lots",
-            ): 1,
-            (
-                "src/application/ledger/lot_identity_migration.py",
-                "verify_lot_identity_migration",
-                "project_stored_trade_events_to_position_lots",
-            ): 1,
-            (
-                "src/application/ledger/lot_identity_migration.py",
-                "_fresh_replay_payloads",
                 "project_stored_trade_events_to_position_lots",
             ): 1,
             (

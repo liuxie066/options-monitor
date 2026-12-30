@@ -33,7 +33,6 @@ from src.application.tick_run_workspace import (
 )
 
 
-WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1 = "wheel_candidate_snapshot.v1"
 WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V2 = "wheel_candidate_snapshot.v2"
 WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V3 = "wheel_candidate_snapshot.v3"
 WHEEL_CANDIDATE_SNAPSHOT_SCHEMA = WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V3
@@ -367,20 +366,12 @@ def _canonical_bytes(payload: Mapping[str, Any]) -> bytes:
     return (json.dumps(dict(payload), ensure_ascii=False, sort_keys=True, indent=2, allow_nan=False) + "\n").encode()
 
 
-def _scopes(
-    rows: Iterable[Mapping[str, Any]],
-    *,
-    schema_version: str,
-) -> list[dict[str, Any]]:
+def _scopes(rows: Iterable[Mapping[str, Any]]) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for raw in rows:
         symbol = required_text(raw.get("symbol"), "Wheel scope symbol").upper()
-        direction = (
-            required_text(raw.get("direction"), "Wheel scope direction").lower()
-            if schema_version != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1
-            else "call"
-        )
+        direction = required_text(raw.get("direction"), "Wheel scope direction").lower()
         if direction not in {"call", "put"}:
             raise CandidateSnapshotContractError("Wheel candidate scope direction is invalid")
         identity = (symbol, direction)
@@ -398,11 +389,7 @@ def _scopes(
             {
                 "scope": "strategy",
                 "symbol": symbol,
-                **(
-                    {"direction": direction}
-                    if schema_version != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1
-                    else {}
-                ),
+                "direction": direction,
                 "strategy_mode": "wheel",
                 "candidate_owner": "wheel",
                 "status": status,
@@ -424,23 +411,17 @@ def _batches(
     rows: Iterable[Mapping[str, Any]],
     *,
     account: str,
-    schema_version: str,
 ) -> list[dict[str, Any]]:
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str]] = set()
     for index, raw in enumerate(rows):
         try:
             row = normalize_json_value(dict(raw), field=f"batches[{index}]")
-            if schema_version != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1:
-                branch_id = required_text(row.get("wheel_branch_id"), "wheel_branch_id")
-                direction = required_text(row.get("direction"), "direction").lower()
-                if direction not in {"call", "put"}:
-                    raise CandidateSnapshotContractError("Wheel candidate batch direction is invalid")
-                generation_hash = row.get("batch_generation_hash") or row.get("branch_generation_hash")
-            else:
-                branch_id = required_text(row.get("stock_lot_id"), "stock_lot_id")
-                direction = "call"
-                generation_hash = row.get("batch_generation_hash")
+            branch_id = required_text(row.get("wheel_branch_id"), "wheel_branch_id")
+            direction = required_text(row.get("direction"), "direction").lower()
+            if direction not in {"call", "put"}:
+                raise CandidateSnapshotContractError("Wheel candidate batch direction is invalid")
+            generation_hash = row.get("batch_generation_hash") or row.get("branch_generation_hash")
             identity = (branch_id, direction)
             if identity in seen:
                 raise CandidateSnapshotContractError("Wheel candidate batch is duplicated")
@@ -499,26 +480,25 @@ def _batches(
                 )
                 if final_id != candidate_ids[0] or granted <= 0 or int(final.get("granted_contracts") or 0) != granted:
                     raise CandidateSnapshotContractError("Wheel final candidate does not match allocation")
-                if schema_version != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1:
-                    if str(final.get("wheel_branch_id") or "").strip() != branch_id:
-                        raise CandidateSnapshotContractError("Wheel final candidate branch mismatch")
-                    final_direction = str(final.get("direction") or direction).strip().lower()
-                    if final_direction != direction:
-                        raise CandidateSnapshotContractError("Wheel final candidate direction mismatch")
-                    if direction == "put":
-                        for field in (
-                            "capacity_identity_hash",
-                            "allocation_input_hash",
-                        ):
-                            sha256_text(final.get(field), field)
-                        required_text(
-                            final.get("cash_reservation_currency"),
-                            "cash_reservation_currency",
+                if str(final.get("wheel_branch_id") or "").strip() != branch_id:
+                    raise CandidateSnapshotContractError("Wheel final candidate branch mismatch")
+                final_direction = str(final.get("direction") or direction).strip().lower()
+                if final_direction != direction:
+                    raise CandidateSnapshotContractError("Wheel final candidate direction mismatch")
+                if direction == "put":
+                    for field in (
+                        "capacity_identity_hash",
+                        "allocation_input_hash",
+                    ):
+                        sha256_text(final.get(field), field)
+                    required_text(
+                        final.get("cash_reservation_currency"),
+                        "cash_reservation_currency",
+                    )
+                    if float(final.get("cash_reservation_amount") or 0) <= 0:
+                        raise CandidateSnapshotContractError(
+                            "Wheel Put cash reservation is invalid"
                         )
-                        if float(final.get("cash_reservation_amount") or 0) <= 0:
-                            raise CandidateSnapshotContractError(
-                                "Wheel Put cash reservation is invalid"
-                            )
             out.append(row)
         except (TypeError, ValueError) as exc:
             if isinstance(exc, CandidateSnapshotContractError):
@@ -571,33 +551,28 @@ def _opening_status(scopes: list[Mapping[str, Any]], batches: list[Mapping[str, 
     return "data_unavailable"
 
 
-def _allocations(
-    rows: Any,
-    *,
-    schema_version: str,
-) -> list[dict[str, Any]]:
+def _allocations(rows: Any) -> list[dict[str, Any]]:
     normalized = normalize_json_value(rows or [], field="capacity_allocations")
     if not isinstance(normalized, list) or any(
         not isinstance(row, Mapping) for row in normalized
     ):
         raise CandidateSnapshotContractError("Wheel capacity allocations are invalid")
     allocations = [dict(row) for row in normalized]
-    if schema_version != WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1:
-        seen: set[tuple[str, str]] = set()
-        for row in allocations:
-            if str(row.get("strategy_family") or "").strip().lower() != "wheel":
-                continue
-            direction = required_text(row.get("direction"), "allocation direction").lower()
-            if direction not in {"call", "put"}:
-                raise CandidateSnapshotContractError("Wheel allocation direction is invalid")
-            branch_id = required_text(row.get("wheel_branch_id"), "wheel_branch_id")
-            identity = (branch_id, direction)
-            if identity in seen:
-                raise CandidateSnapshotContractError("Wheel capacity allocation is duplicated")
-            seen.add(identity)
-            if direction == "put":
-                sha256_text(row.get("capacity_identity_hash"), "capacity_identity_hash")
-                sha256_text(row.get("allocation_input_hash"), "allocation_input_hash")
+    seen: set[tuple[str, str]] = set()
+    for row in allocations:
+        if str(row.get("strategy_family") or "").strip().lower() != "wheel":
+            continue
+        direction = required_text(row.get("direction"), "allocation direction").lower()
+        if direction not in {"call", "put"}:
+            raise CandidateSnapshotContractError("Wheel allocation direction is invalid")
+        branch_id = required_text(row.get("wheel_branch_id"), "wheel_branch_id")
+        identity = (branch_id, direction)
+        if identity in seen:
+            raise CandidateSnapshotContractError("Wheel capacity allocation is duplicated")
+        seen.add(identity)
+        if direction == "put":
+            sha256_text(row.get("capacity_identity_hash"), "capacity_identity_hash")
+            sha256_text(row.get("allocation_input_hash"), "allocation_input_hash")
     return sorted(
         allocations,
         key=lambda row: (
@@ -637,19 +612,9 @@ def validate_wheel_candidate_snapshot(
         dependencies = normalize_dependencies(item.get("dependencies") or [], verify_root=verify_dependency_root)
         if dependency_hash(dependencies, "required_data") != item["required_data_manifest_sha256"]:
             raise WheelCandidateSnapshotError("Wheel required-data dependency hash mismatch")
-        scopes = _scopes(
-            item.get("scope_results") or [],
-            schema_version=schema_version,
-        )
-        batches = _batches(
-            item.get("batches") or [],
-            account=expected_account,
-            schema_version=schema_version,
-        )
-        allocations = _allocations(
-            item.get("capacity_allocations") or [],
-            schema_version=schema_version,
-        )
+        scopes = _scopes(item.get("scope_results") or [])
+        batches = _batches(item.get("batches") or [], account=expected_account)
+        allocations = _allocations(item.get("capacity_allocations") or [])
         status_policy = item.get("status_policy_version")
         if status_policy not in (None, WHEEL_STATUS_POLICY):
             raise WheelCandidateSnapshotError("Wheel status policy version mismatch")
@@ -696,19 +661,9 @@ def seal_wheel_candidate_snapshot(
         if mode_fields["scan_mode"] != "standard":
             raise WheelCandidateSnapshotError("Wheel is unavailable in experience mode")
         dependency_rows = normalize_dependencies(dependencies)
-        scopes = _scopes(
-            scope_results,
-            schema_version=WHEEL_CANDIDATE_SNAPSHOT_SCHEMA,
-        )
-        batch_rows = _batches(
-            batches,
-            account=acct,
-            schema_version=WHEEL_CANDIDATE_SNAPSHOT_SCHEMA,
-        )
-        allocation_rows = _allocations(
-            [dict(row) for row in capacity_allocations],
-            schema_version=WHEEL_CANDIDATE_SNAPSHOT_SCHEMA,
-        )
+        scopes = _scopes(scope_results)
+        batch_rows = _batches(batches, account=acct)
+        allocation_rows = _allocations([dict(row) for row in capacity_allocations])
         seal_time = utc_timestamp(sealed_at or datetime.now(timezone.utc))
     except CandidateSnapshotContractError as exc:
         raise WheelCandidateSnapshotError(str(exc)) from exc
@@ -886,7 +841,6 @@ __all__ = [
     "WHEEL_CANDIDATE_SNAPSHOT_FILE_V2",
     "WHEEL_CANDIDATE_SNAPSHOT_FILE_V3",
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA",
-    "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1",
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V2",
     "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V3",
     "WHEEL_SCAN_RECOMMENDATION_EVIDENCE_SCHEMA",

@@ -48,10 +48,6 @@ class EffectiveLifecycleTiming:
     settlement_style: str
 
 
-# Compatibility alias for callers written against the pre-freeze draft.
-LifecycleTimingPolicy = EffectiveLifecycleTiming
-
-
 @dataclass(frozen=True)
 class CloseReasonEvidenceBundle:
     evidence_ids: tuple[str, ...] = ()
@@ -486,6 +482,5 @@ __all__ = [
     "CloseReasonEvidenceBundle",
     "CloseReasonTarget",
     "EffectiveLifecycleTiming",
-    "LifecycleTimingPolicy",
     "resolve_close_reason",
 ]

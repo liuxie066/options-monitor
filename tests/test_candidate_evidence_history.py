@@ -322,125 +322,16 @@ def test_classifies_valid_manifest_bundle_as_supported(tmp_path: Path) -> None:
     assert evidence.manifest["completion_reason"] == "no_applicable_scope"
 
 
-def test_formal_v1_history_is_read_only_and_classified_as_limited(tmp_path: Path) -> None:
-    _write_empty_formal_history_bundle(tmp_path, manifest_version=1)
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.classification["reason_code"] == "historical_candidate_snapshot_valid"
-    assert evidence.manifest["schema_version"] == "candidate_snapshot_manifest.v1"
-
-
-def test_nonempty_formal_v1_history_preserves_its_v1_source_contract(
-    tmp_path: Path,
+@pytest.mark.parametrize("manifest_version", [1, 3])
+def test_retired_formal_v1_and_v3_history_are_rejected_as_unsupported_schema(
+    tmp_path: Path, manifest_version: int,
 ) -> None:
-    _write_empty_formal_history_bundle(
-        tmp_path,
-        manifest_version=1,
-        include_opening=True,
-    )
+    _write_empty_formal_history_bundle(tmp_path, manifest_version=manifest_version)
 
     evidence = _classify(tmp_path)
 
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.status_index["items"][0]["source_status_schema"] == (
-        "strategy_scan_status.v1"
-    )
-    assert evidence.owners["opening"]["opening_status"] == "no_candidate"
-
-
-def test_formal_v3_history_is_read_only_and_classified_as_limited(tmp_path: Path) -> None:
-    _write_empty_formal_history_bundle(tmp_path, manifest_version=3)
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.classification["reason_code"] == "historical_candidate_snapshot_valid"
-    assert evidence.manifest["schema_version"] == "candidate_snapshot_manifest.v3"
-
-
-def test_formal_v3_wheel_bundle_validates_content_binding_without_rewriting(tmp_path: Path) -> None:
-    from src.application.candidate_evidence_history import load_candidate_snapshot_bundle_for_inspection
-    from src.application.candidate_snapshot_manifest import CandidateSnapshotManifestError
-    from tests.test_candidate_snapshot_manifest import _seal_wheel_bundle
-
-    # Produce only isolated fixtures, then encode the historical v3/v4/v2 contract.
-    current_base = tmp_path / "current"
-    manifest = _seal_wheel_bundle(current_base)
-    current_dir = _account_dir(current_base)
-    history_base = tmp_path / "history"
-    history_dir = _account_dir(history_base)
-
-    def write(path, payload, digest_fn):
-        payload.pop("content_sha256", None)
-        payload["content_sha256"] = digest_fn(payload)
-        encoded = _encoded_json(payload)
-        path.write_bytes(encoded)
-        return sha256(encoded).hexdigest()
-
-    index = json.loads((current_dir / manifest["status_index"]["relpath"]).read_bytes())
-    index["schema_version"] = "strategy_scan_status_index.v4"
-    for row in index["items"]:
-        source = json.loads((current_dir / row["source_status_path"]).read_bytes())
-        source["schema_version"] = "strategy_scan_status.v2"
-        row["source_status_schema"] = source["schema_version"]
-        row["source_status_path"] = row["source_status_path"].replace(".v3.json", ".v2.json")
-        row["source_status_sha256"] = write(history_dir / row["source_status_path"], source, _plain_json_sha256)
-        row["source_status_content_sha256"] = source["content_sha256"]
-    index_name = "strategy_scan_status_index.v4.json"
-    index_hash = write(history_dir / index_name, index, _plain_json_sha256)
-    entry = manifest["owner_snapshots"][0]
-    owner = json.loads((current_dir / entry["relpath"]).read_bytes())
-    owner["schema_version"] = "wheel_candidate_snapshot.v2"
-    entry.update(schema_version=owner["schema_version"], relpath="state/wheel_candidate_snapshot.v2.json")
-    entry["sha256"] = write(history_dir / entry["relpath"], owner, canonical_sha256)
-    entry["content_sha256"] = owner["content_sha256"]
-    manifest["schema_version"] = "candidate_snapshot_manifest.v3"
-    manifest["status_index"] = {
-        "schema_version": index["schema_version"], "relpath": index_name,
-        "sha256": index_hash, "content_sha256": index["content_sha256"],
-    }
-    manifest_path = history_dir / "state" / CANDIDATE_SNAPSHOT_MANIFEST_V3_FILE
-    write(manifest_path, manifest, canonical_sha256)
-    before = {path: path.read_bytes() for path in history_dir.rglob("*.json")}
-
-    bundle = load_candidate_snapshot_bundle_for_inspection(base=history_base, run_id="run-1", account="lx")
-
-    assert {row["direction"] for row in bundle["status_index"]["items"]} == {"call", "put"}
-    assert bundle["owners"]["wheel"]["schema_version"] == "wheel_candidate_snapshot.v2"
-    assert {path: path.read_bytes() for path in history_dir.rglob("*.json")} == before
-    # Keep the enclosing byte bindings valid: only the source content digest is wrong.
-    row = index["items"][0]
-    source_path = history_dir / row["source_status_path"]
-    source = json.loads(source_path.read_bytes())
-    source["detail"] = "changed without updating the content digest"
-    encoded = _encoded_json(source)
-    source_path.write_bytes(encoded)
-    row["source_status_sha256"] = sha256(encoded).hexdigest()
-    manifest["status_index"]["sha256"] = write(history_dir / index_name, index, _plain_json_sha256)
-    manifest["status_index"]["content_sha256"] = index["content_sha256"]
-    write(manifest_path, manifest, canonical_sha256)
-    with pytest.raises(CandidateSnapshotManifestError, match="historical candidate Wheel source status content binding mismatch"):
-        load_candidate_snapshot_bundle_for_inspection(base=history_base, run_id="run-1", account="lx")
-
-
-def test_nonempty_formal_v3_history_preserves_non_wheel_v1_source_status(
-    tmp_path: Path,
-) -> None:
-    _write_empty_formal_history_bundle(
-        tmp_path,
-        manifest_version=3,
-        include_opening=True,
-    )
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.status_index["items"][0]["source_status_schema"] == (
-        "strategy_scan_status.v1"
-    )
-    assert evidence.owners["opening"]["opening_status"] == "no_candidate"
+    assert evidence.classification["status"] == UNSUPPORTED_SNAPSHOT_SCHEMA
+    assert evidence.classification["reason_code"] == "candidate_snapshot_manifest_invalid"
 
 
 def test_mixed_formal_history_and_current_manifest_is_rejected(tmp_path: Path) -> None:
@@ -501,49 +392,13 @@ def test_present_invalid_manifest_v3_takes_schema_precedence(tmp_path: Path) -> 
     assert evidence.classification["reason_code"] == "candidate_snapshot_manifest_invalid"
 
 
-def test_valid_v1_snapshot_and_immutable_config_are_limited(tmp_path: Path) -> None:
-    owner = _write_legacy_combo_bundle(tmp_path)
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.classification["owner_snapshots"] == [owner]
-    assert evidence.owners[owner]["ranked_pairs"][0]["symbol"] == "NVDA"
-
-
-def test_legacy_variant_selects_exact_configured_owner(tmp_path: Path) -> None:
-    owner = _write_legacy_combo_bundle(tmp_path, variant="cc_lp")
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
-    assert evidence.classification["owner_snapshots"] == [owner]
-
-
-@pytest.mark.parametrize("bad_variant", ["", None])
-def test_legacy_combo_bundle_rejects_explicit_empty_or_null_variant(
-    tmp_path: Path,
-    bad_variant: object,
-) -> None:
-    _write_legacy_combo_bundle(tmp_path, variant=bad_variant)  # type: ignore[arg-type]
+def test_retired_v1_snapshot_without_manifest_is_classified_unsupported_schema(tmp_path: Path) -> None:
+    _write_legacy_combo_bundle(tmp_path)
 
     evidence = _classify(tmp_path)
 
     assert evidence.classification["status"] == UNSUPPORTED_SNAPSHOT_SCHEMA
-    assert "legacy Combo variant cannot be resolved" in str(evidence.classification.get("detail") or "")
-
-
-def test_legacy_account_level_config_is_ignored(tmp_path: Path) -> None:
-    _write_legacy_combo_bundle(tmp_path)
-    compatibility = _account_dir(tmp_path) / "config.override.json"
-    compatibility.write_text(
-        '{"portfolio":{"account":"lx"},"symbols":[]}\n',
-        encoding="utf-8",
-    )
-
-    evidence = _classify(tmp_path)
-
-    assert evidence.classification["status"] == SUPPORTED_LIMITED_LEGACY_SNAPSHOT
+    assert evidence.owners == {}
 
 
 def test_csv_only_is_metadata_classified_without_opening_bytes(tmp_path: Path) -> None:

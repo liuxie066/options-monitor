@@ -80,7 +80,7 @@ def test_cron_cli_preserves_proven_skip_and_keeps_failures(monkeypatch, tmp_path
             raise AssertionError(name)
         return call
     for name in ("run_opend_watchdog", "send_opend_alert", "send_opend_recovery_notice",
-                 "warm_required_data_chain_cache", "publish_runtime_portfolio_snapshot_shadows"):
+                 "warm_required_data_chain_cache"):
         monkeypatch.setattr(tick, name, reject(name))
     monkeypatch.setattr(tick, "_opening_chain_warmup_context", lambda **_kw: None)
     # No child process can escape even if an orchestration branch regresses.
@@ -104,11 +104,8 @@ def test_cron_cli_preserves_proven_skip_and_keeps_failures(monkeypatch, tmp_path
                                               if "scan_outcome" in row and "ran_pipeline" in row},
                                results=[], prefetch_invocation_count=0,
                                snapshot_status=None, snapshot_manifest_sha256=None, prepared_context_metrics=[],
-                               ran_pipeline_accounts=[], scheduled_scan_targets_by_account={},
-                               runtime_portfolio_snapshot_shadow_tasks=[])
+                               ran_pipeline_accounts=[], scheduled_scan_targets_by_account={})
     monkeypatch.setattr(tick, "run_tick_account_execution", execution)
-    # The tested contract starts after account scheduling; external work is never invoked.
-    monkeypatch.setattr(tick, "publish_runtime_portfolio_snapshot_shadows", lambda **_kw: None)
     notification_calls = []
     def notification(*, notification_request, **_kwargs):
         notification_calls.append(notification_request)
