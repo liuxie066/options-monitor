@@ -122,7 +122,7 @@ om daily-brief latest
 
 日常的策略与风险菜单可发现：
 
-- `om close-advice configure`：开关平仓建议，默认开启；关闭保留历史结果。
+- `om close-advice configure`：按全局默认开关平仓建议（内置于 OM 核心，新装默认关闭；关闭保留历史结果）。`--enabled` 只改全局 `close_advice.enabled`，双向保留市场级显式 `enabled` 覆盖并在预览/应用及回读中列出各市场实际生效状态与覆盖路径；存量实例升级的首次迁移由新升级控制器 `om update apply` 按旧版可用性与逐市场有效配置延续，不靠新装默认值自动激活。
 - `om holdings configure`：为全局持仓风险纳入同机 Portfolio Management 的可选非富途资产。启用 PM 集成需另行确认，再预览来源与批准券商；只接受 loopback 服务地址。关闭不依赖 PM 在线。无需配置旧 Feishu Holdings 表，也不创建 external_holdings 账户。
 - `om wheel`：沿用账户层激活和策略确认。
 - Combo：沿用 `symbols edit` 的 yield_enhancement 高级配置，无第二套总开关。

@@ -475,9 +475,9 @@ these two read operations. See [the boundary and rollout checklist](FUTU_TRADE_H
 
 ## Close Advice Flow
 
-The optional `om-position-advice-plugin` owns the deterministic policy and reason
+The built-in `domain.domain.position_advice` strategy package owns the deterministic policy and reason
 presentation. `domain.domain.close_advice` retains the input contract, lazy
-evaluation facade and safe notification/completeness helpers.
+evaluation facade and safe notification/completeness helpers without dynamic external package imports.
 `src.application.close_advice_runner` assembles option-position inputs, required
 data quotes, quality flags, Futu fee estimates, rows, and output files around
 that domain logic.

@@ -19,16 +19,23 @@ import tomllib
 from zipfile import BadZipFile, ZipFile
 import zlib
 
-from src.application.plugin_runtime import PLUGINS
+from src.application.plugin_runtime import PLUGINS, builtin_plugin_ids
 
 REPOSITORY = "liuxie066/options-monitor"
 CATALOG = "om-plugins.json"
 NOTES = "om-plugins.md"
 MAX_WHEEL_MEMBERS = 1000
 MAX_WHEEL_BYTES = 20 * 1024 * 1024
-OFFICIAL_PLUGINS = tuple((key, item["distribution"], item["module"], item["source"])
-                         for key, item in PLUGINS.items())
-_DEPENDENCIES = {"feishu": ["lark-oapi"]}
+OFFICIAL_PLUGINS = tuple(
+    (key, item["distribution"], item["module"], item["source"])
+    for key, item in PLUGINS.items()
+    if item.get("delivery", "external") != "builtin"
+)
+_DEPENDENCIES = {
+    key: list(item["dependencies"])
+    for key, item in PLUGINS.items()
+    if item.get("delivery", "external") != "builtin" and item.get("dependencies")
+}
 
 
 def _package_version(version: str) -> str:
@@ -182,6 +189,12 @@ def validate_wheel(path: Path, entry: dict) -> None:
 
 def compatibility_notes(catalog: dict) -> str:
     count = len(catalog["plugins"])
+    builtin_names = ", ".join(f"`{name}`" for name in builtin_plugin_ids())
+    builtin_note = (
+        f"Built-in capabilities ({builtin_names}) ship directly with OM and publish no separate wheel.\n\n"
+        if builtin_names
+        else ""
+    )
     return (f"# Official plugins for options-monitor {catalog['om_version']}\n\n"
             f"Requires exactly OM {catalog['om_version']} (tag `{catalog['tag']}`, "
             f"commit `{catalog['commit']}`) and Python >=3.12.\n"
@@ -189,7 +202,8 @@ def compatibility_notes(catalog: dict) -> str:
             "the other packages declare no dependencies. Provider packages reuse the runtime Futu SDK; "
             "broker-longbridge requires the separately installed SDK from requirements/longbridge.txt. "
             "Install only with the matching OM release; other OM versions are incompatible.\n\n"
-            "Official Release wheel versions follow OM VERSION. Source/pip packages may retain "
+            + builtin_note
+            + "Official Release wheel versions follow OM VERSION. Source/pip packages may retain "
             "their own project version (currently 0.1.0); that source version is distinct from "
             "these official Release wheels and is not their compatibility identity.\n\n"
             + "\n".join(f"- `{e['id']}`: `{e['asset']}` (SHA-256 `{e['sha256']}`)" for e in catalog["plugins"])

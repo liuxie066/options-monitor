@@ -921,31 +921,31 @@ def get_analysis_spec() -> CommandGroupSpec:
 
 def get_plugins_spec(plugin_names: tuple[str, ...] = ()) -> CommandGroupSpec:
     if not plugin_names:
-        from src.application.plugin_runtime import PLUGINS
+        from src.application.plugin_runtime import external_plugin_ids
 
-        plugin_names = tuple(PLUGINS)
+        plugin_names = external_plugin_ids()
     choices = plugin_names
     return CommandGroupSpec(
         name="plugins",
         kind="resource_group",
-        description="官方插件：查看、安装和卸载；行情至少一个，券商可不安装",
-        help="官方插件：查看、安装和卸载；行情至少一个，券商可不安装",
+        description="官方插件与内置能力：list 查看内置与外置状态；install/uninstall 仅适用于外置插件（行情至少一个，券商可不安装）",
+        help="官方插件与内置能力：list 查看内置与外置状态；install/uninstall 仅适用于外置插件（行情至少一个，券商可不安装）",
         subparser_dest="plugin_command",
         public=False,
         actions=(
             ActionSpec(
                 name="list",
                 command="om plugins list",
-                description="离线查看此 OM 代码实例的插件安装状态",
-                help="离线查看此 OM 代码实例的插件安装状态",
+                description="离线查看此 OM 代码实例的内置能力与外置插件安装状态",
+                help="离线查看此 OM 代码实例的内置能力与外置插件安装状态",
                 public=False,
                 parameters=(ParamSpec("format", ("--format",), enum=("text", "json"), default="text"),),
             ),
             ActionSpec(
                 name="install",
                 command="om plugins install",
-                description="默认预览；--confirm 才修改插件文件，不修改配置或服务",
-                help="默认预览；--confirm 才修改插件文件，不修改配置或服务",
+                description="仅适用于外置插件（内置能力不可独立安装）；默认预览，--confirm 才修改插件文件，不修改配置或服务",
+                help="仅适用于外置插件（内置能力不可独立安装）；默认预览，--confirm 才修改插件文件，不修改配置或服务",
                 public=False,
                 mutex_groups=(MutexGroupSpec("mode", required=False),),
                 parameters=(
@@ -958,8 +958,8 @@ def get_plugins_spec(plugin_names: tuple[str, ...] = ()) -> CommandGroupSpec:
             ActionSpec(
                 name="uninstall",
                 command="om plugins uninstall",
-                description="默认预览；--confirm 才修改插件文件，不修改配置或服务",
-                help="默认预览；--confirm 才修改插件文件，不修改配置或服务",
+                description="仅适用于外置插件（内置能力不可独立卸载）；默认预览，--confirm 才修改插件文件，不修改配置或服务",
+                help="仅适用于外置插件（内置能力不可独立卸载）；默认预览，--confirm 才修改插件文件，不修改配置或服务",
                 public=False,
                 mutex_groups=(MutexGroupSpec("mode", required=False),),
                 parameters=(
@@ -967,51 +967,6 @@ def get_plugins_spec(plugin_names: tuple[str, ...] = ()) -> CommandGroupSpec:
                     ParamSpec("confirm", ("--confirm",), "boolean", action="store_true", mutex_group="mode"),
                     ParamSpec("dry_run", ("--dry-run",), "boolean", action="store_true", mutex_group="mode"),
                     ParamSpec("format", ("--format",), enum=("text", "json"), default="text"),
-                ),
-            ),
-        ),
-    )
-
-
-def get_group_query_bot_spec() -> CommandGroupSpec:
-    return CommandGroupSpec(
-        name="group-query-bot",
-        kind="resource_group",
-        description="可选群查询bot：接入验证与业务入口",
-        help="可选群查询bot：接入验证与业务入口",
-        subparser_dest="group_query_bot_command",
-        public=False,
-        actions=(
-            ActionSpec(
-                name="preflight",
-                command="om group-query-bot preflight",
-                description="默认只校验配置；--confirm 才连接指定新飞书应用",
-                help="默认只校验配置；--confirm 才连接指定新飞书应用",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="预检专用 JSON 配置路径"),
-                    ParamSpec("confirm", ("--confirm",), "boolean", action="store_true"),
-                ),
-            ),
-            ActionSpec(
-                name="serve",
-                command="om group-query-bot serve",
-                description="运行群查询bot进程（飞书、模型与会话存储）",
-                help="运行群查询bot进程（飞书、模型与会话存储）",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="bot 专用 JSON 配置路径"),
-                    ParamSpec("confirm", ("--confirm",), "boolean", action="store_true", help="确认使用专用凭据连接真实飞书与模型"),
-                ),
-            ),
-            ActionSpec(
-                name="api-serve",
-                command="om group-query-bot api-serve",
-                description="运行群查询只读业务 API 进程",
-                help="运行群查询只读业务 API 进程",
-                public=False,
-                parameters=(
-                    ParamSpec("config", ("--config",), required=True, help="API 专用 JSON 配置路径"),
                 ),
             ),
         ),
@@ -1082,7 +1037,6 @@ def get_inbound_spec() -> CommandGroupSpec:
 __all__ = [
     "get_analysis_spec",
     "get_feishu_transport_actions",
-    "get_group_query_bot_spec",
     "get_inbound_spec",
     "get_multiplier_cache_spec",
     "get_plugins_spec",

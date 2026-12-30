@@ -268,7 +268,7 @@ def test_finding09_schema_matches_real_parsers_write_guards_and_offline_readback
             "add_secret_commands", "add_candidate_commands", "add_receipt_commands",
             "add_withdrawal_commands", "add_service_update_commands", "add_setup_commands",
             "add_option_performance_commands", "add_portfolio_commands", "add_plugin_commands",
-            "add_group_query_bot_commands", "add_daily_brief_commands", "add_report_commands",
+            "add_daily_brief_commands", "add_report_commands",
             "add_analysis_commands", "add_decision_history_commands", "add_quality_commands",
             "add_run_commands",
         ):

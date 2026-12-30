@@ -18,7 +18,7 @@ import pytest
 from packaging.requirements import Requirement
 
 from src.application import plugin_distribution as distribution, plugin_release as release, runtime_bundle, service_upgrade as upgrade
-from src.application.plugin_runtime import PLUGINS, plugin_store, read_managed_plugin
+from src.application.plugin_runtime import PLUGINS, external_plugin_ids, plugin_store, read_managed_plugin
 from tests.plugin_release_helpers import copy_channel_core, copy_provider_core, provider_test_dependencies, wheel_files, write_wheel
 from tests.test_pm_package_upgrade import OfflineRuntime, _bundled_runtime, transition
 
@@ -31,7 +31,8 @@ def _publication(version: str, *, broken: str | None = None):
     catalog = {"schema_version": 1, "repository": runtime_bundle.REPOSITORY,
                "om_version": version, "tag": f"v{version}", "commit": "a" * 40, "plugins": []}
     assets = {}
-    for plugin_id, item in PLUGINS.items():
+    for plugin_id in external_plugin_ids():
+        item = PLUGINS[plugin_id]
         module, name = item["module"], item["distribution"].replace("-", "_")
         source = ROOT / "plugins" / item["source"] / "src"
         files = wheel_files(item["distribution"], module, version)
@@ -56,6 +57,7 @@ def _publication(version: str, *, broken: str | None = None):
 
 def _release_code(release: Path):
     paths = ["src/__init__.py", "src/application/__init__.py", "src/application/plugin_runtime.py",
+             "src/application/position_advice_plugin.py",
              "src/application/portfolio_management.py", "src/application/portfolio_management_contract.py",
              "domain/__init__.py", "domain/domain/__init__.py"]
     paths += [f"domain/domain/{name}.py" for name in (
@@ -65,9 +67,12 @@ def _release_code(release: Path):
         destination = release / name
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / name, destination)
+    shutil.copytree(ROOT / "domain/domain/position_advice", release / "domain/domain/position_advice",
+                    dirs_exist_ok=True, ignore=shutil.ignore_patterns("__pycache__"))
     copy_channel_core(ROOT, release)
     copy_provider_core(ROOT, release)
-    for item in PLUGINS.values():
+    for plugin_id in external_plugin_ids():
+        item = PLUGINS[plugin_id]
         destination = release / "plugins" / item["source"] / "pyproject.toml"
         destination.parent.mkdir(parents=True, exist_ok=True)
         shutil.copyfile(ROOT / "plugins" / item["source"] / "pyproject.toml", destination)
@@ -236,6 +241,8 @@ def managed_transition(monkeypatch, transition, request, managed_python):
     validation_commands = []
 
     def runner(command, **kwargs):
+        if "-c" in command and "plugin_installed" in command[command.index("-c") + 1] and "position-advice" in command[command.index("-c") + 1]:
+            return _offline_import(command, **kwargs)
         if "-c" in command and "for key,name in" in command[command.index("-c") + 1]:
             return subprocess.CompletedProcess(command, 0, json.dumps(offline.provider_packages), "")
         if "-c" in command and "for key in" in command[command.index("-c") + 1]:
@@ -282,12 +289,12 @@ def managed_transition(monkeypatch, transition, request, managed_python):
                            bundled=bundled, staged_commands=staged_commands, target_interpreter=target_interpreter, runner=runner)
 
 
-@pytest.mark.parametrize("selected", [(), ("pm",), ("position-advice",), ("feishu",), ("wechat",),
-                                     ("feishu", "wechat"), tuple(PLUGINS)])
+@pytest.mark.parametrize("selected", [(), ("pm",), ("feishu",), ("wechat",),
+                                     ("feishu", "wechat"), external_plugin_ids()])
 @pytest.mark.parametrize("enabled", [False, True])
 def test_managed_selection_rotates_wheels_independently_of_config(managed_transition, selected, enabled):
     ctx = managed_transition
-    selected = tuple(key for key in PLUGINS if key in {*selected, "market-opend"})
+    selected = tuple(key for key in external_plugin_ids() if key in {*selected, "market-opend"})
     for plugin_id in selected:
         ctx.install(plugin_id)
     ctx.config.write_text(json.dumps({"portfolio_management": {"enabled": enabled}, "close_advice": {"enabled": enabled},
@@ -305,7 +312,7 @@ def test_managed_selection_rotates_wheels_independently_of_config(managed_transi
     assert ctx.current.resolve() == ctx.target
     assert _inventory(plugin_store(ctx.previous)) == old_store
     assert ctx.config.read_bytes() == config_before and ctx.profile.read_bytes() == profile_before
-    for plugin_id in PLUGINS:
+    for plugin_id in external_plugin_ids():
         receipt = read_managed_plugin(ctx.target, plugin_id)
         if plugin_id in selected:
             assert receipt["om_version"] == receipt["version"] == "1.0.1"
@@ -344,13 +351,106 @@ def test_upgrade_tolerates_target_catalog_that_adds_an_unknown_official_plugin(m
     # The shipped controller knows one fewer official plugin than the target
     # catalog; that older code must not block the managed-plugin migration.
     monkeypatch.setattr(release, "OFFICIAL_PLUGINS",
-                        tuple(item for item in release.OFFICIAL_PLUGINS if item[0] != "group-query-bot"))
+                        tuple(item for item in release.OFFICIAL_PLUGINS if item[0] != "wechat"))
     result = ctx.run()
     assert result["ok"], result
     assert ctx.current.resolve() == ctx.target
     assert read_managed_plugin(ctx.target, "market-opend")["om_version"] == "1.0.1"
     wheels = [url for url in ctx.requests if url.endswith(".whl")]
     assert len(wheels) == 1 and "om_market_opend_plugin" in wheels[0]
+
+
+def test_new_controller_migrates_legacy_eight_plugin_instance_across_catalog_shrink_while_old_controller_blocks(
+    managed_transition, monkeypatch,
+):
+    """8->6 external wheel shrink (position-advice built-in + group-query-bot retired) blocks old
+    controllers before switch, while the new controller previews cleanly and preserves retained plugins.
+    """
+    ctx = managed_transition
+    ctx.install("feishu")
+    # Model an authentic pre-retirement v1 8-plugin previous release whose managed selection
+    # contains only retained plugins (market-opend + feishu), never group-query-bot.
+    legacy_runtime = ctx.previous / "src/application/plugin_runtime.py"
+    original_runtime = legacy_runtime.read_text(encoding="utf-8")
+    start_marker = "PLUGIN_CATALOG_SCHEMA_VERSION = 2\n"
+    end_marker = 'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+    assert start_marker in original_runtime and end_marker in original_runtime
+    legacy_catalog_text = (
+        "PLUGINS = {\n"
+        '    "pm": {"distribution": "om-pm-plugin", "module": "om_pm_plugin", "source": "portfolio-management"},\n'
+        '    "position-advice": {"distribution": "om-position-advice-plugin", "module": "om_position_advice_plugin", "source": "position-advice"},\n'
+        '    "feishu": {"distribution": "om-feishu-channel-plugin", "module": "om_feishu_channel", "source": "feishu-channel"},\n'
+        '    "wechat": {"distribution": "om-wechat-channel-plugin", "module": "om_wechat_channel", "source": "wechat-channel"},\n'
+        '    "group-query-bot": {"distribution": "om-group-query-bot-plugin", "module": "om_group_query_bot", "source": "group-query-bot"},\n'
+        '    "market-opend": {"distribution": "om-market-opend-plugin", "module": "om_market_opend", "source": "market-opend", "kind": "market"},\n'
+        '    "broker-futu": {"distribution": "om-broker-futu-plugin", "module": "om_broker_futu", "source": "broker-futu"},\n'
+        '    "broker-longbridge": {"distribution": "om-broker-longbridge-plugin", "module": "om_broker_longbridge", "source": "broker-longbridge"},\n'
+        "}\n"
+    )
+    patched_runtime = (
+        original_runtime[: original_runtime.index(start_marker)]
+        + legacy_catalog_text
+        + original_runtime[original_runtime.index(end_marker) + len(end_marker) :]
+    )
+    legacy_runtime.write_text(patched_runtime, encoding="utf-8")
+    ctx.config.write_text(json.dumps({
+        "market": "us",
+        "portfolio_management": {"enabled": False},
+        "close_advice": {"enabled": False},
+    }))
+    if ctx.bundled:
+        manifest_path = ctx.previous / runtime_bundle.MANIFEST
+        manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+        manifest["files"]["src/application/plugin_runtime.py"] = runtime_bundle.sha256(legacy_runtime)
+        manifest_path.write_text(json.dumps(manifest), encoding="utf-8")
+
+    target_catalog = json.loads(
+        next(data for url, data in ctx.downloads.items() if url.endswith("/v1.0.1/om-plugins.json")).decode("utf-8")
+    )
+    assert len(target_catalog["plugins"]) == 6
+
+    # 1. Old 8-plugin controller boundary: allow_additional=True still rejects missing known plugins.
+    old_official = release.OFFICIAL_PLUGINS + (
+        ("position-advice", "om-position-advice-plugin", "om_position_advice_plugin", "position-advice"),
+        ("group-query-bot", "om-group-query-bot-plugin", "om_group_query_bot", "group-query-bot"),
+    )
+    with monkeypatch.context() as mp:
+        mp.setattr(release, "OFFICIAL_PLUGINS", old_official)
+        with pytest.raises(ValueError, match="duplicate or missing official plugin"):
+            release.validate_catalog(target_catalog, om_version="1.0.1", allow_additional=True)
+        blocked = ctx.run(confirm=True)
+        assert not blocked["ok"] and not blocked["symlink_switched"] and not blocked["changed"]
+        assert "duplicate or missing official plugin" in str(blocked.get("error") or "")
+        assert ctx.current.resolve() == ctx.previous
+        assert "switch" not in ctx.events
+        assert read_managed_plugin(ctx.target, "market-opend") is None
+        assert read_managed_plugin(ctx.target, "feishu") is None
+
+    # 2. New controller migration path: dry-run preview does not switch or mutate target.
+    ctx.events.clear()
+    ctx.requests.clear()
+    ctx.staged_commands.clear()
+    ctx.validation_commands.clear()
+    preview = ctx.run(confirm=False)
+    assert preview["ok"] and preview["status"] == "dry_run" and preview["changed"] is False
+    assert ctx.current.resolve() == ctx.previous
+    assert ctx.events == []
+    assert read_managed_plugin(ctx.target, "market-opend") is None
+    assert read_managed_plugin(ctx.target, "feishu") is None
+
+    # 3. Confirmed apply preserves retained managed plugins, validates them, and switches current.
+    applied = ctx.run(confirm=True)
+    assert applied["ok"], applied
+    assert ctx.current.resolve() == ctx.target
+    for plugin_id in ("market-opend", "feishu"):
+        receipt = read_managed_plugin(ctx.target, plugin_id)
+        assert receipt is not None and receipt["om_version"] == receipt["version"] == "1.0.1"
+    for plugin_id in set(PLUGINS) - {"market-opend", "feishu"}:
+        assert read_managed_plugin(ctx.target, plugin_id) is None
+    assert not (plugin_store(ctx.target) / "group-query-bot").exists()
+    assert not (plugin_store(ctx.target) / "position-advice").exists()
+    assert len(ctx.staged_commands) == 2 and ctx.validation_commands
+    assert ctx.events.index("managed_staged_validate") < ctx.events.index("managed_validate") < ctx.events.index("switch")
 
 
 @pytest.mark.parametrize("plugin_id", ["feishu", "wechat"])
@@ -603,7 +703,7 @@ def test_managed_failures_leave_previous_store_config_and_services_untouched(man
     assert status["ok"] is False and status["symlink_switched"] is False
 
 
-@pytest.mark.parametrize("plugin_id", [key for key in PLUGINS if key != "market-opend"])
+@pytest.mark.parametrize("plugin_id", [key for key in external_plugin_ids() if key != "market-opend"])
 def test_explicit_managed_uninstall_does_not_resurrect_target_residue(managed_transition, plugin_id):
     ctx = managed_transition
     ctx.install(plugin_id)
@@ -706,7 +806,7 @@ def test_controller_pm_package_does_not_block_target_managed_upgrade(managed_tra
 
 def test_previous_plugin_code_is_never_imported_by_updater(managed_transition):
     ctx = managed_transition
-    for plugin_id in PLUGINS:
+    for plugin_id in external_plugin_ids():
         ctx.install(plugin_id)
         directory = plugin_store(ctx.previous) / plugin_id
         entry = PLUGINS[plugin_id]["module"] + "/__init__.py"
@@ -729,11 +829,11 @@ def test_previous_plugin_code_is_never_imported_by_updater(managed_transition):
 
 def test_partial_target_install_can_retry_without_touching_previous_store(managed_transition):
     ctx = managed_transition
-    for plugin_id in PLUGINS:
+    for plugin_id in external_plugin_ids():
         ctx.install(plugin_id)
     before = _inventory(plugin_store(ctx.previous))
     assets = ctx.releases["v1.0.1"]["assets"]
-    ctx.releases["v1.0.1"]["assets"] = [a for a in assets if not a["name"].startswith("om_position_advice_")]
+    ctx.releases["v1.0.1"]["assets"] = [a for a in assets if not a["name"].startswith("om_wechat_channel_")]
 
     first = ctx.run()
 
@@ -742,7 +842,7 @@ def test_partial_target_install_can_retry_without_touching_previous_store(manage
     assert "configs" not in ctx.events
     target_pm = read_managed_plugin(ctx.target, "pm")
     assert target_pm is not None
-    assert read_managed_plugin(ctx.target, "position-advice") is None
+    assert read_managed_plugin(ctx.target, "wechat") is None
     assert _inventory(plugin_store(ctx.previous)) == before
     ctx.releases["v1.0.1"]["assets"] = assets
     ctx.events.clear()
@@ -753,7 +853,7 @@ def test_partial_target_install_can_retry_without_touching_previous_store(manage
     assert second["ok"], second
     assert ctx.current.resolve() == ctx.target
     assert read_managed_plugin(ctx.target, "pm") == target_pm
-    assert read_managed_plugin(ctx.target, "position-advice")["version"] == "1.0.1"
+    assert read_managed_plugin(ctx.target, "wechat")["version"] == "1.0.1"
     assert _inventory(plugin_store(ctx.previous)) == before
     assert not any("/om_pm_plugin-" in url for url in ctx.requests)
 
@@ -785,7 +885,7 @@ def managed_rollback(managed_transition, monkeypatch, managed_python):
     return SimpleNamespace(ctx=ctx, run=rollback, commands=commands)
 
 
-@pytest.mark.parametrize("plugin_id", list(PLUGINS))
+@pytest.mark.parametrize("plugin_id", list(external_plugin_ids()))
 @pytest.mark.parametrize("failure", ["receipt", "import"])
 @pytest.mark.parametrize("restart_services", [False, True])
 def test_managed_rollback_failure_stops_before_configs_and_switch(managed_rollback, plugin_id, failure, restart_services):
@@ -825,7 +925,7 @@ def test_managed_rollback_failure_stops_before_configs_and_switch(managed_rollba
     assert status["ok"] is False and status["symlink_switched"] is False
 
 
-@pytest.mark.parametrize("plugin_id", list(PLUGINS))
+@pytest.mark.parametrize("plugin_id", list(external_plugin_ids()))
 def test_managed_rollback_preview_rejects_bad_target_receipt_without_loading(managed_rollback, plugin_id):
     rollback, ctx = managed_rollback, managed_rollback.ctx
     ctx.install(plugin_id)
@@ -843,7 +943,7 @@ def test_managed_rollback_preview_rejects_bad_target_receipt_without_loading(man
     assert upgrade.upgrade_status_path(ctx.runtime).read_bytes() == status_before
 
 
-@pytest.mark.parametrize("plugin_id", ["pm", "position-advice"])
+@pytest.mark.parametrize("plugin_id", ["pm"])
 def test_managed_rollback_to_release_before_shared_import_validator(managed_rollback, plugin_id):
     rollback, ctx = managed_rollback, managed_rollback.ctx
     ctx.install(plugin_id)
@@ -873,17 +973,17 @@ def test_managed_rollback_to_release_before_shared_import_validator(managed_roll
     assert ctx.events.index("managed_validate") < ctx.events.index("configs") < ctx.events.index("switch")
 
 
-@pytest.mark.parametrize("selected", [(), ("pm",), ("position-advice",), ("feishu",), ("wechat",),
-                                     ("feishu", "wechat"), tuple(PLUGINS)])
+@pytest.mark.parametrize("selected", [(), ("pm",), ("feishu",), ("wechat",),
+                                     ("feishu", "wechat"), external_plugin_ids()])
 @pytest.mark.parametrize("restart_services", [False, True])
 def test_managed_rollback_validates_only_target_selection_without_migrating(managed_rollback, selected, restart_services):
     rollback, ctx = managed_rollback, managed_rollback.ctx
-    selected = tuple(key for key in PLUGINS if key in {*selected, "market-opend"})
+    selected = tuple(key for key in external_plugin_ids() if key in {*selected, "market-opend"})
     for plugin_id in selected:
         ctx.install(plugin_id)
     assert ctx.run()["ok"]
     # Make current's selection different; rollback must keep the old target's choice.
-    for plugin_id in PLUGINS:
+    for plugin_id in external_plugin_ids():
         if plugin_id == "market-opend":
             continue
         if plugin_id in selected:
@@ -1081,6 +1181,8 @@ def test_source_upgrade_preserves_previous_interpreter_pip_provider_selection(
     monkeypatch.setenv("OM_UPGRADE_INSTALLER", "auto" if mode == "uv-fallback" else mode)
     ctx.offline.uv_fails = mode == "uv-fallback"
     def runner(command, **kwargs):
+        if "-c" in command and "plugin_installed" in command[command.index("-c") + 1] and "position-advice" in command[command.index("-c") + 1]:
+            return _offline_import(command, **kwargs)
         if "-c" in command and "for key,name in" in command[command.index("-c") + 1]:
             return _offline_import(command, **kwargs)
         result = ctx.runner(command, **kwargs)

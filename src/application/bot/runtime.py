@@ -1,4 +1,4 @@
-"""Shared model transport and token estimate for the group-query plugin."""
+"""Shared model transport and token estimate for Python Bot callers."""
 from __future__ import annotations
 
 import json

@@ -118,7 +118,7 @@ def test_form_keeps_current_enabled_default_and_rejects_invalid_answer(tmp_path)
     answers = iter(["", "n"])
     result = run(args("close-advice", path, "--interactive"), input_is_tty=lambda: True,
                  input_fn=lambda _: next(answers), output_fn=lambda _: None)
-    assert result["enabled"] is True and result["status"] == "cancelled"
+    assert result["enabled"] is False and result["status"] == "cancelled"
     with pytest.raises(AgentToolError, match="INPUT_ERROR"):
         run(args("bot", path, "--interactive"), input_is_tty=lambda: True,
             input_fn=lambda _: "maybe", output_fn=lambda _: None)
@@ -393,3 +393,268 @@ def test_enabled_channel_update_and_disabling_do_not_require_resume_hash(tmp_pat
         if "env" in preview:
             namespace.expected_env_sha256 = preview["env"]["source_revision"]["before_sha256"]
         assert run(namespace)["status"] == "configured"
+
+
+def _two_market_source(tmp_path, doc: dict) -> Path:
+    path = tmp_path / "config.yaml"
+    base = {
+        "accounts": {"lx": {"type": "futu", "futu_account_id": "12345678"}},
+        "markets": {
+            "us": {"accounts": ["lx"], "symbols": ["NVDA"]},
+            "hk": {"accounts": ["lx"], "symbols": ["0700.HK"]},
+        },
+        "bot": {"enabled": False},
+        "notifications": {"enabled": False},
+    }
+    for key, value in doc.items():
+        if key == "markets":
+            for m, m_updates in value.items():
+                base["markets"][m].update(m_updates)
+        else:
+            base[key] = value
+    path.write_text(yaml.safe_dump(base, sort_keys=False), encoding="utf-8")
+    return path
+
+
+def test_close_advice_global_switch_preserves_market_features_override_and_ignores_policy_only(tmp_path):
+    """Option A: --enabled edits global only, preserves explicit market false override, and treats policy_version-only as global."""
+    path = _two_market_source(tmp_path, {
+        "markets": {
+            "us": {"features": {"close_advice": {"policy_version": "v3"}}},  # policy_version ONLY -> NOT an enabled override!
+            "hk": {"features": {"close_advice": {"enabled": False, "policy_version": "v4"}}},
+        },
+    })
+    before = path.read_bytes()
+    ns = args("close-advice", path, "--enabled", "true")
+    preview = run(ns)
+    assert preview["status"] == "preview" and path.read_bytes() == before
+    req = preview["result"]["requested_setting"]
+    assert req["scope"] == "global_default_preserving_market_overrides"
+    assert req["all_markets_match_requested"] is False
+    assert req["market_effective_states"]["us"]["effective_enabled"] is True
+    assert req["market_effective_states"]["us"]["follows_global"] is True
+    assert req["market_effective_states"]["hk"]["effective_enabled"] is False
+    assert req["market_effective_states"]["hk"]["source"] == "market_override_preserved"
+    assert req["market_effective_states"]["hk"]["override_path"] == "markets.hk.features.close_advice.enabled"
+    assert preview["result"]["market_effective_states"] == req["market_effective_states"]
+    assert "hk" in preview["result"]["preserved_market_overrides"]
+    assert "override_notice" not in preview["result"]
+
+    ns.apply = ns.confirm = True
+    ns.expected_source_sha256 = preview["result"]["source_revision"]["before_sha256"]
+    applied = run(ns)
+    assert applied["status"] == "configured"
+    assert "override_notice" not in applied["result"]
+    assert applied["result"]["market_readback_enabled"] == {"us": True, "hk": False}
+    us_compiled = json.loads((tmp_path / "config.us.json").read_text())
+    hk_compiled = json.loads((tmp_path / "config.hk.json").read_text())
+    assert us_compiled["close_advice"]["enabled"] is True
+    assert us_compiled["close_advice"]["policy_version"] == "v3"
+    assert hk_compiled["close_advice"]["enabled"] is False
+    assert hk_compiled["close_advice"]["policy_version"] == "v4"
+
+    # Toggle global back to false -> US follows global to false, HK stays false
+    off = args("close-advice", path, "--enabled", "false")
+    off_prev = run(off)
+    assert off_prev["result"]["requested_setting"]["market_effective_states"]["us"]["effective_enabled"] is False
+    assert off_prev["result"]["requested_setting"]["market_effective_states"]["hk"]["effective_enabled"] is False
+    off.apply = off.confirm = True
+    off.expected_source_sha256 = off_prev["result"]["source_revision"]["before_sha256"]
+    off_res = run(off)
+    assert off_res["result"]["market_readback_enabled"] == {"us": False, "hk": False}
+    assert json.loads((tmp_path / "config.us.json").read_text())["close_advice"]["policy_version"] == "v3"
+
+
+def test_close_advice_global_switch_preserves_direct_market_close_advice_override_bidirectionally_and_mixed_layout(tmp_path):
+    """Option A preserves direct markets.<m>.close_advice.enabled in BOTH directions and respects mixed root features without shadowing."""
+    # Case 1: direct markets.hk.close_advice.enabled=True preserved when global becomes False
+    (tmp_path / "case1").mkdir(exist_ok=True)
+    path1 = _two_market_source(tmp_path / "case1", {
+        "close_advice": {"enabled": True},
+        "markets": {"hk": {"close_advice": {"enabled": True, "policy_version": "v4"}}},
+    })
+    ns1 = args("close-advice", path1, "--enabled", "false")
+    p1 = run(ns1)
+    assert p1["result"]["requested_setting"]["all_markets_match_requested"] is False
+    assert p1["result"]["requested_setting"]["market_effective_states"]["us"]["effective_enabled"] is False
+    assert p1["result"]["requested_setting"]["market_effective_states"]["hk"]["effective_enabled"] is True
+    assert p1["result"]["requested_setting"]["market_effective_states"]["hk"]["override_path"] == "markets.hk.close_advice.enabled"
+    ns1.apply = ns1.confirm = True
+    ns1.expected_source_sha256 = p1["result"]["source_revision"]["before_sha256"]
+    r1 = run(ns1)
+    assert r1["result"]["market_readback_enabled"] == {"us": False, "hk": True}
+
+    # Case 2: mixed layout — root features.close_advice has policy_version ONLY (no enabled) + direct markets.hk.close_advice.enabled=False
+    case2 = tmp_path / "case2"
+    case2.mkdir()
+    path2 = _two_market_source(case2, {
+        "features": {"close_advice": {"policy_version": "v3"}},
+        "markets": {
+            "us": {"close_advice": {"policy_version": "v4"}},
+            "hk": {"close_advice": {"enabled": False}},
+        },
+    })
+    ns2 = args("close-advice", path2, "--enabled", "true")
+    p2 = run(ns2)
+    assert p2["result"]["requested_setting"]["market_effective_states"]["us"]["effective_enabled"] is True
+    assert p2["result"]["requested_setting"]["market_effective_states"]["hk"]["effective_enabled"] is False
+    assert p2["result"]["requested_setting"]["market_effective_states"]["hk"]["override_path"] == "markets.hk.close_advice.enabled"
+    ns2.apply = ns2.confirm = True
+    ns2.expected_source_sha256 = p2["result"]["source_revision"]["before_sha256"]
+    r2 = run(ns2)
+    assert r2["result"]["market_readback_enabled"] == {"us": True, "hk": False}
+    saved2 = yaml.safe_load(path2.read_text())
+    # Must NOT have injected enabled into root features.close_advice (which would shadow markets.hk.close_advice.enabled!)
+    assert "enabled" not in saved2["features"]["close_advice"]
+    assert saved2["features"]["close_advice"]["policy_version"] == "v3"
+    assert json.loads((case2 / "config.hk.json").read_text())["close_advice"]["policy_version"] == "v3"
+    assert json.loads((case2 / "config.us.json").read_text())["close_advice"]["enabled"] is True
+
+    # Case 3: root features.close_advice.enabled already exists (config_yaml precedence shadows markets.hk.close_advice.enabled)
+    case3 = tmp_path / "case3"
+    case3.mkdir()
+    path3 = _two_market_source(case3, {
+        "features": {"close_advice": {"enabled": True}},
+        "markets": {"hk": {"close_advice": {"enabled": False}}},
+    })
+    ns3 = args("close-advice", path3, "--enabled", "false")
+    p3 = run(ns3)
+    assert p3["result"]["requested_setting"]["market_effective_states"]["hk"].get("shadowed_by") == "features.close_advice.enabled"
+    assert p3["result"]["requested_setting"]["market_effective_states"]["us"]["effective_enabled"] is False
+    assert p3["result"]["requested_setting"]["market_effective_states"]["hk"]["effective_enabled"] is False
+    ns3.apply = ns3.confirm = True
+    ns3.expected_source_sha256 = p3["result"]["source_revision"]["before_sha256"]
+    r3 = run(ns3)
+    assert r3["result"]["market_readback_enabled"] == {"us": False, "hk": False}
+
+    # Case 4: interactive default respects features.close_advice.enabled over policy-only root close_advice
+    case4 = tmp_path / "case4"
+    case4.mkdir()
+    path4 = _two_market_source(case4, {
+        "close_advice": {"policy_version": "v3"},
+        "features": {"close_advice": {"enabled": True}},
+    })
+    answers = iter(["", "n"])
+    res4 = run(args("close-advice", path4, "--interactive"), input_is_tty=lambda: True,
+               input_fn=lambda _: next(answers), output_fn=lambda _: None)
+    assert res4["status"] == "cancelled" and res4["enabled"] is True
+
+
+def test_close_advice_global_switch_preserves_yaml_shared_alias_market_overrides_bidirectionally(tmp_path):
+    """P2 #4: YAML shared anchors/aliases (&policy / *policy) between root and markets.hk must NOT penetrate on global --enabled in either direction."""
+    # Case A: root &policy {enabled: false} aliased by markets.hk.close_advice; toggle global -> true
+    case_a = tmp_path / "alias_false_to_true"
+    case_a.mkdir()
+    path_a = case_a / "config.yaml"
+    path_a.write_text(
+        "accounts:\n"
+        "  lx:\n"
+        "    type: futu\n"
+        "    futu_account_id: '12345678'\n"
+        "bot:\n"
+        "  enabled: false\n"
+        "notifications:\n"
+        "  enabled: false\n"
+        "close_advice: &policy\n"
+        "  enabled: false\n"
+        "markets:\n"
+        "  us:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [NVDA]\n"
+        "  hk:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [0700.HK]\n"
+        "    close_advice: *policy\n",
+        encoding="utf-8",
+    )
+    ns_a = args("close-advice", path_a, "--enabled", "true")
+    prev_a = run(ns_a)
+    assert prev_a["status"] == "preview"
+    assert prev_a["result"]["market_effective_states"]["us"]["effective_enabled"] is True
+    assert prev_a["result"]["market_effective_states"]["us"]["follows_global"] is True
+    assert prev_a["result"]["market_effective_states"]["hk"]["effective_enabled"] is False
+    assert prev_a["result"]["market_effective_states"]["hk"]["source"] == "market_override_preserved"
+    ns_a.apply = ns_a.confirm = True
+    ns_a.expected_source_sha256 = prev_a["result"]["source_revision"]["before_sha256"]
+    res_a = run(ns_a)
+    assert res_a["status"] == "configured"
+    assert res_a["result"]["market_readback_enabled"] == {"us": True, "hk": False}
+    saved_a = yaml.safe_load(path_a.read_text(encoding="utf-8"))
+    assert "close_advice" not in saved_a["markets"]["us"]
+    assert saved_a["markets"]["hk"]["close_advice"]["enabled"] is False
+
+    # Case B: root &policy {enabled: true} aliased by markets.hk.close_advice; toggle global -> false
+    case_b = tmp_path / "alias_true_to_false"
+    case_b.mkdir()
+    path_b = case_b / "config.yaml"
+    path_b.write_text(
+        "accounts:\n"
+        "  lx:\n"
+        "    type: futu\n"
+        "    futu_account_id: '12345678'\n"
+        "bot:\n"
+        "  enabled: false\n"
+        "notifications:\n"
+        "  enabled: false\n"
+        "close_advice: &policy\n"
+        "  enabled: true\n"
+        "markets:\n"
+        "  us:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [NVDA]\n"
+        "  hk:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [0700.HK]\n"
+        "    close_advice: *policy\n",
+        encoding="utf-8",
+    )
+    ns_b = args("close-advice", path_b, "--enabled", "false")
+    prev_b = run(ns_b)
+    assert prev_b["result"]["market_effective_states"]["us"]["effective_enabled"] is False
+    assert prev_b["result"]["market_effective_states"]["hk"]["effective_enabled"] is True
+    assert prev_b["result"]["market_effective_states"]["hk"]["source"] == "market_override_preserved"
+    ns_b.apply = ns_b.confirm = True
+    ns_b.expected_source_sha256 = prev_b["result"]["source_revision"]["before_sha256"]
+    res_b = run(ns_b)
+    assert res_b["status"] == "configured"
+    assert res_b["result"]["market_readback_enabled"] == {"us": False, "hk": True}
+    saved_b = yaml.safe_load(path_b.read_text(encoding="utf-8"))
+    assert "close_advice" not in saved_b["markets"]["us"]
+    assert saved_b["markets"]["hk"]["close_advice"]["enabled"] is True
+
+    # Case C: root features.close_advice &fpolicy {enabled: false} aliased by markets.hk.features.close_advice; toggle global -> true
+    case_c = tmp_path / "alias_features_false_to_true"
+    case_c.mkdir()
+    path_c = case_c / "config.yaml"
+    path_c.write_text(
+        "accounts:\n"
+        "  lx:\n"
+        "    type: futu\n"
+        "    futu_account_id: '12345678'\n"
+        "bot:\n"
+        "  enabled: false\n"
+        "notifications:\n"
+        "  enabled: false\n"
+        "features:\n"
+        "  close_advice: &fpolicy\n"
+        "    enabled: false\n"
+        "markets:\n"
+        "  us:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [NVDA]\n"
+        "  hk:\n"
+        "    accounts: [lx]\n"
+        "    symbols: [0700.HK]\n"
+        "    features:\n"
+        "      close_advice: *fpolicy\n",
+        encoding="utf-8",
+    )
+    ns_c = args("close-advice", path_c, "--enabled", "true")
+    prev_c = run(ns_c)
+    assert prev_c["result"]["market_effective_states"]["us"]["effective_enabled"] is True
+    assert prev_c["result"]["market_effective_states"]["hk"]["effective_enabled"] is False
+    ns_c.apply = ns_c.confirm = True
+    ns_c.expected_source_sha256 = prev_c["result"]["source_revision"]["before_sha256"]
+    res_c = run(ns_c)
+    assert res_c["status"] == "configured"
+    assert res_c["result"]["market_readback_enabled"] == {"us": True, "hk": False}

@@ -211,7 +211,7 @@ OM 通过插件接入行情、券商账户和消息渠道，并提供可选的�
 | 行情 | `market-opend` | 通过 OpenD 获取行情；新安装默认包含，仍需准备并登录 OpenD | [OpenD 接入](docs/GETTING_STARTED.md#3-完成外部接入) |
 | 券商 | `broker-futu` | 接入富途账户；使用富途账户数据时安装 | [首次扫描](#在-mac-上完成第一次扫描) |
 | 券商 | `broker-longbridge` | 接入长桥 AP/REAL 股票、现金，参与账户容量与风险计算；需 SDK 前提并明确绑定凭据与账号，暂不支持下单、成交同步或完整期权持仓身份 | [长桥接入](CONFIGS.md#可选能力与长桥账户)、[SDK 前提](docs/INSTALL.md#可选-pm-与长桥依赖) |
-| 持仓建议 | `position-advice` | 评估已有卖出 Put / Call，提供持有或平仓依据；按需安装并启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
+| 持仓建议 | `position-advice`（内置） | 评估已有卖出 Put / Call，提供持有、止盈或移仓依据；随 OM 内置安装升级，默认 `close_advice.enabled: false`，按需显式启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
 | 资产补充 | Portfolio Management（安装标识：`pm`） | 接入同机 Portfolio Management，为全局持仓风险补充非富途资产；已直接读取的同账户券商镜像不重复计入，Portfolio Management 现金不增加券商开仓容量；默认关闭，按需安装并启用 | [Portfolio Management 安装](docs/INSTALL.md#可选-pm-与长桥依赖)、[配置指南](CONFIGURATION_GUIDE.md) |
 | 消息 | `feishu` | 飞书消息收发、简报与提醒；按需安装，分别配置收信和主动通知 | [消息渠道](CONFIGS.md#消息渠道) |
 | 消息 | `wechat` | 微信消息收发、简报与提醒；按需安装，分别配置收信和主动通知 | [消息渠道](CONFIGS.md#消息渠道) |
@@ -220,13 +220,13 @@ OM 通过插件接入行情、券商账户和消息渠道，并提供可选的�
 
 ### 查看、安装和移除
 
-源码版与完整运行包共用以下入口。以持仓建议插件为例：
+源码版与完整运行包共用以下入口。`list` 显示内置能力与外置插件状态，`install`/`uninstall` 仅适用于外置插件（以 `pm` 为例）：
 
 ```bash
-om plugins list                              # 查看本地安装状态
-om plugins install position-advice           # 预览
-om plugins install position-advice --confirm # 确认安装
-om plugins uninstall position-advice         # 预览移除；加 --confirm 才执行
+om plugins list                   # 查看本地内置能力与外置插件状态
+om plugins install pm             # 预览
+om plugins install pm --confirm   # 确认安装
+om plugins uninstall pm           # 预览移除；加 --confirm 才执行
 ```
 
 **安装不等于启用。** Portfolio Management 仍需配置 `portfolio_management.enabled`，持仓建议仍需配置 `close_advice.enabled`，消息渠道仍需配置收信、通知开关与目标。安装、移除不修改配置、凭据或账本，也不自动重启服务。
@@ -279,13 +279,13 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 ### 扫描中的持仓移仓建议
 
-启用 `position-advice` 插件后，Tick 会用同一批封存行情评估已有 Short Put 向下移仓和 Covered Call 上滚，独立于止盈策略的 `close/hold/not_evaluable` 结论。调度搜索最晚到期日采用该标的、对应 Put／Call 方向配置的 `max_dte`，默认 60 天；两类新仓都允许同日或更晚到期，剩余天数必须为正。Put 和 CC 均要求扣费后净现金严格为正，零现金及净支出均排除；CC 还须先核实该账户所有 Call 的股票覆盖。
+显式开启 `close_advice.enabled: true` 后，Tick 会用同一批封存行情评估已有 Short Put 向下移仓和 Covered Call 上滚，独立于止盈策略的 `close/hold/not_evaluable` 结论。调度搜索最晚到期日采用该标的、对应 Put／Call 方向配置的 `max_dte`，默认 60 天；两类新仓都允许同日或更晚到期，剩余天数必须为正。Put 和 CC 均要求扣费后净现金严格为正，零现金及净支出均排除；CC 还须先核实该账户所有 Call 的股票覆盖。
 
 结果以 `roll_advice` JSON 写入 `close_advice.csv`，再进入 Daily Brief 的持仓建议。简短提醒展示排序首位的目标合约、旧 ask／新 bid、行权价变化、扣费净现金及收益率；移仓年化展示净现金年化，Put 分母为新行权价对应履约义务，CC 分母为覆盖股票当前市值。Put 与 CC 均按净增现金年化优先排序，再比较各自方向的行权价变动幅度、延期天数及净现金；条件性交股改善仅作补充展示。统一读取工具 `position_advice_read` 从 canonical latest Daily Brief 读取 `close`、`roll_down`、`roll_up`；不刷新行情或发送消息。通知沿用现有渠道配置，主动查询仍不发送通知。所有建议均不下单、不写业务账本。
 
 ### 查询已有 Short Put 的向下移仓候选
 
-需要把已有 short Put 换成更低行权价、同时继续净收现金时，可使用 `position-advice roll-down`。需安装并启用 `position-advice` 插件；一次选择一个账户内的一个未到期标准 short Put 开仓批次（lot），按全部剩余张数等量替换。
+需要把已有 short Put 换成更低行权价、同时继续净收现金时，可使用 `position-advice roll-down`。需开启 `close_advice.enabled: true`；一次选择一个账户内的一个未到期标准 short Put 开仓批次（lot），按全部剩余张数等量替换。
 
 查询处理价内、平值及价外幅度不超过 5% 的旧仓；更深价外的旧仓返回“不适用”，不搜索替代合约。新 Put 必须同标的、同市场、同币种及已验证乘数，行权价同时严格低于旧行权价和有效现价；到期日不早于旧到期日，也不超过你指定的上限。
 
@@ -313,7 +313,7 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 ### 查询已有 Covered Call 的上滚候选
 
-持有股票且已有 short Call 接近平值或已价内时，可查询更高行权价、同日或更晚到期的替代合约，新仓剩余天数须为正。先确认同账户股票足以覆盖全部未关闭 Call；无持股或覆盖不足返回“不适用”。价外幅度超过 5% 的旧 Call 也不搜索。安装、启用与上述 Short Put 查询共用 `position-advice` 插件。
+持有股票且已有 short Call 接近平值或已价内时，可查询更高行权价、同日或更晚到期的替代合约，新仓剩余天数须为正。先确认同账户股票足以覆盖全部未关闭 Call；无持股或覆盖不足返回“不适用”。价外幅度超过 5% 的旧 Call 也不搜索。启用边界与上述 Short Put 查询共用内置 `position-advice` 的 `close_advice.enabled`。
 
 将以下内容保存为 `cc-roll-request.json`，替换账户、lot ID 与最大到期日（不得早于旧仓到期日，无默认值）：
 
@@ -374,7 +374,7 @@ om plugins uninstall position-advice         # 预览移除；加 --confirm 才�
 
 首次向导中的手动扫描默认不发送通知；通知和后台服务还需要单独配置与验证。普通手动扫描也不会自动发送计划普通通知。
 
-持仓建议需要安装可选包并启用 `close_advice.enabled`，可随计划扫描生成，也可通过 `om position-advice evaluate --request-file <JSON>` 主动评估账本选择或临时输入的多笔 short Put/Call。读取旧报告与开启功能不会自动生成新建议；休市只显示兼容历史参考或不可用，不发送新的平仓提醒。CSP 和 CC 默认使用 v4 止盈，YAML 中可将 `features.close_advice.policy_version` 设为 `v3` 回退。见[持仓建议说明](docs/CLOSE_ADVICE_CONTRACT.md)。
+持仓建议已随 OM 内置，默认关闭，需显式启用 `close_advice.enabled: true`，可随计划扫描生成，也可通过 `om position-advice evaluate --request-file <JSON>` 主动评估账本选择或临时输入的多笔 short Put/Call。读取旧报告与开启功能不会自动生成新建议；休市只显示兼容历史参考或不可用，不发送新的平仓提醒。CSP 和 CC 默认使用 v4 止盈，YAML 中可将 `features.close_advice.policy_version` 设为 `v3` 回退。见[持仓建议说明](docs/CLOSE_ADVICE_CONTRACT.md)。
 
 飞书与微信消息渠道可独立安装、移除及启停；每个渠道分别控制收信和主动通知，回复保留在原会话。
 可按账户选择一个或多个通知目标，各目标独立记录回执和重试。均不安装也可使用本地扫描与报告。

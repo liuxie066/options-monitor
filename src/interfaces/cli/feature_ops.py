@@ -20,8 +20,15 @@ from src.application.channels.wechat_clawbot.state_store import WechatClawbotSta
 from src.application.channels.plugins import canonical_channel, channel_activity_enabled
 from src.application.config_authoring_transaction import config_source_sha256
 from src.application.config_env import env_source_sha256, feature_env_path, write_feature_env
-from src.application.config_features import feature_document, publish_feature_document, legacy_channel_receivers, validate_channel_connection_setup
-from src.application.config_primitives import file_sha256
+from src.application.config_features import (
+    close_advice_market_override_info,
+    feature_document,
+    inspect_close_advice_market_states,
+    legacy_channel_receivers,
+    publish_feature_document,
+    validate_channel_connection_setup,
+)
+from src.application.config_primitives import configured_markets, file_sha256
 from src.application.config_yaml import load_yaml_config_file, resolve_yaml_config_path
 from src.application.config_yaml_holdings import set_yaml_holdings_inclusion
 from src.application.llm_provider_registry import provider_catalog_payload
@@ -145,6 +152,36 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
         resume_preview = channel_resume_preview(after)
         preview.update(resume_preview)
         preview["requested_setting"] = {"feature": feature, "enabled": enabled}
+        close_advice_states: dict[str, dict[str, Any]] | None = None
+        if feature == "close-advice":
+            before_overrides = {
+                m: close_advice_market_override_info(doc, m)
+                for m in configured_markets(doc)
+            }
+            close_advice_states = inspect_close_advice_market_states(repo_root=repo_base_fn(), config_doc=after)
+            for m, prev_info in before_overrides.items():
+                if prev_info.get("has_override"):
+                    after_info = close_advice_market_override_info(after, m)
+                    if not after_info.get("has_override") or after_info.get("override_enabled") is not prev_info.get("override_enabled"):
+                        raise AgentToolError(
+                            code="CONFIG_ERROR",
+                            message=f"global close-advice toggle unexpectedly altered explicit market override for {m}",
+                            details={"market": m, "before": prev_info, "after": after_info},
+                        )
+            preserved_overrides = {
+                m: state for m, state in close_advice_states.items()
+                if state["source"] == "market_override_preserved"
+            }
+            preview["requested_setting"].update(
+                scope="global_default_preserving_market_overrides",
+                market_effective_states=close_advice_states,
+                preserved_market_overrides=preserved_overrides,
+                all_markets_match_requested=all(
+                    state["effective_enabled"] is bool(enabled) for state in close_advice_states.values()
+                ),
+            )
+            preview["market_effective_states"] = close_advice_states
+            preview["preserved_market_overrides"] = preserved_overrides
         if feature == "bot":
             bot_config = after.get("bot") or {}
             profile_name = bot_config.get("active_model")
@@ -173,6 +210,24 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
                               "next_step": "Inspect authoring transaction recovery before retrying"})
             raise
         result.update(resume_preview)
+        if feature == "close-advice" and close_advice_states is not None:
+            readback_states: dict[str, bool] = {}
+            for market, item in (result.get("markets") or {}).items():
+                out_path = Path(str(item["output_config_path"]))
+                compiled = json.loads(out_path.read_text(encoding="utf-8"))
+                actual = bool((compiled.get("close_advice") or {}).get("enabled", False))
+                expected = close_advice_states[market]["effective_enabled"]
+                if actual != expected:
+                    raise AgentToolError(
+                        code="CONFIG_READBACK_FAILED",
+                        message=f"published market {market} close_advice.enabled={actual} differs from expected {expected}",
+                        details={"market": market, "target": str(out_path), "expected": expected, "actual": actual},
+                    )
+                readback_states[market] = actual
+            result["requested_setting"] = preview["requested_setting"]
+            result["market_effective_states"] = close_advice_states
+            result["preserved_market_overrides"] = preview["preserved_market_overrides"]
+            result["market_readback_enabled"] = readback_states
         completed.append(result)
         revision = result["source_revision"]["after_sha256"]
         doc = after
@@ -230,10 +285,20 @@ def run_feature_configure(args: argparse.Namespace, *, repo_base_fn: Callable[[]
             from src.application.config_yaml_holdings import holdings_included
             bot_config = doc.get("bot") if isinstance(doc.get("bot"), dict) else {}
             bot = bot_config
-            close = doc.get("close_advice") if isinstance(doc.get("close_advice"), dict) else {}
+            close_root = doc.get("close_advice") if isinstance(doc.get("close_advice"), dict) else {}
+            close_feat = (
+                (doc.get("features") or {}).get("close_advice")
+                if isinstance((doc.get("features") or {}).get("close_advice"), dict)
+                else {}
+            )
+            close_current = (
+                close_feat.get("enabled") is True
+                if "enabled" in close_feat
+                else close_root.get("enabled") is True
+            )
             current_enabled = {"bot": bot.get("enabled") is True,
                                "channel": notifications_enabled(doc), "holdings": holdings_included(doc),
-                               "close-advice": close.get("enabled") is not False}[feature]
+                               "close-advice": close_current}[feature]
             enabled = parse_enabled(ask(f"启用 {feature}（true/false）", str(current_enabled).lower()))
         credential = None
         extras: dict[str, Any] = {}

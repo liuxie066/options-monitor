@@ -175,7 +175,7 @@
     },
     "close_advice": {
       "policy_version": "v4",
-      "enabled": true,
+      "enabled": false,
       "quote_source": "auto",
       "max_items_per_account": 5
     },

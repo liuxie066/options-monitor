@@ -63,7 +63,6 @@ _CLI_SYMBOL_MODULES = {
     "src.interfaces.cli.plugin_ops": ('add_plugin_commands', 'handle_plugin_command',),
     "src.interfaces.cli.receipt_ops": ('add_receipt_commands', 'handle_receipt_command',),
     "src.interfaces.cli.report_ops": ('add_report_commands', 'handle_report_command',),
-    "src.interfaces.cli.group_query_bot_ops": ('add_group_query_bot_commands', 'handle_group_query_bot_command',),
     "src.interfaces.quality.cli": ('add_quality_commands', 'handle_quality_command',),
     "src.interfaces.cli.observability_ops": (
         "add_diagnostic_commands",
@@ -132,7 +131,6 @@ _HIDDEN_SPEC_LOADERS: dict[str, str] = {
     "multiplier-cache": "src.interfaces.cli.specs.ops_hidden:get_multiplier_cache_spec",
     "setup": "src.interfaces.cli.specs.ops_hidden:get_setup_spec",
     "plugins": "src.interfaces.cli.specs.ops_hidden:get_plugins_spec",
-    "group-query-bot": "src.interfaces.cli.specs.ops_hidden:get_group_query_bot_spec",
     "report": "src.interfaces.cli.specs.ops_hidden:get_report_spec",
     "analysis": "src.interfaces.cli.specs.ops_hidden:get_analysis_spec",
 }
@@ -178,7 +176,6 @@ _PARSE_ORDER_COMMANDS: tuple[str, ...] = (
     "option-performance",
     "portfolio",
     "plugins",
-    "group-query-bot",
     "daily-brief",
     "report",
     "analysis",
@@ -202,14 +199,6 @@ def _lazy_cli_symbol(name: str):
         return globals()[name]
     return __getattr__(name)
 
-
-# Services enter through -m; keep the independent group plugin out of scan imports.
-if __name__ == "__main__" and sys.argv[1:2] == ["group-query-bot"]:
-    from src.interfaces.cli.group_query_bot_ops import _run_group_query_bot_cli
-
-    group_exit = _run_group_query_bot_cli(sys.argv[1:])
-    if group_exit is not None:
-        raise SystemExit(group_exit)
 
 if __name__ == "__main__" and sys.argv[1:3] == ["run", "trade-intake"]:
     from src.interfaces.cli.trade_intake_ops import _run_trade_intake_cli
@@ -414,8 +403,6 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
     try:
         if args.command == "plugins":
             return _lazy_cli_symbol("handle_plugin_command")(args)
-        if args.command == "group-query-bot":
-            return _lazy_cli_symbol("handle_group_query_bot_command")(args)
         if args.command in {"healthcheck", "doctor", "support", "status", "runs", "logs"}:
             return _lazy_cli_symbol("handle_observability_command")(
                 args,
@@ -665,11 +652,6 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     stripped_argv = strip_leading_global_flags(actual_argv)
     if stripped_argv[:1] == ["tools"]:
         return _handle_retired_tools_command(ctx)
-    if stripped_argv[:1] == ["group-query-bot"]:
-        # This plugin uses only its explicit config; never discover OM account/env files.
-        with cli_invocation_scope(ctx):
-            with json_output_scope(enabled=ctx.json_mode):
-                return _main(actual_argv)
     with cli_invocation_scope(ctx):
         with json_output_scope(enabled=ctx.json_mode):
             # Validate the advice output contract before runtime discovery can fail.

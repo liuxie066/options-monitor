@@ -31,19 +31,26 @@ def _digest(files: dict[str, str]) -> str:
 
 
 def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
-    # All official development projects use this src layout. The inventory owns
-    # the names; the all-entry test makes a future layout change fail explicitly.
-    source = repo / "plugins" / item["source"] / "src" / item["module"]
-    row = {"id": plugin_id, "distribution": item["distribution"],
+    is_builtin = item.get("delivery") == "builtin"
+    source = (
+        repo / Path(*item["module"].split("."))
+        if is_builtin
+        else repo / "plugins" / item["source"] / "src" / item["module"]
+    )
+    row = {"id": plugin_id, "delivery": "builtin" if is_builtin else "external",
+           "distribution": item["distribution"],
            "source_path": str(source), "loaded_path": None, "version": None,
            "source_digest": None, "loaded_digest": None, "errors": []}
     errors = row["errors"]
     try:
         expected = expected_plugin_version(plugin_id, repo_root=repo)
         row["expected_version"] = expected
-        row["version"] = importlib.metadata.version(item["distribution"])
-        if row["version"] != expected:
-            errors.append(f"distribution version {row['version']!r} != {expected!r}")
+        if is_builtin:
+            row["version"] = expected
+        else:
+            row["version"] = importlib.metadata.version(item["distribution"])
+            if row["version"] != expected:
+                errors.append(f"distribution version {row['version']!r} != {expected!r}")
         spec = importlib.util.find_spec(item["module"])
         locations = list(spec.submodule_search_locations or ()) if spec else []
         if len(locations) != 1:
@@ -51,7 +58,10 @@ def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
         else:
             loaded = Path(locations[0]).resolve()
             row["loaded_path"] = str(loaded)
-            if loaded != source.resolve() and not loaded.is_relative_to(Path(sys.prefix).resolve()):
+            if is_builtin:
+                if loaded != source.resolve():
+                    errors.append("built-in package resolved outside this checkout")
+            elif loaded != source.resolve() and not loaded.is_relative_to(Path(sys.prefix).resolve()):
                 errors.append("package is outside selected Python prefix and this checkout")
             if not source.is_dir() or not loaded.is_dir():
                 errors.append("source or loaded package directory is missing")
@@ -73,7 +83,11 @@ def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
         errors.append(f"{type(exc).__name__}: {exc}")
     row["ok"] = not errors
     if errors:
-        row["remediation"] = "Reinstall this local plugin from the confirmed checkout into the selected Python environment."
+        row["remediation"] = (
+            "Verify this checkout's built-in module and PYTHONPATH."
+            if is_builtin
+            else "Reinstall this local plugin from the confirmed checkout into the selected Python environment."
+        )
     return row
 
 

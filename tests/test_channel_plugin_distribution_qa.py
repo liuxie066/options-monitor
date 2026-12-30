@@ -221,6 +221,8 @@ def qa(tmp_path, qa_python):
     for name in ('om', 'SKILL.md'):
         shutil.copy2(ROOT/name, root/name)
     for item in plugin_runtime.PLUGINS.values():
+        if not item.get("source"):
+            continue
         target = root/'plugins'/item['source']/'pyproject.toml'
         target.parent.mkdir(parents=True)
         shutil.copy2(ROOT/'plugins'/item['source']/'pyproject.toml', target)
