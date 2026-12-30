@@ -125,8 +125,6 @@ cases = [
     ["--config", config, "--port", "invalid"], ["--config", config, "--mode", "bad"],
     ["--config", config], ["--config", config, "--hel"],
     ["--config", config, "--mode", "apply", "--yes"],
-    ["attribution-migrate", "--config", config, "--effective-from-ms", "123", "--actor", "fixture",
-     "--manifest", "plan.json", "--backup-path", "backup", "--writers-stopped"],
     ["--config", config, "--account", "lx", "--recover-skipped", "--expected-recovery-hash", "hash",
      "--retry-failed", "--reconcile-state", "--compensate-receipts", "--compensation-reason", "fixture",
      "--expected-payload-hash", "payload", "--deal-id", "a", "--deal-id", "b", "--apply"],

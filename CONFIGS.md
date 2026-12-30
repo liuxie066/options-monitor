@@ -39,7 +39,7 @@ env-file 不是合并进生成快照的配置层；它在进程启动或工具�
 `combo_yield`（及旧别名 `yield_enhancement`）与 `trade_intake.combo_reconciliation` 已退役，
 不再由内置默认物化，也不再参与开仓扫描或事后自动/手动组合配对。
 YAML 编写层与运行时 JSON 校验层均已收紧为阶段 2 硬报错 `CONFIG_ERROR`（含此前过渡期宽容的 `combo_yield: false` / `{enabled: false}` 与 `trade_intake.combo_reconciliation` 全 `off`）。
-若历史或备份 `config.yaml` 仍含惰性关闭键，可使用 `om config migrate-switches`（先预览，再 `--apply --confirm`）一键清理后再构建。
+若历史或备份 `config.yaml` 仍含惰性关闭键，请直接从 `config.yaml` 显式移除后再构建。
 
 同实例根目录已有兼容 `config.bot.json` 时，YAML 配置事务把它与 `resolved/config.bot.json` 一并列入预览、发布和失败补偿；配置入口成功后逐一回读。保留原默认路径优先级及显式路径消费者，避免发布新快照后仍消费旧开关；没有旧文件时不新建兼容副本。
 

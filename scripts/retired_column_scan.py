@@ -60,7 +60,6 @@ RETIRED_COLUMNS: dict[str, tuple[str, ...]] = {
 #: probe's old-shape branch; the read-only lot-identity inventory still reads
 #: the old shape to diagnose it.
 EXEMPT_MODULES: tuple[str, ...] = (
-    "src/application/ledger/lot_identity_migration.py",
     "src/application/ledger/position_projection_migration.py",
 )
 

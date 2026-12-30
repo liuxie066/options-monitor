@@ -16,7 +16,7 @@ import pytest
 import src.application.trades.auto_intake as auto_intake
 
 from src.application.layered_config import build_layered_runtime_config_from_user_config
-from src.application.runtime_config_freshness import GENERATED_KEY, build_inline_generated_metadata
+from src.application.runtime_config_freshness import GENERATED_KEY
 
 
 BASE = Path(__file__).resolve().parents[1]
@@ -432,13 +432,6 @@ def _write_runtime_config(tmp_path: Path) -> Path:
     cfg, _meta = build_layered_runtime_config_from_user_config(
         repo_root=BASE,
         market="us",
-        user_config=user_config,
-        user_config_ref=str(user_path),
-    )
-    cfg[GENERATED_KEY] = build_inline_generated_metadata(
-        repo_root=BASE,
-        market="us",
-        system_config_path=BASE / "configs" / "system.json",
         user_config=user_config,
         user_config_ref=str(user_path),
     )
@@ -1180,13 +1173,6 @@ def test_auto_trade_intake_once_reports_multiple_account_sources(tmp_path: Path)
     cfg, _meta = build_layered_runtime_config_from_user_config(
         repo_root=BASE,
         market="us",
-        user_config=user_config,
-        user_config_ref=str(user_path),
-    )
-    cfg[GENERATED_KEY] = build_inline_generated_metadata(
-        repo_root=BASE,
-        market="us",
-        system_config_path=BASE / "configs" / "system.json",
         user_config=user_config,
         user_config_ref=str(user_path),
     )

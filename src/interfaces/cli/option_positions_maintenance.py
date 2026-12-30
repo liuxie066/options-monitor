@@ -56,22 +56,6 @@ def handle_pre_repo_migration(
         print(json.dumps(payload, ensure_ascii=False, indent=2))
         return 0
 
-    if args.cmd == "lot-identity-migration":
-        store = deps.resolve_ledger_store(
-            data_config_path,
-            runtime_root=deps._runtime_root_arg(args),
-        )
-        sqlite_path = store.sqlite_path
-        command = str(args.lot_identity_migration_cmd)
-        if command == "inventory":
-            payload = deps.build_lot_identity_migration_inventory(sqlite_path)
-        elif command == "verify":
-            payload = deps.verify_lot_identity_migration(sqlite_path)
-        else:  # pragma: no cover - argparse owns the command set
-            raise SystemExit(f"unsupported lot identity migration command: {command}")
-        print(json.dumps(payload, ensure_ascii=False, indent=2))
-        return 0
-
     if args.cmd == "projection-migration":
         store = deps.resolve_ledger_store(
             data_config_path,

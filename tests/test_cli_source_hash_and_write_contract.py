@@ -327,19 +327,6 @@ def test_category_a_symbols_accounts_config_bot_wheel_and_feature_guards(
         capsys=capsys,
     )
 
-    # config migrate-switches (preview -> missing sha -> stale sha -> apply)
-    _exercise_category_a_command(
-        root=root,
-        source=source,
-        base_argv=[
-            "config", "migrate-switches",
-            "--config-yaml", str(source),
-        ],
-        apply_flags=["--apply", "--confirm"],
-        pass_preview_sha=True,
-        capsys=capsys,
-    )
-
 
 def test_category_b_and_c_config_init_build_and_legacy_compat(
     tmp_path: Path,

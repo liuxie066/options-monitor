@@ -128,23 +128,6 @@ def handle_config_command(
     get_runtime_config_value_fn: Callable[..., dict[str, Any]] = get_runtime_config_value,
     set_yaml_symbol_config_fn: Callable[..., dict[str, Any]] = set_yaml_symbol_config,
 ) -> dict[str, Any]:
-    if args.config_command == "migrate-switches":
-        from src.application.config_switch_migration import migrate_yaml_switches
-        effective_root = getattr(args, "runtime_root", None) or explicit_runtime_root()
-        result = migrate_yaml_switches(repo_root=repo_base_fn(), config_path=args.config_yaml,
-                                    runtime_root=effective_root, apply=args.apply, confirm=args.confirm,
-                                    expected_source_sha256=args.expected_source_sha256,
-                                    expected_preview_sha256=args.expected_preview_sha256)
-        if is_json_mode():
-            result = ensure_write_contract_fields(
-                result,
-                before_summary={"source_sha256": (result.get("source_revision") or {}).get("before_sha256")},
-                after_summary={
-                    "source_sha256": (result.get("source_revision") or {}).get("after_sha256"),
-                    "change_count": len(result.get("changes") or []),
-                },
-            )
-        return result
     if args.config_command == "validate":
         source = _normalize_config_source(args, allowed=("runtime", "yaml"))
         if source == "yaml":

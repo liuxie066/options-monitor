@@ -80,7 +80,7 @@ printf '%s\n' "$ssh_rc" > response.exit
 | `option-performance` | `report` | 查询期权已终结收益（`terminated`）、期间净现金流（`cashflow`）、开仓批次绩效（`opening_cohort`，显式 v5 双时间窗口）或综合绩效（`evaluation`） |
 | `wheel` | `end` `branch` `intent` `linkage` `activation` | 管理 Wheel 生命周期与分支激活状态 |
 | `accounts` | `list` `add` `edit` `remove` | 查看或维护账户映射（写操作须预演与确认） |
-| `config` | `validate` `build` `build-bot` `init` `explain` `get` `symbol set` `holdings set` `migrate-switches` | 校验、构建、解释与受控更新配置 |
+| `config` | `validate` `build` `build-bot` `init` `explain` `get` `symbol set` `holdings set` | 校验、构建、解释与受控更新配置 |
 | `channel` / `holdings` | `configure` | 配置通知通道或全局 Holdings 可选补充来源 |
 | `quality` | `status` | 本地只读质量与数据完整性检查 |
 | `bot` | `timeline` `configure` `model add` `model use` | 查看操作时间线，或配置内置 Bot 与模型 |

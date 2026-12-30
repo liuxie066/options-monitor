@@ -643,11 +643,7 @@ def test_cross_version_sqlite_schema_cookie_11_groups_3_settlements_and_retired_
         assert all(row.get("terminated_option_net_income") is not None for row in combo_rows)
         assert all(row.get("status") == "observed" for row in combo_rows)
 
-    class _WrappedRepo:
-        def __init__(self, primary_repo: Any) -> None:
-            self.primary_repo = primary_repo
-
-    inferences = list_combo_pair_inferences(repo=_WrappedRepo(reopened), account="lx")
+    inferences = list_combo_pair_inferences(repo=reopened, account="lx")
     assert len(inferences) == 1 and inferences[0]["status"] == "expired_unresolved"
 
     # 3. Verify 3 independent settlement paths (close / expire / exercise) on the open 9992.HK 2026-12-30 Long Call.

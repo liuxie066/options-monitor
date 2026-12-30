@@ -356,7 +356,7 @@ def _validate_wheel_config(raw, path: str, market_accounts: list[str], market: s
     if not isinstance(raw, dict):
         die(f'{path} must be an object')
     if 'enabled' in raw:
-        die(f'{path}.enabled is retired; run om config migrate-switches, then use om wheel activation')
+        die(f'{path}.enabled is retired; remove it explicitly from config.yaml, then use om wheel activation')
     _reject_unknown_keys(raw, WHEEL_ALLOWED_FIELDS, path)
     accounts = raw.get('accounts', [])
     if not isinstance(accounts, list):
@@ -506,7 +506,7 @@ def _validate_inbound_config(cfg: dict) -> None:
 
 def _validate_bot_config(cfg: dict) -> None:
     if 'assistant' in cfg:
-        die('assistant is retired; run om config migrate-switches')
+        die('assistant is retired; remove it explicitly from config.yaml')
     bot = cfg.get('bot')
     if bot is None:
         bot = {}
@@ -761,7 +761,7 @@ def _validate_optional_dte_window(cfg: dict, path: str):
 
 def _reject_retired_combo_yield(path: str) -> None:
     die(
-        f"{path} has been retired; remove combo_yield or run om config migrate-switches"
+        f"{path} has been retired; remove combo_yield explicitly from config.yaml"
     )
 
 
@@ -1146,7 +1146,7 @@ def _validate_daily_brief_notifications_config(daily_brief: Any) -> None:
     if not isinstance(daily_brief, dict):
         die('notifications.daily_brief must be an object')
     if 'enabled' in daily_brief:
-        die('notifications.daily_brief.enabled is retired; run om config migrate-switches')
+        die('notifications.daily_brief.enabled is retired; remove it explicitly from config.yaml')
     unknown_daily_brief_keys = sorted(
         str(key)
         for key in daily_brief
@@ -1190,7 +1190,7 @@ def _validate_daily_brief_notifications_config(daily_brief: Any) -> None:
                 '0 removes only that section quota), '
                 'plus notifications.daily_brief.max_total_items (default 40, range 1..40). '
                 'Legacy values are not copied to the new keys; '
-                'run om config migrate-switches to remove them explicitly. '
+                'remove them explicitly from config.yaml. '
                 'close_advice.max_items_per_account remains valid for standalone Close Advice only. '
                 'See docs/NOTIFICATION_BRIEF_SELECTION.md'
             )
@@ -1443,7 +1443,7 @@ def _validate_trade_intake_and_option_positions(cfg: dict) -> None:
         if 'combo_reconciliation' in trade_intake:
             die(
                 "trade_intake.combo_reconciliation has been retired; "
-                "run om config migrate-switches"
+                "remove it explicitly from config.yaml"
             )
         try:
             resolve_trade_intake_config(cfg)

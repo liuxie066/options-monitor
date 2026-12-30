@@ -1041,7 +1041,6 @@ def test_execution_inbox_path_is_ledger_owned_and_protocol_repos_keep_requested_
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     expected = tmp_path / "ledger.sqlite3.trade_intake_inbox.sqlite3"
     assert resolve_execution_inbox_path(repo, tmp_path / "a" / "inbox.sqlite3") == expected
-    assert resolve_execution_inbox_path(SimpleNamespace(primary_repo=repo), tmp_path / "b" / "inbox.sqlite3") == expected
     other_repo = SQLiteOptionPositionsRepository(tmp_path / "other.sqlite3")
     assert resolve_execution_inbox_path(other_repo, tmp_path / "a" / "inbox.sqlite3") == tmp_path / "other.sqlite3.trade_intake_inbox.sqlite3"
     requested = tmp_path / "protocol.sqlite3"

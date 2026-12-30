@@ -37,12 +37,6 @@ def test_every_exempt_module_still_names_retired_columns(tree_scan) -> None:
     src = tree_scan["src"]
     named = {h["module"] for h in src["exempt_hits"] + src["exempt_dynamic"]}
     assert set(EXEMPT_MODULES) <= named
-    assert any(
-        h["module"] == "src/application/ledger/lot_identity_migration.py"
-        and h["kind"] == "read"
-        and h["columns"] == ["record_id"]
-        for h in src["exempt_hits"]
-    )
 
 
 def test_a_planted_statement_naming_a_retired_column_is_flagged(tmp_path) -> None:
@@ -110,5 +104,4 @@ def test_runtime_sql_no_longer_names_retired_columns(tree_scan) -> None:
         ("src/application/ledger/repository_projection_schema.py", "sha256:471fd62ac2cbdaf6"),
         ("src/application/ledger/repository_projection_schema.py", "sha256:d899e724f091dcce"),
         ("src/application/ledger/repository_projection_schema.py", "sha256:e65279505d598965"),
-        ("src/application/ledger/trade_attribution_migration.py", "sha256:2aa2f9d38a6a4493"),
     }

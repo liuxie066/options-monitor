@@ -677,10 +677,12 @@ def test_finding02_leading_and_trailing_runtime_root_and_env_file_isolation(
 
     host_before = _snapshot(host_root)
 
-    # 1. `config migrate-switches`: leading vs trailing --runtime-root both target R, not C or host_root.
+    # 1. `config holdings set`: leading vs trailing --runtime-root both target R, not C or host_root.
+    rt_hold = tmp_path / "R_holdings"
+    rt_hold.mkdir()
     for argv, target_rt in (
-        (["--runtime-root", str(rt_leading), "config", "migrate-switches", "--config-yaml", str(source), "--json"], rt_leading),
-        (["config", "migrate-switches", "--config-yaml", str(source), "--runtime-root", str(rt_trailing), "--json"], rt_trailing),
+        (["--runtime-root", str(rt_leading), "config", "holdings", "set", "--config-yaml", str(source), "--enabled", "false", "--json"], rt_leading),
+        (["config", "holdings", "set", "--config-yaml", str(source), "--enabled", "false", "--runtime-root", str(rt_trailing), "--json"], rt_trailing),
     ):
         rc_p = cli_main.main(argv)
         assert rc_p == 0
@@ -698,9 +700,7 @@ def test_finding02_leading_and_trailing_runtime_root_and_env_file_isolation(
     assert (cfg_dir / "config.us.json").read_bytes() == cfg_us_before
     assert _snapshot(host_root) == host_before
 
-    # 2. `config holdings set`: leading --runtime-root targets rt_leading, never C or host_root.
-    rt_hold = tmp_path / "R_holdings"
-    rt_hold.mkdir()
+    # 2. `config holdings set`: leading --runtime-root targets rt_hold, never C or host_root.
     rc_hp = cli_main.main(["--runtime-root", str(rt_hold), "config", "holdings", "set", "--config-yaml", str(source), "--enabled", "false", "--json"])
     assert rc_hp == 0
     hp = json.loads(capsys.readouterr().out)

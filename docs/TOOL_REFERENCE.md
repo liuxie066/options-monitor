@@ -72,7 +72,7 @@
 ### 诊断、状态与运行
 
 - `./om healthcheck` / `./om doctor`
-- `./om config validate|build|build-bot|init|explain|get|symbol set|holdings set|migrate-switches`
+- `./om config validate|build|build-bot|init|explain|get|symbol set|holdings set`
 - `./om status`
 - `./om scheduler status|tasks`
 - `./om runs` / `./om logs`
@@ -545,13 +545,8 @@ Wheel Call 候选同时附带基于账本剩余成本与退出费用计算的成
 重复确认沿用既有幂等回读。不会延长旧提案期限或自动重新激活。
 人工操作见 [Inbound Control](INBOUND_CONTROL.md#已入账成交的策略归属)。
 
-归属规则只有一套当前写入路径。人类 CLI `om trade-intake attribution-migrate` 负责按物理来源和账户切换到 v2；
-`--effective-from-ms` 指定未来的成交时间切换点，默认只预览。预览列出旧 v1 启用时间 T0、v2 切换时间 T2、来源和成交数量。
-写入前须停流并排空 writer，提供 `--writers-stopped`、同一来源的完整预览 manifest、新备份目标与 `--apply --confirm`。
-迁移只追加 v2 生效记录，不改旧行。T0 至 T2 之间及未切换来源的未归属成交，在所需证据完整时仍可人工确认；仅成交时间不早于 T2 的成交可自动归属。
-已启用 v2 的来源不能重复迁移，也不能回填过去的启用时间。历史候选证据缺失时先恢复权威证据，
-否则需要另行设计并授权历史修复；本入口不能通过改启用时间或直接确认单腿绕过证据门。
-部署与生产迁移各需单独授权；简报和成交回执持续显示待人工确认，不把缺失证据或账户总额变化当作归属证明。
+归属规则只有一套当前写入路径（v2 生效记录已按账户与市场收敛；已启用 v2 的来源按成交时间自动归属，
+历史未归属或冲突记录须在证据完整时人工确认，不把缺失证据或账户总额变化当作归属证明）。
 
 ## 出金人工订正
 

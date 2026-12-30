@@ -52,7 +52,7 @@ class BotSettings:
     @classmethod
     def from_runtime_config(cls, cfg: dict[str, Any]) -> "BotSettings":
         if "assistant" in cfg:
-            raise ValueError("assistant is retired; run om config migrate-switches")
+            raise ValueError("assistant is retired; remove it explicitly from config.yaml")
         bot_cfg = _dict(cfg.get("bot"))
         if "copilot" in bot_cfg:
             raise ValueError("assistant.copilot is retired; run ./om bot migrate --dry-run")

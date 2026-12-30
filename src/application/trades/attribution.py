@@ -24,7 +24,6 @@ from src.application.ledger.api import (
     open_wheel_activation_repository,
     resolve_ledger_store, resolve_position_data_config_path,
     ledger_store_write_guard,
-    preview_trade_attribution_migration, apply_trade_attribution_migration,
     read_trade_attribution_snapshot, open_trade_attribution_snapshot_reader, trade_attribution_facts_from_events,
     ATTRIBUTION_POLICY_VERSION,
     record_trade_attribution_conflicts, ordinary_attribution_window, ordinary_attribution_observation_complete,
@@ -1205,50 +1204,6 @@ def trade_attribution_read(payload: dict[str, Any]) -> tuple[dict[str, Any], lis
             "evidence_scope": "canonical_ledger_and_local_candidates", "evidence_complete": all(row["evidence_complete"] for row in page),
             "capacity_observed": bool(context and context["capacity_observation"].get("portfolio")),
             "prepare_confirmation": prepare_confirmation}, [], {}
-
-
-def run_attribution_admin(args: Any, *, config: dict[str, Any], config_path: Path,
-                          runtime_root: Path) -> dict[str, Any]:
-    if any(getattr(args, key, None) for key in (
-        "mode", "once", "deal_json", "execution_file", "inbox_id", "retry_failed", "reconcile_state",
-        "compensate_receipts", "deal_id", "host", "port", "state_path", "audit_path", "status_path")):
-        raise ValueError("attribution administration cannot be combined with listener/replay options")
-    if args.dry_run and (args.apply or args.confirm or args.yes):
-        raise ValueError("dry-run cannot be combined with write flags")
-    control = write_control(apply=args.apply, confirm=args.confirm, yes=args.yes, high_risk=True)
-    if control["confirmation_required"]:
-        raise ValueError("attribution administration requires --apply with --confirm or --yes")
-    data_config = resolve_position_data_config_path(base=repo_base(), cfg=config, config_path=config_path,
-                                                   data_config=args.data_config)
-    store = resolve_ledger_store(data_config, config_path=config_path, runtime_root=runtime_root)
-    if args.apply:
-        guard = ledger_store_write_guard(data_config, config_path=config_path, runtime_root=runtime_root)
-        if not guard.get("ok"):
-            raise ValueError("ledger write scope guard failed: " + str(guard.get("errors")))
-    if args.action == "attribution-migrate":
-        account = str(args.account or "").strip().lower()
-        physical = resolve_futu_account_ids(config, account=account) if account in config.get("accounts", []) else []
-        settings = infer_futu_portfolio_settings(config, account=account) if physical else {}
-        if len(physical) != 1:
-            raise ValueError("attribution migration requires one configured account and physical source")
-        scope = {"broker": "futu", "physical_account_id": physical[0], "account": account,
-                 "environment": str(settings.get("trd_env") or "").upper(),
-                 "market": runtime_config_market(config).lower()}
-        if not args.apply:
-            if args.effective_from_ms is None:
-                raise ValueError("attribution migration preview requires --effective-from-ms")
-            return preview_trade_attribution_migration(store.sqlite_path, scope=scope,
-                effective_from_ms=args.effective_from_ms)
-        if not args.manifest or not args.backup_path:
-            raise ValueError("migration apply requires --manifest and --backup-path")
-        manifest = json.loads(Path(args.manifest).read_text(encoding="utf-8"))
-        if isinstance(manifest, dict) and manifest.get("ok") is True and "result" in manifest:
-            manifest = manifest["result"]
-        if not isinstance(manifest, dict) or manifest.get("cutover_scope") != scope:
-            raise ValueError("migration manifest source differs from current configuration")
-        return apply_trade_attribution_migration(store.sqlite_path, manifest=manifest,
-            backup_path=args.backup_path, writers_stopped=args.writers_stopped)
-    raise ValueError("unknown attribution administration action")
 
 
 def confirm_wheel_call_linkage(repo: Any, *, account: str, call_lot_id: str, lot_id: str,
