@@ -5,7 +5,6 @@ import json
 
 import pytest
 
-from src.application.candidate_evidence_history import _validate_historical_source_status_bytes
 from src.application.candidate_snapshot_manifest import (
     CandidateSnapshotManifestError,
     _validate_source_status_bytes,
@@ -22,11 +21,9 @@ PAYLOAD = {
 }
 
 
-@pytest.fixture(params=["current", "historical-wheel"])
-def validator(request):
-    if request.param == "current":
-        return _validate_source_status_bytes, "candidate source status"
-    return _validate_historical_source_status_bytes, "historical candidate Wheel source status"
+@pytest.fixture
+def validator():
+    return _validate_source_status_bytes, "candidate source status"
 
 
 def _row(encoded: bytes, digest: str = CONTENT_DIGEST) -> dict:

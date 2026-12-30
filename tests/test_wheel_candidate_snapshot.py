@@ -10,7 +10,6 @@ import pytest
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from src.application.wheel.candidate_snapshot import (
     WHEEL_CANDIDATE_SNAPSHOT_FILE_V1,
-    WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1,
     WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V2,
     WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V3,
     WheelCandidateSnapshotError,
@@ -275,7 +274,7 @@ def test_wheel_candidate_snapshot_loader_adapts_legacy_file_location(
         batches=[_batch(final=False)],
     )
     legacy = dict(payload)
-    legacy["schema_version"] = WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1
+    legacy["schema_version"] = "wheel_candidate_snapshot.v1"
     legacy["scope_results"] = [
         {key: value for key, value in row.items() if key != "direction"}
         for row in legacy["scope_results"]

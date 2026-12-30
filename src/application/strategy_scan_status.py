@@ -464,81 +464,6 @@ def validate_strategy_scan_status_index(
         raise StrategyScanStatusError("current strategy status counts mismatch")
 
 
-def load_strategy_scan_status_index_v2(
-    path: Path,
-    *,
-    expected_run_id: str | None = None,
-    expected_account: str | None = None,
-    expected_account_config_sha256: str | None = None,
-) -> dict[str, Any]:
-    target = Path(path)
-    if not target.is_file() or target.is_symlink():
-        raise StrategyScanStatusError("strategy status v2 index is unavailable")
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise StrategyScanStatusError("strategy status v2 index is unreadable") from exc
-    if not isinstance(payload, dict):
-        raise StrategyScanStatusError("strategy status v2 index is invalid")
-    validate_strategy_scan_status_index_v2(
-        payload,
-        expected_run_id=expected_run_id,
-        expected_account=expected_account,
-        expected_account_config_sha256=expected_account_config_sha256,
-    )
-    return payload
-
-
-def load_strategy_scan_status_index_v3(
-    path: Path,
-    *,
-    expected_run_id: str | None = None,
-    expected_account: str | None = None,
-    expected_account_config_sha256: str | None = None,
-) -> dict[str, Any]:
-    target = Path(path)
-    if not target.is_file() or target.is_symlink():
-        raise StrategyScanStatusError("strategy status v3 index is unavailable")
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise StrategyScanStatusError("strategy status v3 index is unreadable") from exc
-    if not isinstance(payload, dict):
-        raise StrategyScanStatusError("strategy status v3 index is invalid")
-    validate_strategy_scan_status_index_v3(
-        payload,
-        expected_run_id=expected_run_id,
-        expected_account=expected_account,
-        expected_account_config_sha256=expected_account_config_sha256,
-    )
-    return payload
-
-
-def load_strategy_scan_status_index_v4(
-    path: Path,
-    *,
-    expected_run_id: str | None = None,
-    expected_account: str | None = None,
-    expected_account_config_sha256: str | None = None,
-) -> dict[str, Any]:
-    target = Path(path)
-    if not target.is_file() or target.is_symlink():
-        raise StrategyScanStatusError("strategy status v4 index is unavailable")
-    try:
-        payload = json.loads(target.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
-        raise StrategyScanStatusError("strategy status v4 index is unreadable") from exc
-    if not isinstance(payload, dict):
-        raise StrategyScanStatusError("strategy status v4 index is invalid")
-    validate_strategy_scan_status_index_v4(
-        payload,
-        expected_run_id=expected_run_id,
-        expected_account=expected_account,
-        expected_account_config_sha256=expected_account_config_sha256,
-    )
-    return payload
-
-
 def validate_strategy_scan_status_index_v3(
     payload: Mapping[str, Any],
     *,
@@ -573,7 +498,7 @@ def validate_strategy_scan_status_index_v3(
     }
     formal["schema_version"] = STRATEGY_SCAN_STATUS_INDEX_V2_SCHEMA
     formal["content_sha256"] = sha256_bytes(_canonical_index_content(formal))
-    validate_strategy_scan_status_index_v2(
+    _validate_strategy_scan_status_index_v2(
         formal,
         expected_run_id=expected_run_id,
         expected_account=expected_account,
@@ -581,7 +506,7 @@ def validate_strategy_scan_status_index_v3(
     )
 
 
-def validate_strategy_scan_status_index_v2(
+def _validate_strategy_scan_status_index_v2(
     payload: Mapping[str, Any],
     *,
     expected_run_id: str | None = None,
@@ -665,117 +590,6 @@ def validate_strategy_scan_status_index_v2(
     }
     if item.get("counts") != expected_counts:
         raise StrategyScanStatusError("strategy status v2 counts mismatch")
-
-
-def validate_strategy_scan_status_index_v4(
-    payload: Mapping[str, Any],
-    *,
-    expected_run_id: str | None = None,
-    expected_account: str | None = None,
-    expected_account_config_sha256: str | None = None,
-) -> None:
-    item = dict(payload or {})
-    if item.get("schema_version") != STRATEGY_SCAN_STATUS_INDEX_V4_SCHEMA:
-        raise StrategyScanStatusError("strategy status v4 index schema mismatch")
-    run_id = _required(item.get("run_id"), "run_id")
-    account = _required(item.get("account"), "account").lower()
-    config_hash = _sha256(item.get("account_config_sha256"), "account_config_sha256")
-    if expected_run_id is not None and run_id != expected_run_id:
-        raise StrategyScanStatusError("strategy status v4 index run mismatch")
-    if expected_account is not None and account != expected_account.lower():
-        raise StrategyScanStatusError("strategy status v4 index account mismatch")
-    if expected_account_config_sha256 is not None and config_hash != _sha256(
-        expected_account_config_sha256,
-        "expected account_config_sha256",
-    ):
-        raise StrategyScanStatusError("strategy status v4 index config mismatch")
-    content_hash = _sha256(item.get("content_sha256"), "content_sha256")
-    content = {key: value for key, value in item.items() if key != "content_sha256"}
-    if sha256_bytes(_canonical_index_content(content)) != content_hash:
-        raise StrategyScanStatusError("strategy status v4 index content hash mismatch")
-    rows = item.get("items")
-    if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
-        raise StrategyScanStatusError("strategy status v4 index items are invalid")
-    if int(item.get("expected_count", -1)) != len(rows):
-        raise StrategyScanStatusError("strategy status v4 index count mismatch")
-    seen: set[tuple[str, str, str | None]] = set()
-    for raw in rows:
-        row = dict(raw)
-        if "artifacts" in row:
-            raise StrategyScanStatusError(
-                "strategy status v4 item references compatibility artifacts"
-            )
-        if row.get("run_id") != run_id or str(row.get("account") or "").lower() != account:
-            raise StrategyScanStatusError("strategy status v4 item identity mismatch")
-        if _sha256(
-            row.get("account_config_sha256"),
-            "scope account_config_sha256",
-        ) != config_hash:
-            raise StrategyScanStatusError("strategy status v4 item config mismatch")
-        symbol = _required(row.get("symbol"), "symbol").upper()
-        family = _required(row.get("strategy_family"), "strategy_family").lower()
-        owner = _required(row.get("candidate_owner"), "candidate_owner").lower()
-        mode = _required(row.get("strategy_mode"), "strategy_mode").lower()
-        expected_owner, expected_mode = _family_owner_mode(family, owner=owner)
-        if owner != expected_owner or mode != expected_mode:
-            raise StrategyScanStatusError("strategy status v4 item owner/mode mismatch")
-        direction = str(row.get("direction") or "").strip().lower() or None
-        if family == "wheel":
-            if direction not in _WHEEL_DIRECTIONS:
-                raise StrategyScanStatusError("Wheel v4 strategy scope requires direction")
-            expected_source_schema = STRATEGY_SCAN_STATUS_V2_SCHEMA
-            expected_source_name = f"{symbol.lower()}_wheel_{direction}_scan_status.v2.json"
-            _sha256(
-                row.get("source_status_content_sha256"),
-                "source_status_content_sha256",
-            )
-        else:
-            if direction is not None:
-                raise StrategyScanStatusError("non-Wheel v4 strategy scope has direction")
-            expected_source_schema = STRATEGY_SCAN_STATUS_V1_SCHEMA
-            expected_source_name = f"{symbol.lower()}_{family}_scan_status.json"
-            if "source_status_content_sha256" in row:
-                raise StrategyScanStatusError(
-                    "legacy strategy status cannot claim a content hash"
-                )
-        if row.get("source_status_schema") != expected_source_schema:
-            raise StrategyScanStatusError("strategy status v4 source schema mismatch")
-        source_path = Path(_required(row.get("source_status_path"), "source_status_path"))
-        if (
-            source_path.is_absolute()
-            or source_path.parts != (expected_source_name,)
-            or source_path.suffix != ".json"
-        ):
-            raise StrategyScanStatusError("strategy status v4 source path mismatch")
-        _sha256(row.get("source_status_sha256"), "source_status_sha256")
-        if row.get("status") not in _TERMINAL:
-            raise StrategyScanStatusError("strategy status v4 item is not terminal")
-        if row.get("status") == "completed":
-            candidate_count = row.get("candidate_count")
-            if (
-                not isinstance(candidate_count, int)
-                or isinstance(candidate_count, bool)
-                or candidate_count < 0
-            ):
-                raise StrategyScanStatusError(
-                    "completed v4 status requires a non-negative integer candidate_count"
-                )
-        elif not str(row.get("reason") or "").strip():
-            raise StrategyScanStatusError("non-completed v4 status requires reason")
-        snapshot_id = str(row.get("snapshot_id") or "").strip()
-        receipt_relpath = str(row.get("receipt_relpath") or "").strip()
-        if bool(snapshot_id) != bool(receipt_relpath):
-            raise StrategyScanStatusError("strategy status v4 quote binding is incomplete")
-        key = (symbol, family, direction if family == "wheel" else None)
-        if key in seen:
-            raise StrategyScanStatusError("strategy status v4 scope is duplicated")
-        seen.add(key)
-    expected_counts = {
-        status: sum(1 for row in rows if row.get("status") == status)
-        for status in ("completed", "unavailable", "failed", "not_applicable")
-    }
-    if item.get("counts") != expected_counts:
-        raise StrategyScanStatusError("strategy status v4 counts mismatch")
 
 
 def _canonical_index_content(payload: Mapping[str, Any]) -> bytes:
@@ -1033,14 +847,9 @@ __all__ = [
     "STRATEGY_SCAN_STATUS_V3_SCHEMA",
     "StrategyScanStatusError",
     "load_strategy_scan_status_index",
-    "load_strategy_scan_status_index_v2",
-    "load_strategy_scan_status_index_v3",
-    "load_strategy_scan_status_index_v4",
     "publish_strategy_scan_status",
     "publish_strategy_scan_status_index",
     "strategy_status_path",
     "validate_strategy_scan_status_index",
-    "validate_strategy_scan_status_index_v2",
     "validate_strategy_scan_status_index_v3",
-    "validate_strategy_scan_status_index_v4",
 ]
