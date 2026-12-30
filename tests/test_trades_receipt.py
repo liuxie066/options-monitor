@@ -129,18 +129,22 @@ def test_lifecycle_batch_digest_is_deterministic_and_top_twelve_only() -> None:
         for index in range(24)
     ]
 
-    forward = build_trade_lifecycle_notification_batch_message(
-        _lifecycle_batch_payload(members)
-    )
+    batch = _lifecycle_batch_payload(members)
+    forward = build_trade_lifecycle_notification_batch_message(batch)
     reverse = build_trade_lifecycle_notification_batch_message(
         _lifecycle_batch_payload(list(reversed(members)))
     )
 
     assert forward == reverse
-    assert "范围｜24 条意图 · 24 个案件" in forward
-    assert "另有 12 个案件未展开" in forward
-    assert forward.count("`case-") == 12
+    assert forward.startswith("**OM · LX / SY｜平仓回执**\n\n⚠️ 24 笔期权平仓待复核\n\n")
+    assert "另有 12 笔未展开" in forward
+    assert sum(1 for line in forward.splitlines() if line.startswith("- ")) == 12
+    assert "case-" not in forward
+    assert batch["batch_id"] not in forward
+    assert "范围｜" not in forward
+    assert "批次｜" not in forward
     assert "wechat:ops" not in forward
+    assert_mobile_flat_markdown(forward, require_title=False)
 
 
 def test_lifecycle_batch_digest_collapses_case_to_latest_revision() -> None:
@@ -159,14 +163,932 @@ def test_lifecycle_batch_digest_collapses_case_to_latest_revision() -> None:
     )
     another = _lifecycle_batch_member(3, symbol="OTHER")
 
-    message = build_trade_lifecycle_notification_batch_message(
-        _lifecycle_batch_payload([older, another, newer])
+    batch = _lifecycle_batch_payload([older, another, newer])
+    message = build_trade_lifecycle_notification_batch_message(batch)
+
+    assert message.startswith(
+        "**OM · LX｜平仓回执**\n\n⚠️ 2 笔期权平仓更新：证据冲突 1 · 待复核 1\n\n"
+    )
+    assert "NEW" in message
+    assert "⚠️ 证据冲突" in message
+    assert "⚠️ 原因待复核" in message
+    assert "OLD" not in message
+    assert "case-shared" not in message
+    assert batch["batch_id"] not in message
+    assert not any(ch in message for ch in "（）()")
+    assert message.index("NEW") < message.index("OTHER")
+    assert_mobile_flat_markdown(message, require_title=False)
+
+
+
+def test_lifecycle_batch_option_leg_closed_hk_example_format() -> None:
+    meituan = _lifecycle_batch_member(
+        1,
+        case_id="case-hk-meituan-long-id-0001",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    meituan["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        reason_codes=["waiting_settlement_evidence"],
+    )
+    popmart = _lifecycle_batch_member(
+        2,
+        case_id="case-hk-popmart-long-id-0002",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    popmart["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        reason_codes=["waiting_settlement_evidence"],
     )
 
-    assert "范围｜3 条意图 · 2 个案件" in message
-    assert "NEW" in message
-    assert "OLD" not in message
-    assert message.index("NEW") < message.index("OTHER")
+    batch = _lifecycle_batch_payload([popmart, meituan])
+    message = build_trade_lifecycle_notification_batch_message(batch)
+
+    assert message == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 2 笔期权已平仓，批次处理中",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call",
+        )
+    )
+    assert batch["batch_id"] not in message
+    assert "case-hk-" not in message
+    assert "waiting_settlement_evidence" not in message
+    assert "✅" not in message
+    assert_mobile_flat_markdown(message, require_title=False)
+
+
+
+def test_lifecycle_batch_reuses_symbol_name_code_and_currency_sources_without_mislabeling() -> None:
+    members = []
+    specs = (
+        ("NVDA", "US", None, "2026-12-30", 120.0, "put", None),
+        ("TSLA", "US", None, "2026-12-30", 250.5, "call", None),
+        ("9988.HK", "HK", None, "2026-12-30", 100.0, "call", None),
+        ("CUSTOM_SYM", None, None, "2026-12-30", 50.0, "put", None),
+        ("SH.600519", "CN", "CNY", "2026-12-30", 1500.0, "call", "贵州茅台"),
+        ("UNLISTED", "HK", None, "2026-12-30", 42.5, "put", None),
+    )
+    for index, (symbol, market, currency, expiry, strike, opt_type, name) in enumerate(specs, start=1):
+        member = _lifecycle_batch_member(
+            index,
+            case_id=f"case-ccy-{index}",
+            transition_type="option_leg_closed",
+            account="lx",
+            symbol=symbol,
+        )
+        member["payload"].update(
+            expiration_ymd=expiry,
+            strike=strike,
+            option_type=opt_type,
+        )
+        if market is not None:
+            member["payload"]["market"] = market
+        if currency is not None:
+            member["payload"]["currency"] = currency
+        if name is not None:
+            member["payload"]["symbol_name"] = name
+        members.append(member)
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload(members)
+    )
+
+    assert "⏳ 6 笔期权已平仓，批次处理中" in message
+    assert "- 英伟达 NVDA｜12-30 $120 Put" in message
+    assert "- TSLA｜12-30 $250.5 Call" in message
+    assert "- 9988.HK｜12-30 HK$100 Call" in message
+    assert "- CUSTOM_SYM｜12-30 50 Put" in message
+    assert "- CUSTOM_SYM｜12-30 $50" not in message
+    assert "- 贵州茅台 SH.600519｜12-30 ¥1500 Call" in message
+    assert "- UNLISTED｜12-30 HK$42.5 Put" in message
+
+
+def test_lifecycle_batch_preserves_mixed_abnormal_and_confirmed_item_differences() -> None:
+    # 1. Mixed resolution_confirmed + option_leg_closed must never claim all finalized.
+    confirmed = _lifecycle_batch_member(
+        1,
+        case_id="case-confirmed-1",
+        transition_type="resolution_confirmed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    confirmed["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        close_reason="assignment",
+    )
+    leg_closed = _lifecycle_batch_member(
+        2,
+        case_id="case-leg-closed-2",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    leg_closed["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+    )
+    mixed_msg = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([confirmed, leg_closed])
+    )
+    assert mixed_msg == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 2 笔期权平仓更新：结果已确认 1 · 期权腿已平仓 1",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜✅ 结果已确认：被指派",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜⏳ 期权腿已平仓",
+        )
+    )
+    assert not any(ch in mixed_msg for ch in "（）()")
+
+    # 2. Homogeneous conflict translates known reasons without leaking internal codes or parentheses.
+    conflict_a = _lifecycle_batch_member(
+        3,
+        case_id="case-conflict-a",
+        transition_type="conflict",
+        account="lx",
+        symbol="3690.HK",
+    )
+    conflict_a["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        reason_codes=["late_settlement_conflicts_with_expire_close"],
+    )
+    conflict_b = _lifecycle_batch_member(
+        4,
+        case_id="case-conflict-b",
+        transition_type="conflict",
+        account="lx",
+        symbol="9992.HK",
+    )
+    conflict_b["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        reason_codes=["multiple_stock_settlement_candidates"],
+    )
+    conflict_msg = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([conflict_a, conflict_b])
+    )
+    assert conflict_msg == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⚠️ 2 笔期权平仓证据冲突",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜已按到期作废落账，但收到延迟正股交割",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜存在多笔候选正股交割",
+        )
+    )
+    assert "case-conflict-" not in conflict_msg
+    assert "late_settlement_conflicts_with_expire_close" not in conflict_msg
+    assert "multiple_stock_settlement_candidates" not in conflict_msg
+    assert not any(ch in conflict_msg for ch in "（）()")
+
+    # 3. Homogeneous resolution_confirmed preserves per-item close_reason differences.
+    confirmed_trade = _lifecycle_batch_member(
+        5,
+        case_id="case-confirmed-trade",
+        transition_type="resolution_confirmed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    confirmed_trade["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        close_reason="trade_close",
+    )
+    confirmed_msg = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([confirmed, confirmed_trade])
+    )
+    assert confirmed_msg == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "✅ 2 笔期权平仓结果已确认",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜被指派",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜主动交易平仓",
+        )
+    )
+
+
+def test_lifecycle_batch_distinguishes_partially_resolved_from_plain_option_leg_closed() -> None:
+    partial = _lifecycle_batch_member(
+        1,
+        case_id="case-partial-1",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    partial["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        close_reason="assignment",
+        terminal_event_ids=["ev-assign-1"],
+        allocations=[
+            {
+                "allocation_id": "alloc-1",
+                "target_lot_id": "lot-1",
+                "contracts": 1,
+                "terminal_event_id": "ev-assign-1",
+            }
+        ],
+    )
+    awaiting = _lifecycle_batch_member(
+        2,
+        case_id="case-awaiting-2",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    awaiting["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        reason_codes=["awaiting_settlement_evidence"],
+    )
+
+    mixed = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([awaiting, partial])
+    )
+    assert mixed == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 2 笔期权平仓更新：部分处理中 1 · 期权腿已平仓 1",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜⏳ 部分处理中：被指派 1 张，余量待确认",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜⏳ 期权腿已平仓",
+        )
+    )
+    assert not any(ch in mixed for ch in "（）()")
+    assert "2 笔期权已平仓，批次处理中" not in mixed
+    assert "case-partial-1" not in mixed
+    assert "case-awaiting-2" not in mixed
+
+    partial_two = _lifecycle_batch_member(
+        3,
+        case_id="case-partial-2",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    partial_two["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        close_reason="trade_close",
+        terminal_event_ids=["ev-close-2"],
+        allocations=[{"contracts": 2, "target_lot_id": "lot-2", "terminal_event_id": "ev-close-2"}],
+    )
+    both_partial = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([partial, partial_two])
+    )
+    assert both_partial == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 2 笔期权平仓部分处理中",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜被指派 1 张，余量待确认",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜主动交易平仓 2 张，余量待确认",
+        )
+    )
+    assert not any(ch in both_partial for ch in "（）()")
+
+
+def test_lifecycle_batch_hides_internal_reason_codes_and_parentheses_in_mixed_abnormal_cases() -> None:
+    conflict = _lifecycle_batch_member(
+        1,
+        case_id="case-abn-conflict",
+        transition_type="conflict",
+        account="lx",
+        symbol="3690.HK",
+    )
+    conflict["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        reason_codes=["late_settlement_conflicts_with_expire_close"],
+    )
+    review_known = _lifecycle_batch_member(
+        2,
+        case_id="case-abn-review-known",
+        transition_type="needs_review",
+        account="lx",
+        symbol="NVDA",
+    )
+    review_known["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=120.0,
+        option_type="put",
+        reason_codes=["settlement_evidence_missing"],
+    )
+    review_unknown = _lifecycle_batch_member(
+        3,
+        case_id="case-abn-review-unknown",
+        transition_type="needs_review",
+        account="lx",
+        symbol="PDD",
+    )
+    review_unknown["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=105.0,
+        option_type="put",
+        reason_codes=["unmapped_internal_check_code"],
+    )
+    review_mixed = _lifecycle_batch_member(
+        4,
+        case_id="case-abn-review-mixed",
+        transition_type="needs_review",
+        account="lx",
+        symbol="TSLA",
+    )
+    review_mixed["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=250.0,
+        option_type="call",
+        reason_codes=["settlement_observation_incomplete", "future_internal_code"],
+    )
+    partial_unknown_reason = _lifecycle_batch_member(
+        5,
+        case_id="case-abn-partial-unknown",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    partial_unknown_reason["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        close_reason="custom_internal_close_reason",
+        allocations=[{"contracts": 1}],
+    )
+    leg_closed = _lifecycle_batch_member(
+        6,
+        case_id="case-abn-leg-closed",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9988.HK",
+    )
+    leg_closed["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=100.0,
+        option_type="call",
+    )
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload(
+            [conflict, review_known, review_unknown, review_mixed, partial_unknown_reason, leg_closed]
+        )
+    )
+    assert message == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⚠️ 6 笔期权平仓更新：证据冲突 1 · 待复核 3 · 部分处理中 1 · 期权腿已平仓 1",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜⚠️ 证据冲突：已按到期作废落账，但收到延迟正股交割",
+            "- 英伟达 NVDA｜12-30 $120 Put｜⚠️ 原因待复核：结算证据待补齐",
+            "- 拼多多 PDD｜12-30 $105 Put｜⚠️ 原因待复核：具体原因待核实",
+            "- TSLA｜12-30 $250 Call｜⚠️ 原因待复核：结算核对证据不完整；另有异常项待核实",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜⏳ 部分处理中：原因待核实，已处理 1 张，余量待确认",
+            "- 9988.HK｜12-30 HK$100 Call｜⏳ 期权腿已平仓",
+        )
+    )
+    assert not any(ch in message for ch in "（）()")
+    for internal_code in (
+        "late_settlement_conflicts_with_expire_close",
+        "settlement_evidence_missing",
+        "unmapped_internal_check_code",
+        "settlement_observation_incomplete",
+        "future_internal_code",
+        "custom_internal_close_reason",
+    ):
+        assert internal_code not in message
+    assert_mobile_flat_markdown(message, require_title=False)
+
+
+
+def test_lifecycle_batch_flattens_multiline_fields_to_preserve_flat_markdown() -> None:
+    first = _lifecycle_batch_member(
+        1,
+        case_id="case-flat-1",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    first["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call\n# injected",
+    )
+    second = _lifecycle_batch_member(
+        2,
+        case_id="case-flat-2",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    second["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+    )
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([first, second])
+    )
+    assert not any(line.startswith("#") for line in message.splitlines())
+    assert sum(1 for line in message.splitlines() if line.startswith("- ")) == 2
+    assert_mobile_flat_markdown(message, require_title=False)
+
+
+def test_lifecycle_batch_confirmed_and_corrected_preserve_known_contracts_and_flag_unknown_close_reason() -> None:
+    confirmed_assign = _lifecycle_batch_member(
+        1,
+        case_id="case-conf-assign",
+        transition_type="resolution_confirmed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    confirmed_assign["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        close_reason="assignment",
+        allocations=[{"contracts": 2, "target_lot_id": "lot-1", "terminal_event_id": "ev-1"}],
+    )
+    corrected_assign = _lifecycle_batch_member(
+        2,
+        case_id="case-corr-assign",
+        transition_type="resolution_corrected",
+        account="lx",
+        symbol="9992.HK",
+    )
+    corrected_assign["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        close_reason="assignment",
+        allocations=[{"contracts": 1}, {"contracts": 2}],
+    )
+    confirmed_unknown_reason = _lifecycle_batch_member(
+        3,
+        case_id="case-conf-unknown",
+        transition_type="resolution_confirmed",
+        account="lx",
+        symbol="NVDA",
+    )
+    confirmed_unknown_reason["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=120.0,
+        option_type="put",
+        close_reason="secret_code(test)",
+    )
+    confirmed_no_reason = _lifecycle_batch_member(
+        4,
+        case_id="case-conf-empty",
+        transition_type="resolution_confirmed",
+        account="lx",
+        symbol="TSLA",
+    )
+    confirmed_no_reason["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=250.0,
+        option_type="call",
+    )
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload(
+            [confirmed_assign, corrected_assign, confirmed_unknown_reason, confirmed_no_reason]
+        )
+    )
+    assert message == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "✅ 4 笔期权平仓更新：结果已更正 1 · 结果已确认 3",
+            "",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜✅ 结果已更正：被指派 3 张",
+            "- 美团 03690｜12-30 HK$82.5 Call｜✅ 结果已确认：被指派 2 张",
+            "- 英伟达 NVDA｜12-30 $120 Put｜✅ 结果已确认：原因待核实",
+            "- TSLA｜12-30 $250 Call｜✅ 结果已确认",
+        )
+    )
+    assert "secret_code" not in message
+    assert not any(ch in message for ch in "（）()")
+
+
+def test_lifecycle_batch_option_leg_closed_unknown_reason_and_unexpected_codes_do_not_fabricate_partial() -> None:
+    unknown_close = _lifecycle_batch_member(
+        1,
+        case_id="case-olc-unknown-close",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="3690.HK",
+    )
+    unknown_close["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=82.5,
+        option_type="call",
+        close_reason="secret_code(test)",
+    )
+    unexpected_alarm = _lifecycle_batch_member(
+        2,
+        case_id="case-olc-alarm",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="9992.HK",
+    )
+    unexpected_alarm["payload"].update(
+        market="HK",
+        expiration_ymd="2026-12-30",
+        strike=155.0,
+        option_type="call",
+        reason_codes=["new_alarm"],
+    )
+    both_unknown = _lifecycle_batch_member(
+        3,
+        case_id="case-olc-both-unknown",
+        transition_type="option_leg_closed",
+        account="lx",
+        symbol="NVDA",
+    )
+    both_unknown["payload"].update(
+        market="US",
+        expiration_ymd="2026-12-30",
+        strike=120.0,
+        option_type="put",
+        close_reason="unknown_close_x",
+        reason_codes=["unknown_alarm_y"],
+    )
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload([unknown_close, unexpected_alarm, both_unknown])
+    )
+    assert message == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 3 笔期权已平仓，批次处理中",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜原因待核实",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜具体原因待核实",
+            "- 英伟达 NVDA｜12-30 $120 Put｜原因待核实",
+        )
+    )
+    assert "余量待确认" not in message
+    assert "部分处理中" not in message
+    assert "secret_code" not in message
+    assert "new_alarm" not in message
+    assert "unknown_close_x" not in message
+    assert "unknown_alarm_y" not in message
+    assert not any(ch in message for ch in "（）()")
+
+
+def test_lifecycle_batch_translates_real_validation_conflict_codes_without_leaking() -> None:
+    cases = (
+        ("3690.HK", "HK", 82.5, "conflict", ["stock_settlement_quantity_mismatch"]),
+        ("9992.HK", "HK", 155.0, "conflict", ["stock_settlement_side_mismatch", "stock_settlement_price_mismatch"]),
+        ("NVDA", "US", 120.0, "conflict", ["stock_settlement_after_deadline"]),
+        ("AAPL", "US", 200.0, "conflict", ["assignment_requires_short_option"]),
+        ("MSFT", "US", 400.0, "conflict", ["exercise_requires_long_option"]),
+        ("PDD", "US", 105.0, "needs_review", ["nonzero_close_after_last_trade_cutoff"]),
+    )
+    members = []
+    for index, (symbol, market, strike, transition, codes) in enumerate(cases, start=1):
+        member = _lifecycle_batch_member(
+            index,
+            case_id=f"case-val-{index}",
+            transition_type=transition,
+            account="lx",
+            symbol=symbol,
+        )
+        member["payload"].update(
+            market=market,
+            expiration_ymd="2026-12-30",
+            strike=strike,
+            option_type="call",
+            reason_codes=codes,
+        )
+        members.append(member)
+
+    message = build_trade_lifecycle_notification_batch_message(
+        _lifecycle_batch_payload(members)
+    )
+    assert message == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⚠️ 6 笔期权平仓更新：证据冲突 5 · 待复核 1",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜⚠️ 证据冲突：正股交割股数与期权张数不匹配",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜⚠️ 证据冲突：正股交割买卖方向与期权方向冲突；正股交割价格与行权价不一致",
+            "- AAPL｜12-30 $200 Call｜⚠️ 证据冲突：被指派仅适用于卖方持仓",
+            "- MSFT｜12-30 $400 Call｜⚠️ 证据冲突：行权仅适用于买方持仓",
+            "- 英伟达 NVDA｜12-30 $120 Call｜⚠️ 证据冲突：正股交割晚于结算截止时间",
+            "- 拼多多 PDD｜12-30 $105 Call｜⚠️ 原因待复核：最后交易截止后有价平仓，待复核",
+        )
+    )
+    assert not any(ch in message for ch in "（）()")
+    for code in (
+        "stock_settlement_quantity_mismatch",
+        "stock_settlement_side_mismatch",
+        "stock_settlement_price_mismatch",
+        "stock_settlement_after_deadline",
+        "assignment_requires_short_option",
+        "exercise_requires_long_option",
+        "nonzero_close_after_last_trade_cutoff",
+    ):
+        assert code not in message
+
+
+def test_lifecycle_batch_abnormal_and_partial_dispatch_preserves_raw_codes_and_allocations_in_sqlite(
+    tmp_path: Path,
+) -> None:
+    from src.application.ledger.api import query_lifecycle_receipts
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades.lifecycle_outbox import (
+        QUIET_WINDOW_MS,
+        build_notification_intent,
+        dispatch_notification_batch_once,
+        enqueue_notification_intent,
+    )
+
+    db_path = tmp_path / "positions_abnormal.sqlite3"
+    repo = SQLiteOptionPositionsRepository(db_path)
+    intents = (
+        build_notification_intent(
+            case_id="case-trace-conflict-1",
+            transition_type="conflict",
+            resolution_revision=1,
+            transition_key="lifecycle:case-trace-conflict-1:conflict",
+            state_fingerprint="fp-abn-1",
+            payload={
+                "schema_version": "trade_lifecycle_notification.v1",
+                "case_id": "case-trace-conflict-1",
+                "transition_type": "conflict",
+                "account": "lx",
+                "market": "HK",
+                "symbol": "3690.HK",
+                "option_type": "call",
+                "strike": 82.5,
+                "expiration_ymd": "2026-12-30",
+                "reason_codes": ["stock_settlement_quantity_mismatch", "unmapped_trace_code"],
+            },
+        ),
+        build_notification_intent(
+            case_id="case-trace-partial-2",
+            transition_type="option_leg_closed",
+            resolution_revision=2,
+            transition_key="lifecycle:case-trace-partial-2:option_leg_closed",
+            state_fingerprint="fp-abn-2",
+            payload={
+                "schema_version": "trade_lifecycle_notification.v1",
+                "case_id": "case-trace-partial-2",
+                "transition_type": "option_leg_closed",
+                "account": "lx",
+                "market": "HK",
+                "symbol": "9992.HK",
+                "option_type": "call",
+                "strike": 155.0,
+                "expiration_ymd": "2026-12-30",
+                "close_reason": "assignment",
+                "terminal_event_ids": ["ev-assign-trace-1"],
+                "allocations": [{"contracts": 1, "target_lot_id": "lot-trace-1", "terminal_event_id": "ev-assign-trace-1"}],
+            },
+        ),
+    )
+    enqueued = [enqueue_notification_intent(repo, intent)["outbox"] for intent in intents]
+    now_ms = max(int(row["created_at_ms"]) for row in enqueued) + QUIET_WINDOW_MS + 1
+    route = build_notification_batch_route(
+        provider="wechat_clawbot",
+        channel="wechat_clawbot",
+        target="wechat:ops",
+    )
+    sent: list[dict] = []
+
+    dispatched = dispatch_notification_batch_once(
+        repo,
+        route=route,
+        now_ms=now_ms,
+        allowed_accounts=("lx",),
+        send_fn=lambda frozen_payload: send_trade_lifecycle_outbox_payload(
+            base=tmp_path,
+            config={"notifications": {"enabled": True, "provider": "wechat_clawbot", "target": "wechat:ops"}},
+            receipt_config={"enabled": True},
+            payload=frozen_payload,
+            send_fn=lambda **kwargs: sent.append(dict(kwargs)) or {
+                "command_ok": True,
+                "delivery_confirmed": True,
+                "message_id": "msg-abn-trace",
+                "idempotency_key": kwargs["idempotency_key"],
+            },
+            normalize_fn=lambda send_result: send_result,
+        ),
+    )
+
+    assert dispatched["status"] == "confirmed"
+    batch_id = dispatched["batch"]["batch_id"]
+    rendered = sent[0]["message"]
+    assert rendered == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⚠️ 2 笔期权平仓更新：证据冲突 1 · 部分处理中 1",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call｜⚠️ 证据冲突：正股交割股数与期权张数不匹配；另有异常项待核实",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call｜⏳ 部分处理中：被指派 1 张，余量待确认",
+        )
+    )
+    assert not any(ch in rendered for ch in "（）()")
+    assert batch_id not in rendered
+    assert "case-trace-" not in rendered
+    assert "stock_settlement_quantity_mismatch" not in rendered
+    assert "unmapped_trace_code" not in rendered
+
+    queried = query_lifecycle_receipts(db_path, accounts=["lx"], query={"market": "HK"})
+    assert len(queried) == 1
+    members_by_case = {
+        member["case_id"]: member["payload"]
+        for member in queried[0]["business_result"]["members"]
+    }
+    assert members_by_case["case-trace-conflict-1"]["reason_codes"] == [
+        "stock_settlement_quantity_mismatch",
+        "unmapped_trace_code",
+    ]
+    assert members_by_case["case-trace-partial-2"]["allocations"] == [
+        {"contracts": 1, "target_lot_id": "lot-trace-1", "terminal_event_id": "ev-assign-trace-1"}
+    ]
+
+
+def test_lifecycle_batch_dispatch_hides_ids_in_message_but_preserves_traceability(
+    tmp_path: Path,
+) -> None:
+    from src.application.ledger.api import query_lifecycle_receipts
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades.lifecycle_outbox import (
+        QUIET_WINDOW_MS,
+        build_notification_intent,
+        dispatch_notification_batch_once,
+        enqueue_notification_intent,
+    )
+
+    db_path = tmp_path / "positions.sqlite3"
+    repo = SQLiteOptionPositionsRepository(db_path)
+    cases = (
+        ("case-hk-meituan-trace-001", "3690.HK", 82.5),
+        ("case-hk-popmart-trace-002", "9992.HK", 155.0),
+    )
+    enqueued_rows = []
+    for index, (case_id, symbol, strike) in enumerate(cases, start=1):
+        intent = build_notification_intent(
+            case_id=case_id,
+            transition_type="option_leg_closed",
+            resolution_revision=1,
+            transition_key=f"lifecycle:{case_id}:option_leg_closed",
+            state_fingerprint=f"fp-trace-{index}",
+            payload={
+                "schema_version": "trade_lifecycle_notification.v1",
+                "case_id": case_id,
+                "transition_type": "option_leg_closed",
+                "account": "lx",
+                "market": "HK",
+                "symbol": symbol,
+                "option_type": "call",
+                "strike": strike,
+                "expiration_ymd": "2026-12-30",
+            },
+        )
+        enqueued_rows.append(enqueue_notification_intent(repo, intent)["outbox"])
+
+    now_ms = max(int(row["created_at_ms"]) for row in enqueued_rows) + QUIET_WINDOW_MS + 1
+    route = build_notification_batch_route(
+        provider="wechat_clawbot",
+        channel="wechat_clawbot",
+        target="wechat:ops",
+    )
+    sent_messages: list[dict] = []
+
+    def _send(**kwargs):
+        sent_messages.append(dict(kwargs))
+        return {
+            "command_ok": True,
+            "delivery_confirmed": True,
+            "message_id": "msg-trace-1",
+            "idempotency_key": kwargs["idempotency_key"],
+        }
+
+    dispatched = dispatch_notification_batch_once(
+        repo,
+        route=route,
+        now_ms=now_ms,
+        allowed_accounts=("lx",),
+        send_fn=lambda frozen_payload: send_trade_lifecycle_outbox_payload(
+            base=tmp_path,
+            config={
+                "notifications": {
+                    "enabled": True,
+                    "provider": "wechat_clawbot",
+                    "target": "wechat:ops",
+                }
+            },
+            receipt_config={"enabled": True},
+            payload=frozen_payload,
+            send_fn=_send,
+            normalize_fn=lambda send_result: send_result,
+        ),
+    )
+
+    assert dispatched["status"] == "confirmed"
+    batch_id = dispatched["batch"]["batch_id"]
+    assert len(sent_messages) == 1
+    rendered = sent_messages[0]["message"]
+    assert rendered == "\n".join(
+        (
+            "**OM · LX｜平仓回执**",
+            "",
+            "⏳ 2 笔期权已平仓，批次处理中",
+            "",
+            "- 美团 03690｜12-30 HK$82.5 Call",
+            "- 泡泡玛特 09992｜12-30 HK$155 Call",
+        )
+    )
+    assert batch_id not in rendered
+    assert "case-hk-meituan-trace-001" not in rendered
+    assert "case-hk-popmart-trace-002" not in rendered
+
+    # Batch record and members retain full batch_id and case_id traceability in SQLite.
+    stored_batch = repo.get_trade_lifecycle_notification_batch(batch_id)
+    stored_members = repo.list_trade_lifecycle_notification_batch_members(batch_id)
+    assert stored_batch["batch_id"] == batch_id
+    assert stored_batch["provider_receipt"]["rendered_message"] == rendered
+    assert {row["case_id"] for row in stored_members} == {
+        "case-hk-meituan-trace-001",
+        "case-hk-popmart-trace-002",
+    }
+    assert {row["delivery_batch_id"] for row in stored_members} == {batch_id}
+
+    # Receipt query returns frozen body plus batch_id and member/case payload details.
+    queried = query_lifecycle_receipts(db_path, accounts=["lx"], query={"market": "HK"})
+    assert len(queried) == 1
+    record = queried[0]
+    assert record["event_ref"] == {
+        "source": "trade_lifecycle_batch",
+        "source_event_id": batch_id,
+    }
+    assert record["receipt_body"] == rendered
+    assert record["business_result"]["batch_id"] == batch_id
+    assert {
+        member["case_id"] for member in record["business_result"]["members"]
+    } == {
+        "case-hk-meituan-trace-001",
+        "case-hk-popmart-trace-002",
+    }
 
 
 def test_lifecycle_batch_single_representative_preserves_message() -> None:
@@ -259,7 +1181,7 @@ def test_lifecycle_batch_sender_reuses_batch_idempotency_key(
         payload["batch_id"],
         payload["batch_id"],
     ]
-    assert all("期权平仓批次" in call["message"] for call in calls)
+    assert all(call["message"].startswith("**OM · LX｜平仓回执**") for call in calls)
 
 
 @pytest.mark.parametrize(

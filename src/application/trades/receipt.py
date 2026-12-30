@@ -1,5 +1,9 @@
 from __future__ import annotations
 
+from collections import Counter
+from collections.abc import Mapping
+from datetime import date
+from functools import lru_cache
 import subprocess
 import sys
 from decimal import Decimal, InvalidOperation
@@ -7,6 +11,15 @@ from pathlib import Path
 from typing import Any, Callable, cast
 
 from domain.domain.multi_tick import resolve_notification_route_from_config
+from domain.domain.option_position_identity import normalize_currency
+from domain.domain.symbol_identity import (
+    _UNDERLIER_ALIAS_FALLBACKS,
+    canonical_symbol,
+    looks_like_option_contract_label,
+    resolve_symbol_identity,
+    symbol_currency,
+)
+from src.application.config_defaults import DEFAULT_CONFIG
 from src.application.notification_delivery_route import (
     notifications_enabled, resolve_notification_delivery_route, notification_reminder_route_key,
     resolve_notification_delivery_routes,
@@ -292,13 +305,7 @@ def build_trade_lifecycle_notification_message(
         return render_receipt(account=identity["account"], receipt_type="Combo 配对",
                               status="✅ 配对成功", fields=fields)
     reason = str(frozen.get("close_reason") or "").strip().lower()
-    reason_text = {
-        "trade_close": "主动交易平仓",
-        "assignment": "被指派",
-        "exercise": "已行权",
-        "expiration_no_settlement": "到期未行权",
-        "expire_close": "到期未行权",
-    }.get(reason, reason or "待确认")
+    reason_text = _LIFECYCLE_CLOSE_REASON_LABELS.get(reason, reason or "待确认")
     status_text = {
         "option_leg_closed": "⏳ 期权腿已平仓",
         "resolution_confirmed": "✅ 平仓结果已确认",
@@ -439,8 +446,443 @@ def _batch_representatives(
     return representatives
 
 
+_LIFECYCLE_CLOSE_REASON_LABELS = {
+    "trade_close": "主动交易平仓",
+    "assignment": "被指派",
+    "exercise": "已行权",
+    "expiration_no_settlement": "到期未行权",
+    "expire_close": "到期未行权",
+}
+
+_LIFECYCLE_BATCH_CLOSE_REASON_LABELS = {
+    **_LIFECYCLE_CLOSE_REASON_LABELS,
+    "expired_unassigned": "到期未行权",
+    "expired": "到期未行权",
+    "cash_settlement": "现金交割",
+}
+
+_LIFECYCLE_BATCH_REASON_LABELS = {
+    "late_settlement_conflicts_with_expire_close": "已按到期作废落账，但收到延迟正股交割",
+    "stock_settlement_quantity_conflict": "正股交割数量与待平仓张数冲突",
+    "stock_settlement_quantity_mismatch": "正股交割股数与期权张数不匹配",
+    "stock_settlement_quantity_invalid": "正股交割股数或乘数异常",
+    "stock_settlement_side_mismatch": "正股交割买卖方向与期权方向冲突",
+    "stock_settlement_price_mismatch": "正股交割价格与行权价不一致",
+    "stock_settlement_price_invalid": "正股交割价格异常",
+    "stock_settlement_symbol_mismatch": "正股交割标的与期权标的不一致",
+    "stock_settlement_futu_account_mismatch": "正股交割账户与期权账户不一致",
+    "stock_settlement_time_missing": "缺少正股交割时间",
+    "stock_settlement_before_lifecycle_window": "正股交割时间早于交收窗口",
+    "stock_settlement_after_deadline": "正股交割晚于结算截止时间",
+    "settlement_deadline_unavailable": "缺少结算截止时间，待复核",
+    "evidence_contract_identity_mismatch": "交割证据与合约信息不一致",
+    "assignment_requires_short_option": "被指派仅适用于卖方持仓",
+    "exercise_requires_long_option": "行权仅适用于买方持仓",
+    "stock_match_status_quantity_mismatch": "正股交割匹配状态与数量不一致",
+    "stock_settlement_match_conflict": "正股交割匹配冲突",
+    "mutually_exclusive_terminal_facts": "存在互斥平仓事实",
+    "duplicate_source_consumption": "同一交割证据重复使用",
+    "allocation_exceeds_target": "分配数量超出目标持仓",
+    "target_projection_drift": "持仓投影与目标不一致",
+    "allocation_plan_failed": "平仓分配核对冲突",
+    "multiple_stock_settlement_candidates": "存在多笔候选正股交割",
+    "settlement_observation_incomplete": "结算核对证据不完整",
+    "settlement_evidence_missing": "结算证据待补齐",
+    "waiting_settlement_evidence": "平仓待结算确认",
+    "awaiting_settlement_evidence": "平仓待结算确认",
+    "close_reason_pending": "平仓待结算确认",
+    "settlement_evidence_deadline_elapsed": "已过复核门槛，待确认",
+    "lifecycle_timing_policy_unavailable": "缺少结算时限规则，待确认",
+    "physical_settlement_not_proven": "实物交割方式待确认",
+    "cash_settlement_unsupported_v1": "现金交割待人工复核",
+    "nonzero_close_after_last_trade_cutoff": "最后交易截止后有价平仓，待复核",
+    "nonzero_close_order_evidence_missing": "有价平仓缺少对应委托证据",
+    "option_close_price_invalid": "平仓成交价异常，待复核",
+    "last_trade_cutoff_unavailable": "缺少最后交易截止时间，待复核",
+    "option_execution_time_missing": "缺少期权成交时间，待复核",
+    "position_side_missing": "缺少持仓方向，待复核",
+    "target_identity_invalid": "目标合约信息不完整，待复核",
+    "target_quantity_invalid": "目标持仓张数异常，待复核",
+    "stock_match_status_invalid": "正股交割状态异常，待复核",
+    "stock_settlement_outside_lifecycle_window": "正股交割超出交收窗口",
+    "stock_settlement_needs_review": "正股交割待人工复核",
+    "evidence_without_allocation": "交割证据未匹配到分配",
+    "terminal_evidence_partial": "部分交割证据待补齐",
+}
+
+_ROUTINE_OPTION_LEG_CLOSED_REASON_CODES = frozenset(
+    {
+        "awaiting_settlement_evidence",
+        "waiting_settlement_evidence",
+        "close_reason_pending",
+        "awaiting_out_of_order_pair",
+    }
+)
+
+
+def _flat_batch_text(value: object) -> str:
+    text = "" if value is None else str(value)
+    return " · ".join(part.strip() for part in text.splitlines() if part.strip())
+
+
+def _contains_cjk(text: str) -> bool:
+    return any("\u4e00" <= ch <= "\u9fff" for ch in text)
+
+
+def _valid_batch_display_name(name: str) -> bool:
+    cleaned = _flat_batch_text(name)
+    return bool(cleaned) and not looks_like_option_contract_label(cleaned)
+
+
+def _is_probable_code_alias(alias: str) -> bool:
+    return alias.isascii() and (alias.upper() == alias or "." in alias)
+
+
+def _build_symbol_display_name_map(
+    alias_sources: tuple[Mapping[str, Any] | None, ...],
+) -> dict[str, str]:
+    candidates: dict[str, list[str]] = {}
+    for source in alias_sources:
+        if not isinstance(source, Mapping):
+            continue
+        for raw_alias, raw_target in source.items():
+            alias = _flat_batch_text(raw_alias)
+            if not _valid_batch_display_name(alias) or _is_probable_code_alias(alias):
+                continue
+            canonical = canonical_symbol(raw_target)
+            if not canonical or alias.upper() == canonical.upper():
+                continue
+            candidates.setdefault(canonical, []).append(alias)
+    resolved: dict[str, str] = {}
+    for canonical, aliases in candidates.items():
+        resolved[canonical] = min(
+            aliases,
+            key=lambda item: (0 if _contains_cjk(item) else 1, len(item), item),
+        )
+    return resolved
+
+
+@lru_cache(maxsize=1)
+def _default_symbol_display_names() -> dict[str, str]:
+    defaults = DEFAULT_CONFIG.get("defaults")
+    intake = defaults.get("intake") if isinstance(defaults, Mapping) else None
+    default_aliases = intake.get("symbol_aliases") if isinstance(intake, Mapping) else None
+    return _build_symbol_display_name_map((default_aliases, _UNDERLIER_ALIAS_FALLBACKS))
+
+
+def _format_batch_symbol(
+    item: Mapping[str, Any],
+    *,
+    symbol_names: Mapping[str, str],
+) -> str:
+    raw_symbol = _flat_batch_text(item.get("symbol"))
+    identity = resolve_symbol_identity(raw_symbol) if raw_symbol else None
+    canonical = identity.canonical if identity is not None else raw_symbol.upper()
+    explicit_name = _flat_batch_text(item.get("symbol_name") or item.get("name"))
+    display_name = ""
+    if explicit_name and _valid_batch_display_name(explicit_name) and explicit_name.upper() != canonical.upper():
+        display_name = explicit_name
+    elif canonical:
+        mapped = _flat_batch_text(symbol_names.get(canonical))
+        if _valid_batch_display_name(mapped) and mapped.upper() != canonical.upper():
+            display_name = mapped
+
+    if display_name:
+        if (
+            identity is not None
+            and identity.market == "HK"
+            and identity.futu_code.startswith("HK.")
+        ):
+            code = identity.futu_code[3:]
+        else:
+            code = canonical or raw_symbol
+        if code and code.upper() not in display_name.upper().split():
+            return f"{display_name} {code}"
+        return display_name
+    return canonical or raw_symbol or "-"
+
+
+def _resolve_batch_currency(item: Mapping[str, Any]) -> str:
+    raw_currency = item.get("currency")
+    if raw_currency is not None:
+        cleaned = str(raw_currency).strip()
+        if cleaned and cleaned.lower() not in {"nan", "none", "null"}:
+            normalized = normalize_currency(cleaned)
+            if normalized:
+                return normalized
+    raw_symbol = _flat_batch_text(item.get("symbol"))
+    identity = resolve_symbol_identity(raw_symbol) if raw_symbol else None
+    market_currency = {
+        "HK": "HKD",
+        "US": "USD",
+        "CN": "CNY",
+    }.get(str(item.get("market") or "").strip().upper(), "")
+    if identity is not None:
+        has_explicit_symbol_market = (
+            identity.market != "US"
+            or identity.source_kind in {"option_code", "futu_code", "market_suffix"}
+        )
+        if has_explicit_symbol_market or not market_currency:
+            return identity.currency
+    return market_currency or (symbol_currency(raw_symbol) or "")
+
+
+def _format_batch_expiration(value: Any) -> str:
+    text = _flat_batch_text(value)
+    if not text:
+        return ""
+    if len(text) >= 10 and text[4] == "-" and text[7] == "-":
+        try:
+            parsed = date.fromisoformat(text[:10])
+        except ValueError:
+            return text
+        return f"{parsed.month:02d}-{parsed.day:02d}"
+    return text
+
+
+def _format_batch_strike(value: Any, *, currency: str) -> str:
+    if value is None or isinstance(value, bool):
+        return ""
+    text = _flat_batch_text(value)
+    if not text:
+        return ""
+    try:
+        numeric = Decimal(text)
+    except (InvalidOperation, ValueError):
+        return text
+    if not numeric.is_finite():
+        return ""
+    normalized = numeric.normalize()
+    if normalized == normalized.to_integral():
+        number_text = format(normalized, "f").split(".", 1)[0]
+    else:
+        number_text = format(normalized, "f")
+    prefix = {"USD": "$", "HKD": "HK$", "CNY": "¥"}.get(
+        currency,
+        f"{currency} " if currency else "",
+    )
+    return f"{prefix}{number_text}"
+
+
+def _format_batch_contract(item: Mapping[str, Any]) -> str:
+    currency = _resolve_batch_currency(item)
+    parts = [
+        _format_batch_expiration(item.get("expiration_ymd")),
+        _format_batch_strike(item.get("strike"), currency=currency),
+        _flat_batch_text(_option_type_text(_optional_str(item.get("option_type")))),
+    ]
+    return _flat_batch_text(" ".join(part for part in parts if part)) or "合约待确认"
+
+
+def _lifecycle_reason_codes(item: Mapping[str, Any]) -> list[str]:
+    raw = item.get("reason_codes")
+    if not isinstance(raw, (list, tuple)):
+        return []
+    return [cleaned for entry in raw if (cleaned := _flat_batch_text(entry))]
+
+
+def _lifecycle_close_reason_label(item: Mapping[str, Any]) -> str:
+    reason = str(item.get("close_reason") or "").strip().lower()
+    if not reason:
+        return ""
+    return _LIFECYCLE_BATCH_CLOSE_REASON_LABELS.get(reason, "")
+
+
+def _format_batch_reason_codes(codes: list[str]) -> str:
+    if not codes:
+        return ""
+    labels: list[str] = []
+    has_unrecognized = False
+    for code in codes:
+        mapped = _LIFECYCLE_BATCH_REASON_LABELS.get(code.lower())
+        if mapped:
+            if mapped not in labels:
+                labels.append(mapped)
+        else:
+            has_unrecognized = True
+    if has_unrecognized:
+        fallback = "另有异常项待核实" if labels else "具体原因待核实"
+        if fallback not in labels:
+            labels.append(fallback)
+    return "；".join(labels)
+
+
+def _format_batch_reason_summary(item: Mapping[str, Any]) -> str:
+    return _format_batch_reason_codes(_lifecycle_reason_codes(item))
+
+
+def _batch_allocated_contracts(item: Mapping[str, Any]) -> int:
+    raw_allocations = item.get("allocations")
+    if isinstance(raw_allocations, (list, tuple)):
+        allocated = 0
+        for alloc in raw_allocations:
+            if not isinstance(alloc, Mapping):
+                continue
+            raw_contracts = alloc.get("contracts")
+            if isinstance(raw_contracts, bool):
+                continue
+            try:
+                qty = int(raw_contracts or 0)
+            except (TypeError, ValueError):
+                qty = 0
+            if qty > 0:
+                allocated += qty
+        if allocated > 0:
+            return allocated
+    raw_total = item.get("total_contracts")
+    if raw_total is not None and not isinstance(raw_total, bool):
+        try:
+            total = int(raw_total)
+        except (TypeError, ValueError):
+            total = 0
+        if total > 0:
+            return total
+    return 0
+
+
+def _format_batch_confirmed_detail(item: Mapping[str, Any]) -> str:
+    raw_close_reason = _flat_batch_text(item.get("close_reason"))
+    close_reason = _lifecycle_close_reason_label(item)
+    contracts = _batch_allocated_contracts(item)
+    if close_reason and contracts > 0:
+        return f"{close_reason} {contracts} 张"
+    if close_reason:
+        return close_reason
+    if raw_close_reason:
+        if contracts > 0:
+            return f"原因待核实，本次 {contracts} 张"
+        return "原因待核实"
+    if contracts > 0:
+        return f"本次 {contracts} 张"
+    return ""
+
+
+def _batch_partial_resolution_detail(item: Mapping[str, Any]) -> str | None:
+    raw_allocations = item.get("allocations")
+    allocations = (
+        [entry for entry in raw_allocations if isinstance(entry, Mapping)]
+        if isinstance(raw_allocations, (list, tuple))
+        else []
+    )
+    raw_terminal_ids = item.get("terminal_event_ids")
+    terminal_event_ids = (
+        [cleaned for entry in raw_terminal_ids if (cleaned := _flat_batch_text(entry))]
+        if isinstance(raw_terminal_ids, (list, tuple))
+        else []
+    )
+    raw_close_reason = _flat_batch_text(item.get("close_reason"))
+    close_reason = _lifecycle_close_reason_label(item)
+    # Only concrete allocation/terminal evidence or a known domain close_reason
+    # proves partial resolution; an unrecognized close_reason alone must not be
+    # inferred as partial resolution with remaining contracts.
+    if not (allocations or terminal_event_ids or close_reason):
+        return None
+    allocated_contracts = _batch_allocated_contracts(item)
+    if close_reason and allocated_contracts > 0:
+        return f"{close_reason} {allocated_contracts} 张，余量待确认"
+    if close_reason:
+        return f"{close_reason}，余量待确认"
+    if raw_close_reason:
+        if allocated_contracts > 0:
+            return f"原因待核实，已处理 {allocated_contracts} 张，余量待确认"
+        return "原因待核实，余量待确认"
+    if allocated_contracts > 0:
+        return f"已处理 {allocated_contracts} 张，余量待确认"
+    return "余量待确认"
+
+
+def _batch_option_leg_closed_extra_detail(item: Mapping[str, Any]) -> str:
+    details: list[str] = []
+    raw_close_reason = _flat_batch_text(item.get("close_reason"))
+    if raw_close_reason and not _lifecycle_close_reason_label(item):
+        details.append("原因待核实")
+    unexpected_codes = [
+        code
+        for code in _lifecycle_reason_codes(item)
+        if code.lower() not in _ROUTINE_OPTION_LEG_CLOSED_REASON_CODES
+    ]
+    if unexpected_codes:
+        reason_text = _format_batch_reason_codes(unexpected_codes)
+        if reason_text and reason_text not in details:
+            if reason_text == "具体原因待核实" and "原因待核实" in details:
+                pass
+            else:
+                details.append(reason_text)
+    return "；".join(details)
+
+
+def _batch_member_effective_state(member: dict[str, Any]) -> str:
+    transition = _batch_member_transition(member)
+    if transition == "option_leg_closed":
+        item = _batch_member_payload(member)
+        if _batch_partial_resolution_detail(item) is not None:
+            return "partially_resolved"
+    return transition
+
+
+def _batch_effective_state_priority(state: str) -> int:
+    return {
+        "conflict": 6,
+        "needs_review": 5,
+        "resolution_corrected": 4,
+        "resolution_confirmed": 3,
+        "partially_resolved": 2,
+        "option_leg_closed": 1,
+    }.get(str(state or "").strip().lower(), 0)
+
+
+def _batch_effective_state_text(state: str) -> str:
+    if str(state or "").strip().lower() == "partially_resolved":
+        return "⏳ 部分处理中"
+    return _lifecycle_transition_text(state)
+
+
+def _batch_transition_short_label(state: str) -> str:
+    return {
+        "conflict": "证据冲突",
+        "needs_review": "待复核",
+        "resolution_corrected": "结果已更正",
+        "resolution_confirmed": "结果已确认",
+        "partially_resolved": "部分处理中",
+        "option_leg_closed": "期权腿已平仓",
+    }.get(str(state or "").strip().lower(), "状态更新")
+
+
+def _batch_summary_line(states: list[str]) -> str:
+    total = len(states)
+    unique = list(dict.fromkeys(states))
+    if len(unique) == 1:
+        state = unique[0]
+        return {
+            "option_leg_closed": f"⏳ {total} 笔期权已平仓，批次处理中",
+            "partially_resolved": f"⏳ {total} 笔期权平仓部分处理中",
+            "resolution_confirmed": f"✅ {total} 笔期权平仓结果已确认",
+            "resolution_corrected": f"✅ {total} 笔期权平仓结果已更正",
+            "needs_review": f"⚠️ {total} 笔期权平仓待复核",
+            "conflict": f"⚠️ {total} 笔期权平仓证据冲突",
+        }.get(state, f"⏳ {total} 笔期权平仓状态更新")
+
+    state_set = set(unique)
+    if state_set & {"conflict", "needs_review"}:
+        icon = "⚠️"
+    elif state_set <= {"resolution_confirmed", "resolution_corrected"}:
+        icon = "✅"
+    else:
+        icon = "⏳"
+
+    counts = Counter(states)
+    ordered_labels: dict[str, int] = {}
+    for state in unique:
+        label = _batch_transition_short_label(state)
+        ordered_labels[label] = ordered_labels.get(label, 0) + counts[state]
+    breakdown = " · ".join(f"{label} {count}" for label, count in ordered_labels.items())
+    return f"{icon} {total} 笔期权平仓更新：{breakdown}"
+
+
 def build_trade_lifecycle_notification_batch_message(
     payload: dict[str, Any],
+    *,
+    symbol_aliases: Mapping[str, Any] | None = None,
 ) -> str:
     frozen = dict(payload or {})
     raw_members = frozen.get("members")
@@ -461,67 +903,107 @@ def build_trade_lifecycle_notification_batch_message(
         return build_trade_lifecycle_notification_message(
             _batch_member_payload(representatives[0])
         )
+    representatives.sort(
+        key=lambda member: (
+            -_batch_effective_state_priority(_batch_member_effective_state(member)),
+            str(_batch_member_payload(member).get("account") or "").strip().lower(),
+            str(_batch_member_payload(member).get("symbol") or "").strip().upper(),
+            str(_batch_member_payload(member).get("expiration_ymd") or ""),
+            str(_batch_member_payload(member).get("strike") or ""),
+            str(member.get("_case_group_key") or ""),
+            str(member.get("outbox_id") or ""),
+        )
+    )
     accounts = sorted(
         {
-            str(_batch_member_payload(member).get("account") or "-")
-            .strip()
-            .lower()
+            _flat_batch_text(_batch_member_payload(member).get("account")).lower()
             or "-"
             for member in representatives
         }
     )
-    highest_transition = (
-        _batch_member_transition(representatives[0])
-        if representatives
-        else ""
+    account_header = " / ".join(
+        account.upper() if account != "-" else "-" for account in accounts
     )
+    multi_account = len(accounts) > 1
+    states = [_batch_member_effective_state(member) for member in representatives]
+    uniform_status = len(set(states)) == 1
+    if symbol_aliases is None:
+        symbol_names: Mapping[str, str] = _default_symbol_display_names()
+    else:
+        defaults = DEFAULT_CONFIG.get("defaults")
+        intake = defaults.get("intake") if isinstance(defaults, Mapping) else None
+        default_aliases = intake.get("symbol_aliases") if isinstance(intake, Mapping) else None
+        symbol_names = _build_symbol_display_name_map(
+            (symbol_aliases, default_aliases, _UNDERLIER_ALIAS_FALLBACKS)
+        )
+
     rows: list[str] = []
-    for index, member in enumerate(
+    for member, state in zip(
         representatives[:MAX_LIFECYCLE_BATCH_DISPLAY_ITEMS],
-        start=1,
+        states[:MAX_LIFECYCLE_BATCH_DISPLAY_ITEMS],
     ):
         item = _batch_member_payload(member)
-        transition = _batch_member_transition(member)
-        contract = " ".join(
-            str(value)
-            for value in (
-                item.get("expiration_ymd"),
-                item.get("strike"),
-                _option_type_text(_optional_str(item.get("option_type"))),
-            )
-            if value not in (None, "")
+        parts: list[str] = []
+        if multi_account:
+            acct = _flat_batch_text(item.get("account")).upper() or "-"
+            parts.append(acct)
+        parts.append(_format_batch_symbol(item, symbol_names=symbol_names))
+        parts.append(_format_batch_contract(item))
+
+        confirmed_detail = (
+            _format_batch_confirmed_detail(item)
+            if state in {"resolution_confirmed", "resolution_corrected"}
+            else ""
         )
-        rows.append(
-            " · ".join(
-                (
-                    f"{index}.",
-                    _lifecycle_transition_text(transition),
-                    str(item.get("account") or "-"),
-                    str(item.get("symbol") or "-"),
-                    contract or "合约待确认",
-                    f"`{str(item.get('case_id') or member.get('case_id') or '-').strip() or '-'}`",
-                )
-            )
+        reason_summary = _format_batch_reason_summary(item)
+        partial_detail = (
+            _batch_partial_resolution_detail(item)
+            if state == "partially_resolved"
+            else None
         )
+        leg_closed_extra = (
+            _batch_option_leg_closed_extra_detail(item)
+            if state == "option_leg_closed"
+            else ""
+        )
+        if uniform_status:
+            if state in {"resolution_confirmed", "resolution_corrected"} and confirmed_detail:
+                parts.append(confirmed_detail)
+            elif state == "partially_resolved" and partial_detail:
+                parts.append(partial_detail)
+            elif state == "option_leg_closed" and leg_closed_extra:
+                parts.append(leg_closed_extra)
+            elif state in {"needs_review", "conflict"} and reason_summary:
+                parts.append(reason_summary)
+        else:
+            status_label = _batch_effective_state_text(state)
+            if state in {"resolution_confirmed", "resolution_corrected"} and confirmed_detail:
+                parts.append(f"{status_label}：{confirmed_detail}")
+            elif state == "partially_resolved" and partial_detail:
+                parts.append(f"{status_label}：{partial_detail}")
+            elif state == "option_leg_closed" and leg_closed_extra:
+                parts.append(f"{status_label}：{leg_closed_extra}")
+            elif state in {"needs_review", "conflict"} and reason_summary:
+                parts.append(f"{status_label}：{reason_summary}")
+            else:
+                parts.append(status_label)
+
+        rows.append(f"- {_flat_batch_text('｜'.join(parts))}")
+
+    lines = [
+        f"**OM · {account_header}｜平仓回执**",
+        "",
+        _batch_summary_line(states),
+        "",
+        *rows,
+    ]
     remaining = max(
         0,
         len(representatives) - MAX_LIFECYCLE_BATCH_DISPLAY_ITEMS,
     )
     if remaining:
-        rows.append(f"另有 {remaining} 个案件未展开")
-    return render_receipt(
-        account=" / ".join(accounts),
-        receipt_type="期权平仓批次",
-        status=_lifecycle_transition_text(highest_transition),
-        fields=(
-            (
-                "范围",
-                f"{len(members)} 条意图 · {len(representatives)} 个案件",
-            ),
-            ("批次", f"`{str(frozen.get('batch_id') or '-').strip()}`"),
-        ),
-        sections=(("明细", rows),),
-    )
+        lines.extend(["", f"另有 {remaining} 笔未展开"])
+    return "\n".join(lines).strip()
 
 
 def resolve_trade_lifecycle_notification_batch_route(
