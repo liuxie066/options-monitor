@@ -14,7 +14,6 @@ from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.strategy_membership import POSITION_LOT_STRATEGY_PATCH_FIELDS
 from domain.domain.trade_execution import execution_identity_from_input
 from domain.domain.wheel import (
-    build_legacy_wheel_event,
     build_wheel_event,
     effective_wheel_events,
 )
@@ -118,19 +117,13 @@ def test_empty_input_preserves_caller_statuses_and_default_set_map():
     assert memo == {}
 
 
-def test_normalization_legacy_fallback_and_complete_current_rows_do_not_mutate_inputs():
-    legacy = build_legacy_wheel_event(
-        event_id="legacy", account="lx", lot_id="stock", event_type="wheel_manual_ended",
-        occurred_at_ms=1000, recorded_at_ms=6000, payload={"reason": "fixture"},
-    )
-    unversioned = {key: value for key, value in legacy.items()
-                   if key not in {"event_schema_version", "wheel_branch_id"}}
+def test_normalization_complete_current_rows_do_not_mutate_inputs():
     current = _event("current")
     raw = {**current, "event_id": " current ", "account": " lx ",
            "wheel_branch_id": " branch ", "occurred_at_ms": "2000", "extra": "discarded"}
-    rows = [raw, unversioned, legacy]
+    rows = [raw]
     original = deepcopy(rows)
-    assert effective_wheel_events(rows) == ([current, legacy], {})
+    assert effective_wheel_events(rows) == ([current], {})
     assert rows == original
 
 

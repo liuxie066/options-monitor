@@ -9,7 +9,6 @@ from domain.domain.wheel import (
     lot_strategy_metadata_from_trade_events,
     project_wheel_branches,
     project_wheel_coverage,
-    project_wheel_lifecycles,
 )
 from src.application.ledger import assigned_stock_projection as assigned
 from src.application.ledger import event_codec, publisher
@@ -17,7 +16,6 @@ from src.application.ledger.api import project_position_lots_and_assigned_stock_
 from src.application.ledger.queries import project_trade_event_log
 from src.application.wheel.read_model import build_wheel_read_model_from_rows
 from tests.test_performance_assignment import _assign_put, _trade
-from tests.test_wheel_strategy import _started_event
 
 
 def _old_inputs(rows, instant):
@@ -101,9 +99,8 @@ def test_ordinary_history_selects_by_time_without_decoding_future_events(monkeyp
 
 
 @pytest.mark.parametrize("market", [None, "us", "hk"])
-@pytest.mark.parametrize("kind", ["legacy", "v2"])
-def test_real_wheel_projection_equivalence_and_replay_counts(monkeypatch, kind, market):
-    wheel_event = _started_event() if kind == "legacy" else build_wheel_event(
+def test_real_wheel_projection_equivalence_and_replay_counts(monkeypatch, market):
+    wheel_event = build_wheel_event(
         event_id="branch-created", account="lx", wheel_branch_id="wheel-put:child",
         lot_id=None, event_type="wheel_branch_created", occurred_at_ms=2500,
         recorded_at_ms=2501, payload={"direction": "put", "parent_branch_id": "parent"},
@@ -116,8 +113,6 @@ def test_real_wheel_projection_equivalence_and_replay_counts(monkeypatch, kind, 
             "account_wheel_events": [wheel_event]}
     original = deepcopy(rows)
     lots, stock = _old_inputs(rows, 4000)
-    # Old read model first ran lifecycles, then branches (which runs it again).
-    project_wheel_lifecycles([wheel_event], rows["trade_events"], lots, stock, 4000)
     expected = project_wheel_branches([wheel_event], rows["trade_events"], lots, stock, 4000)
     from domain.domain.symbol_identity import symbol_market
     if market:
@@ -129,12 +124,8 @@ def test_real_wheel_projection_equivalence_and_replay_counts(monkeypatch, kind, 
     real = publisher._collect_projection_inputs
     monkeypatch.setattr(publisher, "_collect_projection_inputs", lambda events: (calls.append(len(events)), real(events))[1])
     import domain.domain.wheel.projection as wheel_projection
-    real_lifecycle = wheel_projection.project_wheel_lifecycles
     real_economics = wheel_projection.project_trade_events
-    lifecycle_calls = []
     economics_calls = []
-    monkeypatch.setattr(wheel_projection, "project_wheel_lifecycles",
-                        lambda *a, **kw: (lifecycle_calls.append(1), real_lifecycle(*a, **kw))[1])
     monkeypatch.setattr(wheel_projection, "project_trade_events",
                         lambda events: (economics_calls.append(len(events)), real_economics(events))[1])
     actual = build_wheel_read_model_from_rows(rows, account="lx", as_of_ms=4000, market=market)
@@ -153,5 +144,4 @@ def test_real_wheel_projection_equivalence_and_replay_counts(monkeypatch, kind, 
     assert actual["assigned_stock_projection"] == stock
     assert rows == original
     assert calls == [3]
-    assert len(lifecycle_calls) == 1
-    assert economics_calls == ([3] if kind == "v2" else [])
+    assert economics_calls == [3]

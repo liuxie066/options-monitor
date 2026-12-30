@@ -390,11 +390,9 @@ def test_assignment_companion_keeps_historical_internal_transition_after_future_
     assert after == before
 
 
-@pytest.mark.parametrize("legacy", [False, True])
-def test_full_history_companion_projection_ignores_future_strategy_proof_and_void(tmp_path, monkeypatch, legacy):
+def test_full_history_companion_projection_ignores_future_strategy_proof_and_void(tmp_path, monkeypatch):
     from dataclasses import replace
     from domain.domain.ledger import TradeEvent
-    from domain.domain.wheel import build_legacy_wheel_event, build_wheel_event
     from src.application.ledger.wheel_assignment_recovery import _wheel_branches_from_rows
 
     repo, config = _scope(tmp_path, monkeypatch)
@@ -411,15 +409,6 @@ def test_full_history_companion_projection_ignores_future_strategy_proof_and_voi
     proof = next(row for row in rows["trade_events"] if row["event_id"] in result["proof_event_ids"])
     at = proof["event_time_ms"]
     branch_id = next(row for row in rows["account_wheel_events"] if row["event_id"] == conflict)["wheel_branch_id"]
-    if legacy:
-        creation = next(row for row in rows["account_wheel_events"] if row["wheel_branch_id"] == branch_id
-                        and row["event_type"] == "wheel_branch_created")
-        rows["account_wheel_events"] = [row for row in rows["account_wheel_events"] if row != creation]
-        rows["account_wheel_events"].append(build_legacy_wheel_event(event_id="legacy-start",
-            account="lx", lot_id=creation["stock_lot_id"],
-            event_type="wheel_started", occurred_at_ms=creation["occurred_at_ms"],
-            recorded_at_ms=creation["recorded_at_ms"], source_trade_event_id=creation["source_trade_event_id"],
-            payload={"request_id": "legacy-fixture"}))
     def projected(history):
         return next(row for row in _wheel_branches_from_rows(history, account="lx", as_of_ms=at)
                     if row["wheel_branch_id"] == branch_id)

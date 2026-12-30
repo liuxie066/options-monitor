@@ -26,7 +26,6 @@ from domain.domain.wheel import (
     merge_lot_strategy_metadata,
     project_wheel_branches,
     project_wheel_call_intents,
-    build_legacy_wheel_called_away_event_from_call_assignment,
 )
 from src.application.ledger.assigned_stock_projection import (
     project_assigned_stock_lifecycle_from_rows,
@@ -51,12 +50,11 @@ def _wheel_batches_from_rows(
         if str(branch.get("direction") or "call").strip().lower() != "call":
             continue
         batch = dict(branch)
-        if not batch.get("legacy_call_adapter"):
-            batch["phase"] = {
-                "option_open": "call_open",
-                "intent_pending": "call_pending",
-                "residual_capacity": "residual_stock",
-            }.get(batch.get("phase"), batch.get("phase"))
+        batch["phase"] = {
+            "option_open": "call_open",
+            "intent_pending": "call_pending",
+            "residual_capacity": "residual_stock",
+        }.get(batch.get("phase"), batch.get("phase"))
         batch.setdefault("batch_generation_hash", batch.get("branch_generation_hash"))
         batch.setdefault(
             "active_call_lot_ids",
@@ -704,54 +702,9 @@ def append_wheel_trade_companions(
         if companion is None or event_id not in new_assignment_ids:
             # Recompute a rejection receipt on replay; never backfill a branch.
             continue
-        membership = resolve_option_strategy_membership(event.contract_key, event.position_side, fields)
-        internal = membership.strategy == "wheel"
-        direction = companion["payload"]["direction"]
-        settlement_shares = event.raw_payload["stock_settlement"]["shares"]
-        legacy_terminal = None
-        lot_id = str(fields.get("source_stock_lot_id") or "").strip()
-        if internal and not membership.source_wheel_branch_id and direction == "put":
-            instant = _event_time_ms(event)
-            key = (account, lot_id)
-            stock_lot_before = rolling_stock_lots.get(key)
-            if stock_lot_before is None:
-                before_projection = project_assigned_stock_lifecycle_from_rows(
-                    before_rows[account],
-                    account=account,
-                    as_of_ms=instant,
-                )
-                stock_lot_before = _stock_lot(before_projection, lot_id)
-            stock_lot_after = dict(stock_lot_before or {})
-            stock_lot_after["shares_remaining"] = int(
-                (stock_lot_before or {}).get("shares_remaining") or 0
-            ) - settlement_shares
-            legacy_terminal = build_legacy_wheel_called_away_event_from_call_assignment(
-                event,
-                fields,
-                stock_lot_before,
-                stock_lot_after,
-                recorded_at_ms=recorded_at_ms,
-            )
-            rolling_stock_lots[key] = stock_lot_after
-            rolling_stock_as_of[key] = instant
         repo.append_wheel_event_once(companion, conn=conn)
         rolling_wheel_events.setdefault(account, []).append(companion)
         companion_by_trade[event_id] = companion["event_id"]
-        if legacy_terminal is not None:
-            repo.append_wheel_event_once(legacy_terminal, conn=conn)
-            rolling_wheel_events[account].append(legacy_terminal)
-
-    for (account, lot_id), expected in rolling_stock_lots.items():
-        actual_projection = project_assigned_stock_lifecycle_from_rows(
-            after_rows[account],
-            account=account,
-            as_of_ms=rolling_stock_as_of[(account, lot_id)],
-        )
-        actual = _stock_lot(actual_projection, lot_id)
-        if int((actual or {}).get("shares_remaining") or 0) != int(
-            expected.get("shares_remaining") or 0
-        ):
-            raise ValueError("Wheel Call assignment rolling stock readback failed")
 
     if companion_by_trade:
         verification_rows = {

@@ -7,10 +7,8 @@ from typing import Any, Mapping, Sequence
 from domain.domain.decision_state_fingerprint import canonical_sha256
 
 from ._common import (
-    WHEEL_EVENT_SCHEMA_V1,
     WHEEL_EVENT_SCHEMA_V2,
     WHEEL_EVENT_TYPES,
-    WHEEL_EVENT_TYPES_V1,
     _wheel_market,
 )
 
@@ -41,27 +39,21 @@ def wheel_event_payload_hash(event: Mapping[str, Any]) -> str:
     schema_version = str(event.get("event_schema_version") or "").strip()
     if not schema_version:
         raise ValueError("wheel event requires event_schema_version")
-    if schema_version not in {WHEEL_EVENT_SCHEMA_V1, WHEEL_EVENT_SCHEMA_V2}:
+    if schema_version != WHEEL_EVENT_SCHEMA_V2:
         raise ValueError(f"unsupported wheel event schema: {schema_version}")
     canonical = {
-            "schema_version": schema_version,
-            "account": str(event.get("account") or "").strip().lower(),
-            "stock_lot_id": str(event.get("stock_lot_id") or "").strip(),
-            "event_type": str(event.get("event_type") or "").strip().lower(),
-            "occurred_at_ms": int(event.get("occurred_at_ms") or 0),
-            "intent_id": str(event.get("intent_id") or "").strip() or None,
-            "source_trade_event_id": (
-                str(event.get("source_trade_event_id") or "").strip() or None
-            ),
-            "payload": dict(payload),
-        }
-    if schema_version == WHEEL_EVENT_SCHEMA_V2:
-        canonical["wheel_branch_id"] = str(
-            event.get("wheel_branch_id") or ""
-        ).strip()
-        canonical["stock_lot_id"] = (
-            str(event.get("stock_lot_id") or "").strip() or None
-        )
+        "schema_version": schema_version,
+        "account": str(event.get("account") or "").strip().lower(),
+        "wheel_branch_id": str(event.get("wheel_branch_id") or "").strip(),
+        "stock_lot_id": str(event.get("stock_lot_id") or "").strip() or None,
+        "event_type": str(event.get("event_type") or "").strip().lower(),
+        "occurred_at_ms": int(event.get("occurred_at_ms") or 0),
+        "intent_id": str(event.get("intent_id") or "").strip() or None,
+        "source_trade_event_id": (
+            str(event.get("source_trade_event_id") or "").strip() or None
+        ),
+        "payload": dict(payload),
+    }
     return canonical_sha256(canonical)
 
 
@@ -75,27 +67,14 @@ def normalize_wheel_event(event: Mapping[str, Any]) -> dict[str, Any]:
     event_schema_version = str(event.get("event_schema_version") or "").strip()
     if not event_schema_version:
         raise ValueError("wheel event requires event_schema_version")
-    if event_schema_version not in {WHEEL_EVENT_SCHEMA_V1, WHEEL_EVENT_SCHEMA_V2}:
+    if event_schema_version != WHEEL_EVENT_SCHEMA_V2:
         raise ValueError(
             f"unsupported wheel event schema: {event_schema_version}"
         )
     lot_id = str(event.get("stock_lot_id") or "").strip() or None
-    if event_schema_version == WHEEL_EVENT_SCHEMA_V1 and lot_id is None:
-        raise ValueError("wheel event requires stock_lot_id")
-    wheel_branch_id = str(event.get("wheel_branch_id") or "").strip()
-    if event_schema_version == WHEEL_EVENT_SCHEMA_V1:
-        if wheel_branch_id and wheel_branch_id != lot_id:
-            raise ValueError("wheel_event.v1 branch must equal stock_lot_id")
-        wheel_branch_id = str(lot_id)
-    else:
-        wheel_branch_id = _required_text(wheel_branch_id, "wheel_branch_id")
+    wheel_branch_id = _required_text(event.get("wheel_branch_id"), "wheel_branch_id")
     event_type = _required_text(event.get("event_type"), "event_type").lower()
-    allowed_types = (
-        WHEEL_EVENT_TYPES_V1
-        if event_schema_version == WHEEL_EVENT_SCHEMA_V1
-        else WHEEL_EVENT_TYPES
-    )
-    if event_type not in allowed_types:
+    if event_type not in WHEEL_EVENT_TYPES:
         raise ValueError(f"unsupported wheel event type: {event_type}")
     occurred_at_ms = _positive_int(event.get("occurred_at_ms"), "occurred_at_ms")
     recorded_at_ms = _positive_int(event.get("recorded_at_ms"), "recorded_at_ms")
@@ -162,12 +141,9 @@ def normalize_wheel_event(event: Mapping[str, Any]) -> dict[str, Any]:
 def normalize_persisted_wheel_event(
     event: Mapping[str, Any],
 ) -> dict[str, Any]:
-    """Read an event stored before explicit Wheel schema versions."""
+    """Validate and normalize a persisted Wheel v2 event."""
 
-    persisted = dict(event)
-    if persisted.get("event_schema_version") in (None, ""):
-        persisted["event_schema_version"] = WHEEL_EVENT_SCHEMA_V1
-    return normalize_wheel_event(persisted)
+    return normalize_wheel_event(event)
 
 
 def _build_wheel_event(
@@ -221,36 +197,6 @@ def build_wheel_event(
         event_schema_version=WHEEL_EVENT_SCHEMA_V2,
         account=account,
         wheel_branch_id=wheel_branch_id,
-        lot_id=lot_id,
-        event_type=event_type,
-        occurred_at_ms=occurred_at_ms,
-        recorded_at_ms=recorded_at_ms,
-        intent_id=intent_id,
-        source_trade_event_id=source_trade_event_id,
-        payload=payload,
-    )
-
-
-def build_legacy_wheel_event(
-    *,
-    event_id: str,
-    account: str,
-    lot_id: str,
-    wheel_branch_id: str | None = None,
-    event_type: str,
-    occurred_at_ms: int,
-    recorded_at_ms: int,
-    payload: Mapping[str, Any],
-    intent_id: str | None = None,
-    source_trade_event_id: str | None = None,
-) -> dict[str, Any]:
-    """Build a v1 continuation for an already historical Call lifecycle."""
-
-    return _build_wheel_event(
-        event_id=event_id,
-        event_schema_version=WHEEL_EVENT_SCHEMA_V1,
-        account=account,
-        wheel_branch_id=wheel_branch_id or lot_id,
         lot_id=lot_id,
         event_type=event_type,
         occurred_at_ms=occurred_at_ms,

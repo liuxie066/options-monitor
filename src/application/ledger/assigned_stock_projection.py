@@ -710,13 +710,12 @@ def _wheel_event_time_ms(row: Mapping[str, Any], field: str) -> int:
 
 def _legacy_call_batch(branch: Mapping[str, Any]) -> dict[str, Any]:
     batch = dict(branch)
-    if not batch.get("legacy_call_adapter"):
-        batch["phase"] = {
-            "option_open": "call_open",
-            "intent_pending": "call_pending",
-            "residual_capacity": "residual_stock",
-            "manual_ended": None,
-        }.get(batch.get("phase"), batch.get("phase"))
+    batch["phase"] = {
+        "option_open": "call_open",
+        "intent_pending": "call_pending",
+        "residual_capacity": "residual_stock",
+        "manual_ended": None,
+    }.get(batch.get("phase"), batch.get("phase"))
     batch.setdefault("batch_generation_hash", batch.get("branch_generation_hash"))
     batch.setdefault("active_call_lot_ids", list(batch.get("active_option_lot_ids") or []))
     batch.setdefault("unresolved_call_lot_ids", [])

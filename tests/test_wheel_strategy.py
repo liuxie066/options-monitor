@@ -9,7 +9,7 @@ import pytest
 import src.application.ledger.manual_trades as ledger_manual_trades
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.wheel import (
-    build_legacy_wheel_event,
+    build_wheel_branch_created_event,
     build_wheel_call_rank_key,
     build_wheel_put_rank_key,
     build_wheel_event,
@@ -21,7 +21,6 @@ from domain.domain.wheel import (
     project_wheel_call_intents,
     project_wheel_call_linkage_candidates,
     project_wheel_branches,
-    project_wheel_lifecycles,
     wheel_event_payload_hash,
 )
 from src.application.ledger.commands import record_manual_assignment
@@ -29,17 +28,25 @@ from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.wheel import build_wheel_read_model, build_wheel_read_model_from_rows
 
 
-def _started_event(*, source_trade_event_id: str = "assign-put") -> dict:
-    return build_legacy_wheel_event(
-        event_id="wheel-start-1",
-        account="lx",
-        lot_id="assigned-stock-assign-put",
-        event_type="wheel_started",
-        occurred_at_ms=2_000,
-        recorded_at_ms=2_001,
-        source_trade_event_id=source_trade_event_id,
-        payload={"request_id": "assignment:assign-put"},
-    )
+def _v2_call_branch_events(*, source_trade_event_id: str = "assign-put") -> list[dict]:
+    return [
+        build_wheel_branch_created_event(
+            account="lx",
+            source_assignment_event_id=source_trade_event_id,
+            direction="call",
+            occurred_at_ms=2_000,
+            recorded_at_ms=2_001,
+            symbol="NVDA",
+            contracts=1,
+            multiplier=100,
+            multiplier_source="broker_settlement_pair",
+            multiplier_evidence_hash="a" * 64,
+            currency="USD",
+            principal_anchor=None,
+            lot_id="assigned-stock-assign-put",
+            lifecycle_status="active",
+        ),
+    ]
 
 
 def _assignment_trade() -> dict:
@@ -55,7 +62,7 @@ def _assignment_trade() -> dict:
     }
 
 
-def test_current_wheel_event_requires_version_and_persisted_history_is_explicit() -> None:
+def test_current_wheel_event_requires_version_and_rejects_v1() -> None:
     current = build_wheel_event(
         event_id="current-v2",
         account="lx",
@@ -65,46 +72,35 @@ def test_current_wheel_event_requires_version_and_persisted_history_is_explicit(
         recorded_at_ms=2_001,
         payload={"request_id": "current"},
     )
-    legacy = _started_event()
-    versionless = dict(legacy)
+    versionless = dict(current)
     versionless.pop("event_schema_version")
 
     assert current["event_schema_version"] == "wheel_event.v2"
-    assert legacy["event_schema_version"] == "wheel_event.v1"
-    assert wheel_event_payload_hash(legacy) == (
-        "7c415b447b4938866c6e0e0a0c964be534564d59e98644f66f3a95786948a60c"
-    )
     with pytest.raises(ValueError, match="requires event_schema_version"):
         normalize_wheel_event(versionless)
     with pytest.raises(ValueError, match="requires event_schema_version"):
         wheel_event_payload_hash(versionless)
-    assert normalize_persisted_wheel_event(versionless) == legacy
-
-    legacy_branch = project_wheel_branches(
-        [legacy], [_assignment_trade()], [], _assigned_stock(), 3_000
-    )[0]
-    legacy_continuation = plan_wheel_manual_end(
-        legacy_branch,
-        "legacy-end",
-        "tester",
-        occurred_at_ms=3_000,
-        recorded_at_ms=3_001,
-        account="lx",
-    )
-    assert legacy_branch["legacy_call_adapter"] is True
-    assert legacy_continuation["event_schema_version"] == "wheel_event.v1"
+    with pytest.raises(ValueError, match="requires event_schema_version"):
+        normalize_persisted_wheel_event(versionless)
+    v1_row = {**current, "event_schema_version": "wheel_event.v1"}
+    with pytest.raises(ValueError, match="unsupported wheel event schema"):
+        normalize_wheel_event(v1_row)
 
 
 def _legacy_wheel_start(event_id: str) -> dict:
-    return build_legacy_wheel_event(
-        event_id=event_id,
-        account="lx",
-        lot_id="assigned-stock-legacy",
-        event_type="wheel_started",
-        occurred_at_ms=2_000,
-        recorded_at_ms=2_001,
-        payload={"request_id": "legacy-assignment"},
-    )
+    """Raw legacy v1 row shape for SQLite schema-rejection tests."""
+    return {
+        "event_id": event_id,
+        "account": "lx",
+        "stock_lot_id": "assigned-stock-legacy",
+        "event_type": "wheel_started",
+        "occurred_at_ms": 2_000,
+        "recorded_at_ms": 2_001,
+        "intent_id": None,
+        "source_trade_event_id": None,
+        "payload": {"request_id": "legacy-assignment"},
+        "payload_hash": "a" * 64,
+    }
 
 
 def _assigned_stock(*, remaining: int = 100) -> dict:
@@ -185,15 +181,16 @@ def test_wheel_projection_is_order_independent_and_tracks_linked_call() -> None:
         "fields": _call_lot_fields(status="open", contracts_open=1),
     }
     call_trade = _call_open_trade()
-    first = project_wheel_lifecycles(
-        [_started_event()],
+    events = _v2_call_branch_events()
+    first = project_wheel_branches(
+        events,
         [_assignment_trade(), call_trade],
         [call_lot],
         _assigned_stock(),
         3_000,
     )[0]
-    replay = project_wheel_lifecycles(
-        [_started_event(), _started_event()],
+    replay = project_wheel_branches(
+        [*reversed(events), events[0]],
         [call_trade, _assignment_trade()],
         [call_lot],
         _assigned_stock(),
@@ -202,74 +199,9 @@ def test_wheel_projection_is_order_independent_and_tracks_linked_call() -> None:
 
     assert first == replay
     assert first["lifecycle_status"] == "active"
-    assert first["phase"] == "call_open"
+    assert first["phase"] == "option_open"
     assert first["integrity_status"] == "trusted"
-    assert first["active_call_lot_ids"] == ["call-lot-1"]
-
-
-def test_durable_attribution_conflict_rejects_incomplete_legacy_proof() -> None:
-    from domain.domain.trade_execution import execution_identity_from_input
-    execution = {"external_id_namespace": "futu.deal", "external_execution_id": "call-fill",
-                 "broker_account_ref": {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}}
-    call = _call_open_trade()
-    call["raw_payload"] = {**call.get("raw_payload", {}), "execution_input": execution}
-    common = dict(account="lx", lot_id="assigned-stock-assign-put", occurred_at_ms=2500, recorded_at_ms=2500)
-    conflict = build_wheel_event(event_id="conflict", event_type="wheel_attribution_conflict", **common,
-        payload={"actor": "intake", "request_id": "conflict:1", "branch_generation_hash": "generation",
-                 "input_hash": "input", "execution_keys": [execution_identity_from_input(execution)]})
-    def project(events, evidence=()):
-        return project_wheel_lifecycles(events, [_assignment_trade(), call, *evidence],
-            [{"record_id": "call-lot-1", "fields": _call_lot_fields(status="open", contracts_open=1)}],
-            _assigned_stock(), 4000)[0]
-    blocked = project([_started_event(), conflict])
-    assert blocked["integrity_status"] != "trusted"
-    assert "strategy_attribution_conflict" in blocked["reason_codes"]
-    assert blocked["active_call_lot_ids"] == ["call-lot-1"]
-    resolution = build_wheel_event(event_id="resolved", event_type="wheel_attribution_conflict_resolved", **common,
-        payload={"actor": "operator", "request_id": "resolve:1", "branch_generation_hash": "generation",
-                 "input_hash": "input", "conflict_event_id": "conflict", "resolution_evidence_event_id": "manual-decision"})
-    assert project([resolution, conflict, _started_event()])["integrity_status"] != "trusted"
-    unrelated = {"event_id": "manual-decision", "event_type": "adjust", "event_time_ms": 2500}
-    assert project([resolution, conflict, _started_event()], [unrelated])["integrity_status"] != "trusted"
-    proof = {**unrelated, "source": "wheel_linkage", "target_lot_id": call["lot_id"], "contract_key": {"account": "lx"},
-             "raw_payload": {"actor": "operator", "attribution_request_id": "control:keep-wheel", "attribution_origin": "manual",
-                             "attribution_candidate_id": "wheel:assigned-stock-assign-put"}}
-    still_blocked = project([resolution, conflict, _started_event()], [proof])
-    assert still_blocked["integrity_status"] != "trusted"
-    assert "strategy_attribution_conflict" in still_blocked["reason_codes"]
-    wrong = build_wheel_event(event_id="wrong-resolution", event_type="wheel_attribution_conflict_resolved",
-        **common, payload={**resolution["payload"], "conflict_event_id": "unknown"})
-    assert "invalid_attribution_conflict_resolution" in project([_started_event(), conflict, wrong])["reason_codes"]
-
-
-def test_wheel_projection_fails_closed_when_called_away_event_is_missing() -> None:
-    closed_call = {
-        "record_id": "call-lot-1",
-        "fields": _call_lot_fields(status="close", contracts_open=0),
-    }
-    call_assignment = {
-        "event_id": "assign-call",
-        "event_type": "assignment",
-        "event_time_ms": 3_000,
-        "target_lot_id": "call-lot-1",
-        "account": "lx",
-        "symbol": "NVDA",
-        "option_type": "call",
-        "position_side": "short",
-        "multiplier": 100,
-    }
-
-    batch = project_wheel_lifecycles(
-        [_started_event()],
-        [_assignment_trade(), _call_open_trade(), call_assignment],
-        [closed_call],
-        _assigned_stock(remaining=0),
-        4_000,
-    )[0]
-
-    assert batch["integrity_status"] == "conflict"
-    assert batch["phase"] is None
-    assert "called_away_event_missing" in batch["reason_codes"]
+    assert first["active_option_lot_ids"] == ["call-lot-1"]
 
 
 def test_repository_appends_wheel_event_once_and_reads_it_in_same_snapshot(
@@ -305,15 +237,21 @@ def test_repository_appends_wheel_event_once_and_reads_it_in_same_snapshot(
         item for item in repo.list_trade_events() if item["event_type"] == "assignment"
     )
     lot_id = f"assigned-stock-{assignment['event_id']}"
-    event = build_legacy_wheel_event(
-        event_id=f"wheel-start-{assignment['event_id']}",
+    event = build_wheel_branch_created_event(
         account="lx",
-        lot_id=lot_id,
-        event_type="wheel_started",
+        source_assignment_event_id=assignment["event_id"],
+        direction="call",
         occurred_at_ms=2_000,
         recorded_at_ms=2_001,
-        source_trade_event_id=assignment["event_id"],
-        payload={"request_id": f"assignment:{assignment['event_id']}"},
+        symbol="NVDA",
+        contracts=1,
+        multiplier=100,
+        multiplier_source="broker_settlement_pair",
+        multiplier_evidence_hash="a" * 64,
+        currency="USD",
+        principal_anchor=None,
+        lot_id=lot_id,
+        lifecycle_status="active",
     )
     with repo._connect() as conn:
         conn.execute("BEGIN IMMEDIATE")
@@ -325,10 +263,9 @@ def test_repository_appends_wheel_event_once_and_reads_it_in_same_snapshot(
     model = build_wheel_read_model(repo, "lx", 3_000)
 
     assert rows["account_wheel_events"] == [event]
-    assert event["event_schema_version"] == "wheel_event.v1"
+    assert event["event_schema_version"] == "wheel_event.v2"
     assert event["wheel_branch_id"] == lot_id
     assert model["batches"][0]["stock_lot_id"] == lot_id
-    assert model["batches"][0]["phase"] == "ready"
     with repo._connect() as conn, pytest.raises(sqlite3.IntegrityError):
         conn.execute(
             "UPDATE wheel_events SET occurred_at_ms = 9 WHERE event_id = ?",
@@ -494,7 +431,6 @@ def test_repository_rejects_wheel_event_v1_without_changing_facts(
     before = db_path.read_bytes()
     with pytest.raises(RuntimeError, match="wheel_events has a legacy schema") as error:
         SQLiteOptionPositionsRepository(db_path)
-    assert "lot-identity-migration inventory" in str(error.value)
     assert "separately authorized historical migration code" in str(error.value)
     assert "apply" not in str(error.value)
     assert db_path.read_bytes() == before
@@ -946,40 +882,19 @@ def test_wheel_put_candidate_fails_closed_and_ranks_remainder_first() -> None:
     assert tuple(higher["sort_tuple"]) < tuple(lower["sort_tuple"])
 
 
-def test_wheel_assignment_requires_exact_event_units_without_lot_fallback():
-    from domain.domain.wheel import build_legacy_wheel_started_event_from_assignment
-
-    event = {**_assignment_trade(), "contracts": 1, "raw_payload": {
-        "stock_settlement": {"side": "buy", "shares": 100, "price": 10},
-    }}
-    lot = {"fields": {"contract_key": {"option_type": "put"}, "position_side": "short", "multiplier": 100}}
-    assert build_legacy_wheel_started_event_from_assignment(
-        event, lot, recorded_at_ms=3000
-    )
-    for patch in (
-        {"multiplier": "100.5"},
-        {"multiplier": None},
-        {"raw_payload": {"stock_settlement": {"side": "buy", "shares": 100.5, "price": 10}}},
-        {"raw_payload": {"stock_settlement": {"side": "buy", "shares": 0, "stock_qty": 100, "price": 10}}},
-    ):
-        with pytest.raises(ValueError):
-            build_legacy_wheel_started_event_from_assignment(
-                {**event, **patch}, lot, recorded_at_ms=3000
-            )
-
-
 def test_wheel_invalid_intent_units_are_unknown_and_block_the_batch():
-    intent = build_legacy_wheel_event(
-        event_id="invalid-units", account="lx", lot_id="assigned-stock-assign-put",
+    intent = build_wheel_event(
+        event_id="invalid-units", account="lx",
+        wheel_branch_id="assigned-stock-assign-put", lot_id="assigned-stock-assign-put",
         event_type="wheel_call_intent_created", occurred_at_ms=2100, recorded_at_ms=2101,
         intent_id="intent-invalid-units",
         payload={"contracts": 1, "multiplier": "100.5", "expires_at_ms": 9000},
     )
-    batch = project_wheel_lifecycles(
-        [_started_event(), intent], [_assignment_trade()], [], _assigned_stock(), 3000,
+    batch = project_wheel_branches(
+        [*_v2_call_branch_events(), intent], [_assignment_trade()], [], _assigned_stock(), 3000,
     )[0]
     assert batch["integrity_status"] == "conflict"
-    assert batch["phase"] is None
+    assert batch["phase"] == "conflict"
     assert batch["active_intent_reserved_shares"] is None
     assert "wheel_intent_units_invalid" in batch["reason_codes"]
     from domain.domain.wheel import project_wheel_coverage

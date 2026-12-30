@@ -79,24 +79,26 @@ def _repo_with_assignment(
     )
     assignment_event_id = str(result["result"]["event_id"])
     if wheel_start_enabled:
-        from domain.domain.wheel import build_legacy_wheel_started_event_from_assignment
+        from domain.domain.wheel import build_wheel_branch_created_event
 
-        assignment = next(
-            row
-            for row in repo.list_trade_events()
-            if row["event_id"] == assignment_event_id
-        )
-        source_put_lot = next(
-            row
-            for row in repo.list_position_lots()
-            if row["record_id"] == put_lot_id
-        )
-        with repo._writer_connection(begin_immediate=True) as conn:  # noqa: SLF001 - explicit legacy Wheel history fixture
+        stock_lot = f"assigned-stock-{assignment_event_id}"
+        with repo._writer_connection(begin_immediate=True) as conn:
             repo.append_wheel_event_once(
-                build_legacy_wheel_started_event_from_assignment(
-                    assignment,
-                    source_put_lot,
+                build_wheel_branch_created_event(
+                    account="lx",
+                    source_assignment_event_id=assignment_event_id,
+                    direction="call",
+                    occurred_at_ms=2_000,
                     recorded_at_ms=2_000,
+                    symbol="NVDA",
+                    contracts=1,
+                    multiplier=100,
+                    multiplier_source="broker_settlement_pair",
+                    multiplier_evidence_hash="a" * 64,
+                    currency="USD",
+                    principal_anchor=None,
+                    lot_id=stock_lot,
+                    lifecycle_status="active",
                 ),
                 conn=conn,
             )
@@ -1764,7 +1766,7 @@ def test_assignment_void_rejects_ended_wheel_then_allows_legally_voided_wheel_hi
     start_event_id = next(
         str(row["event_id"])
         for row in wheel_events
-        if row["event_type"] == "wheel_started"
+        if row["event_type"] == "wheel_branch_created"
     )
     before = _durable_ledger_state(repo)
     _bind_cli_repo(monkeypatch, cli, repo, tmp_path / "data.json")
