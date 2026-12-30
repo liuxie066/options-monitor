@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import contextlib
 import multiprocessing
 import os
 from pathlib import Path
@@ -11,6 +12,7 @@ from collections.abc import Sequence
 
 _REPO_ROOT = str(Path(__file__).resolve().parents[3])
 _ORIGINAL_MP_GET_CONTEXT = multiprocessing.get_context
+_SIGTERM_EXIT_CODE = 128 + int(signal.SIGTERM)
 
 
 def _coerce_exit_code(value: object) -> int:
@@ -34,9 +36,13 @@ def hard_exit(code: int) -> None:
 def _trade_intake_child(argv: Sequence[str]) -> None:
     code = 1
     try:
-        from src.application.trades.auto_intake import main
+        from src.application.trades import auto_intake
 
-        code = _coerce_exit_code(main(list(argv)))
+        token = auto_intake._SUPERVISED_SIGTERM_EXIT_CODE.set(_SIGTERM_EXIT_CODE)
+        try:
+            code = _coerce_exit_code(auto_intake.main(list(argv)))
+        finally:
+            auto_intake._SUPERVISED_SIGTERM_EXIT_CODE.reset(token)
     except SystemExit as exc:
         code = _coerce_exit_code(exc.code)
     except BaseException as exc:
@@ -58,6 +64,16 @@ def _parent_exit_code(child_exit_code: int | None) -> int:
     if child_exit_code < 0:
         return min(128 + abs(child_exit_code), 255)
     return _coerce_exit_code(child_exit_code)
+
+
+def _supervisor_exit_code(
+    child_exit_code: int | None,
+    *,
+    sigterm_received: bool,
+) -> int:
+    if sigterm_received and child_exit_code in (0, -signal.SIGTERM, _SIGTERM_EXIT_CODE):
+        return 0
+    return _parent_exit_code(child_exit_code)
 
 
 def _child_command(argv: Sequence[str]) -> list[str]:
@@ -89,18 +105,28 @@ def _run_subprocess_trade_intake(argv: Sequence[str]) -> int:
     child: subprocess.Popen[bytes] | None = None
     previous_sigterm = None
     installed_sigterm = False
+    sigterm_received = False
+    defer_sigterm_raise = False
+    stopping_child = False
 
     def _stop_child() -> None:
+        nonlocal stopping_child
+        stopping_child = True
         if child is not None and child.poll() is None:
-            child.terminate()
+            with contextlib.suppress(ProcessLookupError):
+                child.terminate()
             try:
                 child.wait(timeout=5)
             except subprocess.TimeoutExpired:
-                child.kill()
+                with contextlib.suppress(ProcessLookupError):
+                    child.kill()
                 child.wait()
 
     def _handle_sigterm(_signum: int, _frame: object) -> None:
-        raise _SupervisorSignalStop()
+        nonlocal sigterm_received
+        sigterm_received = True
+        if not stopping_child and not defer_sigterm_raise:
+            raise _SupervisorSignalStop()
 
     try:
         previous_sigterm = signal.signal(signal.SIGTERM, _handle_sigterm)
@@ -110,26 +136,37 @@ def _run_subprocess_trade_intake(argv: Sequence[str]) -> int:
         pass
 
     try:
-        child = subprocess.Popen(_child_command(argv), env=_subprocess_env())
-        while True:
-            try:
-                child.wait()
-                break
-            except KeyboardInterrupt:
-                _stop_child()
-                return 0
-            except _SupervisorSignalStop:
-                _stop_child()
-                break
+        defer_sigterm_raise = True
+        try:
+            child = subprocess.Popen(_child_command(argv), env=_subprocess_env())
+        finally:
+            defer_sigterm_raise = False
+        if sigterm_received:
+            _stop_child()
+        else:
+            while True:
+                try:
+                    child.wait()
+                    break
+                except KeyboardInterrupt:
+                    _stop_child()
+                    return 0
+                except _SupervisorSignalStop:
+                    _stop_child()
+                    break
     except _SupervisorSignalStop:
+        if child is None:
+            return 0
         _stop_child()
-        return _parent_exit_code(-signal.SIGTERM)
     finally:
         if installed_sigterm:
             signal.signal(signal.SIGTERM, previous_sigterm)
         if child is not None and child.poll() is None:
             _stop_child()
-    return _parent_exit_code(child.returncode if child is not None else None)
+    return _supervisor_exit_code(
+        child.returncode if child is not None else None,
+        sigterm_received=sigterm_received,
+    )
 
 
 def run_trade_intake_process(argv: Sequence[str]) -> int:

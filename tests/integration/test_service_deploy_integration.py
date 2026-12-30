@@ -1872,7 +1872,18 @@ def test_service_status_from_profile_checks_provider_with_injected_runner() -> N
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        return subprocess.CompletedProcess(command, 0, stdout="active\n", stderr="")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "Id=options-monitor-trade-intake.service\n"
+                "ActiveState=active\n"
+                "UnitFileState=enabled\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            ),
+            stderr="",
+        )
 
     out = service_status_from_profile(
         {
@@ -1886,7 +1897,17 @@ def test_service_status_from_profile_checks_provider_with_injected_runner() -> N
 
     assert out["status_checked"] is True
     assert out["services"][0]["status"] == "ok"
-    assert calls == [["systemctl", "is-active", "options-monitor-trade-intake.service"]]
+    assert out["services"][0]["result"] == "success"
+    assert out["services"][0]["exec_main_status"] == "0"
+    assert calls == [
+        [
+            "systemctl",
+            "show",
+            "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--",
+            "options-monitor-trade-intake.service",
+        ]
+    ]
 
 def test_service_status_from_profile_can_check_systemd_enabled_state() -> None:
     from src.application.service_deploy import service_status_from_profile
@@ -1895,9 +1916,18 @@ def test_service_status_from_profile_can_check_systemd_enabled_state() -> None:
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        if list(command)[1] == "is-enabled":
-            return subprocess.CompletedProcess(command, 0, stdout="enabled\n", stderr="")
-        return subprocess.CompletedProcess(command, 0, stdout="active\n", stderr="")
+        return subprocess.CompletedProcess(
+            command,
+            0,
+            stdout=(
+                "Id=options-monitor-wechat-clawbot.service\n"
+                "ActiveState=active\n"
+                "UnitFileState=enabled\n"
+                "Result=success\n"
+                "ExecMainStatus=0\n"
+            ),
+            stderr="",
+        )
 
     out = service_status_from_profile(
         {
@@ -1912,10 +1942,17 @@ def test_service_status_from_profile_can_check_systemd_enabled_state() -> None:
     service = out["services"][0]
     assert service["status"] == "ok"
     assert service["active"]["stdout"] == "active"
+    assert service["active"]["result"] == "success"
+    assert service["active"]["exec_main_status"] == "0"
     assert service["enabled"]["stdout"] == "enabled"
     assert calls == [
-        ["systemctl", "is-active", "options-monitor-wechat-clawbot.service"],
-        ["systemctl", "is-enabled", "options-monitor-wechat-clawbot.service"],
+        [
+            "systemctl",
+            "show",
+            "--property=Id,ActiveState,UnitFileState,Result,ExecMainStatus",
+            "--",
+            "options-monitor-wechat-clawbot.service",
+        ]
     ]
 
 def test_upgrade_activation_snapshot_captures_only_preexisting_paused_timers(
