@@ -140,7 +140,16 @@ CNY 为 null/partial；禁止用当前汇率补历史缺口。
 取得时间另列于 `quote_observed_at_ms` 与 mark 的 `available_at_ms`，不得回填成
 收盘时已经取得。凭证在下一正常时段开盘时失效，使用时再次校验日期、价格、代码、
 币种及可知时间；已有 v1 封存凭证的严格口径不变。日历查询窗口为当前市场日期前后
-14天；无法证明最近完整交易日或下一开盘时刻时返回缺口，不外推。
+14天，跨年窗口按年拆分查询并分别保留真实原生 `receipt` 与 `future_receipt`（不拼假行，
+次年 `rows` 须为原始 Python `list`）；已审核年份（2027 HK/US）的原生次年非空须与整个请求区间的
+完整交易日集和时段类型完全匹配（含首日之后漏日、周末、假日与半日市），并由 domain 按固定 SHA-256
+校验官方原始载荷后独立推导复验，冲突或异常/不完整一律拒绝。仅当年成功且次年严格
+`retcode==0`、`coverage_complete/pagination_complete is True`、`page_count==1`、原始 `rows==[]`
+时，才在独立字段 `scheduled_next_year` 传入经单源 SHA-256 校验的已审核次年计划（含官方原始载荷），
+并由 domain 独立复验推导完整区间防篡改；原生无 following 开盘时方可用于确定下一开盘失效边界（当地 2027-01-04 09:30），
+跨年午休等盘中休市时段 fail closed（半日市仍按实际收盘时间生效），领域层同时按实际年份拒绝
+单段跨年日历并要求分段首段保持单年内（v1 独立路径不变）；
+无法证明最近完整交易日、2028 未覆盖年份或下一开盘时刻缺失时仍返回缺口，不外推。
 
 `quote_refresh.received_symbols` 仅表示收到观测，`qualified_symbols` 与
 `refreshed_symbols` 表示最终估值时确实可用；`observation_status` 留存各标的原观测

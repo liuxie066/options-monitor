@@ -305,7 +305,8 @@ OM 升级不会自动刷新已建立的 Hermes 会话工具清单。若旧会话
 stdout。
 
 休市时按需读取富途快照，并以完整交易日历核验正股源日期属于最近有效交易日；支持收盘后、
-周末、节假日及港股午休，下一常规时段开市即停止沿用。`data_quality.mode=closed_market_reference`
+周末、节假日及同年港股午休（跨年交易日历在午休等盘中休市时段 fail closed，半日市仍按实际
+收盘时间生效），下一常规时段开市即停止沿用。`data_quality.mode=closed_market_reference`
 表示“休市参考”，同时返回 `reference_date`、`underlying_observed_at` 和 `valid_until`；
 `evaluated_at` 仅表示本次评估时间，不替代源时间；候选 `snapshot_received_at` 保留本次快照接收时间。
 期权快照仍须在本次决策前 300 秒内取得，

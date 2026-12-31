@@ -15,6 +15,10 @@ from domain.domain.vol_estimators import (
     evaluate_vol_regime_diagnostics,
 )
 from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.application.scheduled_market_calendar import (
+    REVIEWED_SCHEDULED_CALENDARS as _SCHEDULED_CALENDARS,
+    load_reviewed_scheduled_calendar,
+)
 from src.infrastructure.io_utils import atomic_write_json
 from src.infrastructure.futu_gateway import check_fetch_control
 
@@ -30,19 +34,6 @@ TERM_MATCHED_RV_SCHEMA = "term_matched_rv.v1"
 QFQ_HISTORY_CACHE_SCHEMA = "opend_qfq_history_cache.v3"
 QFQ_HISTORY_AUTYPE = "QFQ"
 QFQ_RECHECK_SESSIONS = 5
-# Pinned, reviewed schedules only; market differences live in these data snapshots.
-_SCHEDULED_CALENDARS = {
-    ("HK", 2027): (
-        Path(__file__).with_name("hkex_hk_securities_2027.json"),
-        "e463ac66d3805e33180a0286dc392e2f3fa49c5c08b899106314828b39de20e2",
-        "hkex_scheduled_securities",
-    ),
-    ("US", 2027): (
-        Path(__file__).with_name("us_equities_2027.json"),
-        "e9015474bb3d792ceaa982d6a3cb039e3d529200116f32a228ba50847a3e8d4c",
-        "nyse_scheduled_equities_broker_nasdaq_applicability",
-    ),
-}
 
 
 @dataclass(frozen=True)
@@ -593,26 +584,20 @@ def _calendar_row_date(row: dict[str, Any]) -> str:
 
 
 def _scheduled_calendar(market: str, year: int) -> tuple[dict[date, str], dict[str, Any]]:
-    path, expected_hash, source = _SCHEDULED_CALENDARS[(market, year)]
-    payload = json.loads(path.read_text(encoding="utf-8"))
-    if _hash_values(payload) != expected_hash:
-        raise ValueError("scheduled calendar source snapshot integrity mismatch")
-    start, end = date.fromisoformat(payload["coverage_start"]), date.fromisoformat(payload["coverage_end"])
-    if payload["market"] != market or start != date(year, 1, 1) or end != date(year, 12, 31):
-        raise ValueError("scheduled calendar market/year coverage mismatch")
-    closed = {date.fromisoformat(value) for value in payload["closed_dates"]}
-    half = {date.fromisoformat(value) for value in payload["half_days"]}
-    sessions = {}
-    cursor = start
-    while cursor <= end:
-        if cursor.weekday() not in payload["weekend_closed"] and cursor not in closed:
-            sessions[cursor] = "HALF" if cursor in half else "WHOLE"
-        cursor += timedelta(days=1)
-    return sessions, {"source": source, "dataset_version": payload["dataset_version"],
-        "dataset_hash": expected_hash, "source_document": payload["source"],
-        "attested_coverage_start": start.isoformat(), "attested_coverage_end": end.isoformat(),
-        "session_type_granularity": "full_or_half", "scheduled_session_count": len(sessions),
-        "input_hash": _hash_values([[day.isoformat(), kind] for day, kind in sessions.items()])}
+    reviewed = load_reviewed_scheduled_calendar(market, year)
+    if reviewed is None:
+        raise KeyError((market, year))
+    return dict(reviewed.sessions), {
+        "source": reviewed.source,
+        "dataset_version": reviewed.dataset_version,
+        "dataset_hash": reviewed.dataset_hash,
+        "source_document": dict(reviewed.source_document),
+        "attested_coverage_start": reviewed.coverage_start.isoformat(),
+        "attested_coverage_end": reviewed.coverage_end.isoformat(),
+        "session_type_granularity": "full_or_half",
+        "scheduled_session_count": len(reviewed.sessions),
+        "input_hash": reviewed.input_hash,
+    }
 
 
 def _future_calendar_agrees(rows: list[dict[str, Any]], schedule: dict[date, str]) -> bool:

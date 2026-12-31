@@ -73,7 +73,7 @@
 | 已有 Covered Call 上移、净现金、股票覆盖 | `src/application/short_put_roll.py::covered_call_roll_candidates`；纯策略 `domain/domain/position_advice/covered_call_roll.py`；既有交割义务覆盖 `domain/domain/risk_capacity.py::evaluate_covered_call_stock_coverage` | 共用 Put 的取数/费用/报价证据；先以 portfolio owner 合格股票快照核对同账户券商/标的/币种的全部未关闭 Call。新 strike 严格更高、到期不早于旧仓（允许同日）；扣费净收入须严格大于零，按净现金年化排序，资金分母为现价×覆盖股数。条件性交股改善不是实现利润。 | [CC 滚仓契约](CLOSE_ADVICE_CONTRACT.md#covered-call-上滚主动查询)；`tests/test_covered_call_roll_policy.py`、`tests/test_covered_call_roll_service.py`、`tests/test_covered_call_roll_cli.py` |
 | Tick 持仓滚仓与统一读取 | `src/application/close_advice_required_data.py::build_close_advice_required_data_plan`；同批评估 `src/application/short_put_roll.py::evaluate_frozen_position_roll`；封存报告 `src/application/close_advice_runner.py::run_close_advice`；Tool `position_advice_read` | 按标的方向 max_dte（默认 60）扩展现有预取；旧腿与目标合约共用同轮行情，CC 读取绑定 run/account/config 的股票证明。滚仓结果独立保存于 `roll_advice`，进入 Daily Brief 持仓和既有通知递送状态；候选 `per_contract` 由同一评估入口复用费用及纯策略按 1 手计算，通知合并同一动作并显示合计手数和每手收益。纯读 Tool 消费同一份最新 Brief，保留 partial/none/unable 与报价有效期。 | [持仓建议](CLOSE_ADVICE_CONTRACT.md)；`tests/test_tick_position_roll_pipeline.py`、`tests/test_tick_position_advice_views.py`、`tests/test_position_advice_read.py` |
 | 单腿开仓、candidate、收益、filter/rank | `domain/domain/engine/candidate_engine.py::calculate_opening_candidate_metrics`、`domain/domain/engine/candidate_engine.py::evaluate_opening_candidate_policy`、`domain/domain/engine/candidate_engine.py::rank_candidate_rows` | 规范化 OpenD 输入进入同一开仓计算、策略判定与排序；bid/ask、乘数、匹配波动率、价格取整和缺失语义保持原合同。普通 CSP/CC 的 delta 来源验证和上限硬筛由同一策略判定 owner 执行，不加入排序；组合策略仍进入其既有策略 owner。 | [候选策略](candidate_strategy.md)、[策略架构](STRATEGY_ARCHITECTURE.md)；`tests/test_candidate_engine_phase2_contract.py`、`tests/test_candidate_engine_parity.py` |
-| 期限匹配 RV、HK/US 共同跨年交易日历 | `src/application/short_vol_metrics.py::fetch_realized_volatility_snapshot`；离线来源 `src/application/hkex_hk_securities_2027.json`、`src/application/us_equities_2027.json` | 历史已完成前复权日线和当年交易日仍由 OpenD 提供；HK/US 共用按市场与下一年度注册的快照补齐流程；2027 HK 来源为 HKEX CT/077/26，US 来源为 NYSE 官方日期＋TradeStation Nasdaq 适用声明（非 Nasdaq 独立官方确认）。保留固定数据摘要、来源身份、适用限制与覆盖；原始 OpenD 缓存按市场/交易年隔离。半日市计一个日线 session；来源冲突、损坏、查询异常和未覆盖年份按到期档保留缺口，不替换 RV 公式或外推日历。 | [期限匹配 RV](candidate_strategy.md#7-期限匹配-rv)；`tests/test_short_vol_metrics.py`、`tests/test_short_vol_provider_evidence.py`、`tests/test_cross_year_rv.py`、`tests/test_cross_year_rv_flow.py`；候选缺口由 `opening_candidate_snapshot.py::candidate_universe_summary` 传至 Daily Brief |
+| 期限匹配 RV、HK/US 共同跨年交易日历 | `src/application/short_vol_metrics.py::fetch_realized_volatility_snapshot`；单源审核日历 `src/application/scheduled_market_calendar.py::load_reviewed_scheduled_calendar`、`src/application/scheduled_market_calendar.py::build_scheduled_next_year_calendar`；离线来源 `src/application/hkex_hk_securities_2027.json`、`src/application/us_equities_2027.json` | 历史已完成前复权日线和当年交易日仍由 OpenD 提供；HK/US 共用按市场与下一年度注册并做 SHA-256 校验的单源快照（`REVIEWED_SCHEDULED_CALENDARS`）；2027 HK 来源为 HKEX CT/077/26，US 来源为 NYSE 官方日期＋TradeStation Nasdaq 适用声明（非 Nasdaq 独立官方确认）。保留固定数据摘要、来源身份、适用限制与覆盖；原始 OpenD 缓存按市场/交易年隔离。半日市计一个日线 session；来源冲突、损坏、查询异常和未覆盖年份（如 2028）按到期档保留缺口，不替换 RV 公式或外推日历。 | [期限匹配 RV](candidate_strategy.md#7-期限匹配-rv)；`tests/test_short_vol_metrics.py`、`tests/test_short_vol_provider_evidence.py`、`tests/test_cross_year_rv.py`、`tests/test_cross_year_rv_flow.py`、`tests/test_cross_year_closed_market_calendar.py`；候选缺口由 `opening_candidate_snapshot.py::candidate_universe_summary` 传至 Daily Brief |
 | 内部策略核心、replaceable template、policy identity | `domain/domain/strategy_core.py::{resolve_strategy,calculate_metrics,calculate_constraints,evaluate_candidates}`；早期容量 `calculate_capacity`，已评价集合 `rank_candidates` / `explain_rank`；运行身份 `domain/domain/strategy_core.py::runtime_identity` | 普通 CSP/CC 纯计算；代码内有限版本模板替换政策，资格与财务指标共享。应用先合并配置并冻结事实；扫描的 `decision_now_utc` 随规范化输入封存，离线指标入口读取它或校验显式时间一致；旧快照缺失时不可自动恢复历史时钟。新执行精确查找实现，封存历史读取不要求实现仍存在。运行身份返回 source 模式与核心版本；不含独立 wheel 发行、回测、外部模板加载或 Combo 新入口。 | [核心边界](candidate_strategy.md#21-可复用-csp--cc-核心)；`tests/test_strategy_core.py` |
 | 指定标的卖出开仓查询、option_candidates、批量候选 | 注册 `src/application/agent_tools/candidate.py::OPTION_CANDIDATES_TOOL`；应用 `src/application/option_candidates.py::normalize_queries`、`option_candidates_tool`、`option_candidates_context` | 最多 5 项严格标准查询，支持请求级 `max_abs_delta`，复用 Candidate Engine；休市快照资格归 `domain/domain/opening_quote_policy.py::resolve_closed_market_reference`，只用于本查询，不放宽实时扫描。仅筛合约，不判断账户容量，财报只作注释。共享有界执行归 `src/application/read_execution.py`。 | [工具合同](TOOL_REFERENCE.md#指定标的卖出开仓候选)、[Bot](BOT_DESIGN.md#指定标的卖出开仓候选)；`tests/test_option_candidates_contract.py`、`tests/test_bot_read_execution.py`、`tests/test_candidate_engine_contract_only.py` |
 | 费用、fee、开仓估算 | `domain/domain/fee_calc.py::estimate_futu_option_sell_fee` | 候选阶段统一费用估算及版本/来源证据；不能拿候选估算冒充成交后的实际费用。成交和绩效复用持久化 fee provenance。 | [候选策略](candidate_strategy.md)、[绩效](OPTION_PERFORMANCE_DESIGN.md)；`tests/test_fee_calc.py` |
@@ -143,6 +143,22 @@ rows/breakdowns、收益率和胜率使用同一批份额。`basis=opening_cohor
 正股当前收盘估值的 v2 凭证由同一 owner 的 `completed_stock_close_reference` /
 `completed_daily_close_market` 构造并经 `eligible_stock_marks` 复验；它保留本次取得
 未复权日线的真实 available 时间，支持当天收盘后及次日盘前，下一正常开盘即失效。
+跨年窗口由 `opend_market_snapshot_fetching.py::fetch_market_calendar_receipts` 分年调用
+`get_trading_days_with_receipt`，保留真实原生 `receipt` 与 `future_receipt` 不拼接假行；
+次年 `rows` 须为原始 Python `list`（不先经 `to_dict` 转换空 DataFrame）。对已审核年份
+（2027 HK/US），原生次年非空须与整个请求区间的完整交易日集和时段类型完全匹配（含首日之后
+缺漏、周末、假日与半日市），并经独立 `reviewed_next_year_dataset` 原始载荷传至 domain 按固定
+SHA-256 推导复验，冲突或异常/不完整一律拒绝。仅当年成功且次年严格 `retcode==0`、
+`coverage_complete/pagination_complete is True`、`page_count==1` 且原始 `rows==[]`
+时，才在独立字段 `scheduled_next_year` 携带经 `scheduled_market_calendar.py` SHA-256 核验的
+已审核次年计划（含官方原始载荷 `dataset_payload`），并由 `domain/domain/scheduled_calendar_policy.py`
+在 `completed_stock_close_reference` / `completed_daily_close_market` / `eligible_stock_marks` 与
+`domain/domain/opening_quote_policy.py::resolve_closed_market_reference` 中按固定 SHA-256 复验
+原始载荷后独立推导完整区间（不复制日历表、不信任重算自报摘要）；仅原生无 following 开盘时使用
+计划，当地 2027-01-04 09:30 起失效，2028 未覆盖仍 fail closed，v1 封存凭证合同不变。
+跨年估值与跨年候选休市参考在午休等盘中休市时段均 fail closed；同年候选休市参考原有午休合同
+及半日市实际收盘时间保持不变。领域层同时按实际年份拒绝单段跨年日历并约束分段首段保持单年内，
+防止通过合并跨年单段绕过已审核次年复验或跨年午休门禁（`om.closed-market-carry.v1` 独立路径不变）。
 原生日历时段共用 `domain/domain/lifecycle_timing.py::regular_trading_intervals`，
 候选休市参考与估值不各建一份时段表。取数归共享
 `opend_market_snapshot_fetching.py::get_stock_valuation_quote`，经
@@ -152,7 +168,7 @@ rows/breakdowns、收益率和胜率使用同一批份额。`basis=opening_cohor
 复验原始凭证。原始 `get_underlier_observation(s)` 仍保留 market_closed，
 不将收盘价升级成交易/扫描可用的 ready 观测；低层裸快照字段读取不承担估值资格。
 见 [接货报价合同](ASSIGNED_STOCK_RETURN_DESIGN.md#as-of报价与历史)
-及 `tests/test_assigned_stock_completed_close.py`；已有 v1 语义不放宽。
+及 `tests/test_assigned_stock_completed_close.py`、`tests/test_cross_year_closed_market_calendar.py`；已有 v1 语义不放宽。
 
 2026-10-31 留存的历史封存 OM 规范化日历仍可通过 `om.legacy-normalized-calendar.v1` 校验，绑定 `snapshot_original.raw_json/sha256`、与原件一致的 `source_observed_at_utc` 和 `native_receipt_status=not_retained`；不重建券商回执，不改变原生日历合同，不补齐缺失行情。OM 生产绩效及期间现金流 owner 不受影响。
 
