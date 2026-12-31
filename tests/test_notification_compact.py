@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import csv
+from datetime import datetime
 from pathlib import Path
 
 import pytest
@@ -10,10 +11,11 @@ import pytest
 def test_build_notification_block_compact_sell_put() -> None:
     from src.application.notify_symbols import _build_notification_block_compact
 
+    current_year = datetime.now().year
     out = _build_notification_block_compact(
         symbol_name="腾讯",
         action_label="卖Put",
-        contract="2026-04-29 460",
+        contract=f"{current_year}-04-29 460",
         income_line="- 收益: 权利金=2.3 | 年化 12% | 净收 2300",
         contract_line="- 合约: 行权价=460 | 数量=1张(默认) | DTE=29",
         risk_line="- 风控: 风险=保守 | delta=0.25 | IV=0.45",
@@ -54,8 +56,17 @@ def test_format_alert_line_compact_sell_put_shows_event_risk() -> None:
 def test_fmt_date_compact_same_year() -> None:
     from src.application.notify_symbols import _fmt_date_compact
 
-    result = _fmt_date_compact("2026-04-29 460")
+    current_year = datetime.now().year
+    result = _fmt_date_compact(f"{current_year}-04-29 460")
     assert result == "@ 04-29"
+
+
+def test_fmt_date_compact_other_year() -> None:
+    from src.application.notify_symbols import _fmt_date_compact
+
+    next_year = datetime.now().year + 1
+    result = _fmt_date_compact(f"{next_year}-04-29 460")
+    assert result == f"@ {next_year}-04-29"
 
 
 def test_fmt_pct_compact() -> None:
