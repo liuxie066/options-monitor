@@ -473,3 +473,906 @@ def test_cross_version_retired_plugin_baseline_acceptance(target, legacy_install
     assert summary["status"] == expected_status
     selection_check = next(item for item in summary["checks"] if item["name"] == "plugin_selection_preserved")
     assert selection_check["status"] == expected_status
+
+
+@pytest.fixture
+def real_drift_target(tmp_path, monkeypatch):
+    import argparse
+    from functools import partial
+    from src.application import service_drift as drift_mod
+    from src.interfaces.cli import service_ops
+
+    releases = tmp_path / "releases"
+    old_release = releases / "1.0.0"
+    new_release = releases / "2.0.0"
+    old_release.mkdir(parents=True)
+    new_release.mkdir(parents=True)
+    (old_release / "VERSION").write_text("1.0.0\n", encoding="utf-8")
+    (new_release / "VERSION").write_text("2.0.0\n", encoding="utf-8")
+    stable = tmp_path / "current"
+    stable.symlink_to(old_release, target_is_directory=True)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    units = tmp_path / "systemd-units"
+    units.mkdir()
+    (runtime / "config.us.json").write_text(json.dumps({"accounts": ["lx"]}), encoding="utf-8")
+
+    bundle = service_deploy.render_service_bundle(
+        target="systemd",
+        repo_root=stable,
+        runtime_root=runtime,
+        accounts=["lx"],
+        markets=["us"],
+        config_paths={"us": runtime / "config.us.json"},
+        include_auto_upgrade=True,
+    )
+    for item in bundle["files"]:
+        if item["kind"] in {"systemd_service", "systemd_timer"}:
+            name = Path(item["install_path"]).name
+            (units / name).write_text(item["content"], encoding="utf-8")
+        elif item["kind"] == "service_profile":
+            (runtime / "service.profile.json").write_text(item["content"], encoding="utf-8")
+
+    timer_names = sorted(
+        Path(item["install_path"]).name
+        for item in bundle["files"]
+        if item["kind"] == "systemd_timer"
+    )
+    timer_states: dict[str, tuple[str, str]] = {
+        name: ("enabled", "active") for name in timer_names
+    }
+    paused_timer = "options-monitor-tick-us.timer"
+    stopped_timer = "options-monitor-auto-close-us.timer"
+    timer_states[paused_timer] = ("disabled", "inactive")
+    timer_states[stopped_timer] = ("enabled", "inactive")
+
+    mutating_systemctl_calls: list[list[str]] = []
+    drift_commands: list[list[str]] = []
+    state = SimpleNamespace(
+        calls=[],
+        drift_commands=drift_commands,
+        mutating_systemctl_calls=mutating_systemctl_calls,
+        timer_names=list(timer_names),
+        timer_states=timer_states,
+        paused_timer=paused_timer,
+        stopped_timer=stopped_timer,
+        failed="",
+    )
+
+    def _timer_property_rows(names: list[str]) -> list[dict[str, str]]:
+        rows = []
+        for name in names:
+            unit_file_state, active_state = timer_states[name]
+            row = {key: "" for key in acceptance.TIMER_PROPERTIES}
+            row.update(
+                Id=name,
+                LoadState="masked" if unit_file_state == "masked" else "loaded",
+                UnitFileState=unit_file_state,
+                ActiveState=active_state,
+                SubState="waiting" if active_state == "active" else "dead",
+                Result="success" if active_state != "failed" else "exit-code",
+            )
+            rows.append(row)
+        return rows
+
+    def _properties(rows: list[dict[str, str]]) -> str:
+        return "\n\n".join(
+            "\n".join(f"{key}={value}" for key, value in row.items()) for row in rows
+        ) + "\n"
+
+    def _fake_systemctl(command, **_kwargs):
+        cmd = list(command)
+        verb = next(
+            (
+                token
+                for token in cmd
+                if token
+                in {
+                    "is-enabled",
+                    "is-active",
+                    "show",
+                    "list-unit-files",
+                    "--failed",
+                    "enable",
+                    "disable",
+                    "start",
+                    "stop",
+                    "restart",
+                    "unmask",
+                    "mask",
+                    "daemon-reload",
+                }
+            ),
+            None,
+        )
+        if verb in {"enable", "disable", "start", "stop", "restart", "unmask", "mask", "daemon-reload"}:
+            mutating_systemctl_calls.append(cmd)
+            raise AssertionError(f"Read-only acceptance must never mutate systemd: {cmd}")
+        if verb == "is-enabled":
+            unit = cmd[-1]
+            val = timer_states[unit][0] if unit in timer_states else "enabled"
+            return subprocess.CompletedProcess(cmd, 0 if val == "enabled" else 1, stdout=val + "\n", stderr="")
+        if verb == "is-active":
+            unit = cmd[-1]
+            val = timer_states[unit][1] if unit in timer_states else "active"
+            return subprocess.CompletedProcess(cmd, 0 if val == "active" else 3, stdout=val + "\n", stderr="")
+        if verb == "show":
+            names = [token for token in cmd if token.endswith((".timer", ".service"))]
+            if "UnitFileState" in " ".join(cmd):
+                return subprocess.CompletedProcess(cmd, 0, stdout=_properties(_timer_property_rows(names)), stderr="")
+            rows = [
+                {
+                    "Id": name,
+                    "LoadState": "loaded",
+                    "ActiveState": "active",
+                    "SubState": "running",
+                    "Result": "success",
+                    "ExecMainStatus": "0",
+                    "MainPID": "4242",
+                    "NRestarts": "0",
+                    "WorkingDirectory": str(stable),
+                }
+                for name in names
+            ]
+            return subprocess.CompletedProcess(cmd, 0, stdout=_properties(rows), stderr="")
+        if verb == "list-unit-files":
+            output = "\n".join(f"{name} {timer_states[name][0]} disabled" for name in state.timer_names)
+            return subprocess.CompletedProcess(cmd, 0, stdout=output + "\n", stderr="")
+        if verb == "--failed":
+            return subprocess.CompletedProcess(cmd, 0, stdout=state.failed, stderr="")
+        raise AssertionError(f"Unexpected systemctl command: {cmd}")
+
+    monkeypatch.setenv("OM_SYSTEMD_UNIT_ROOT", str(units))
+    monkeypatch.setattr(service_upgrade, "service_drift", partial(drift_mod.service_drift, systemd_unit_root=units))
+
+    def _run_real_service_drift_cli(command: list[str]) -> subprocess.CompletedProcess[str]:
+        drift_commands.append(list(command))
+        parser = argparse.ArgumentParser()
+        service_ops.add_service_update_commands(parser.add_subparsers(dest="command"))
+        parsed = parser.parse_args(command[1:])
+        try:
+            response = service_ops.handle_service_update_command(
+                parsed,
+                service_drift_fn=partial(
+                    drift_mod.service_drift,
+                    systemd_unit_root=units,
+                    run_cmd=_fake_systemctl,
+                ),
+                capture_preserved_timer_activation_states_fn=partial(
+                    service_upgrade.capture_preserved_timer_activation_states,
+                    run_cmd=_fake_systemctl,
+                ),
+            )
+            rc = 0 if response.get("ok") is True else 2
+            return subprocess.CompletedProcess(command, rc, stdout=json.dumps(response), stderr="")
+        except agent_tool_contracts.AgentToolError as exc:
+            payload = agent_tool_contracts.build_response(
+                tool_name="om",
+                ok=False,
+                error=agent_tool_contracts.build_error_payload(exc),
+            )
+            return subprocess.CompletedProcess(command, 2, stdout=json.dumps(payload), stderr="")
+
+    def _plugin_rows(version: str) -> list[dict]:
+        return [
+            {
+                "id": key,
+                "distribution": item["distribution"],
+                "installed": True,
+                "compatible": True,
+                "version": version,
+                "source": "builtin" if item.get("delivery") == "builtin" else "managed",
+                "status": "builtin" if item.get("delivery") == "builtin" else "installed",
+            }
+            for key, item in plugin_runtime.PLUGINS.items()
+        ]
+
+    def _owner_inventory(**kwargs):
+        version = (kwargs["repo_root"] / "VERSION").read_text(encoding="utf-8").strip()
+        return {"ok": True, "plugins": _plugin_rows(version)}
+
+    owners = SimpleNamespace(
+        runtime=plugin_runtime,
+        contracts=agent_tool_contracts,
+        deploy=service_deploy,
+        distribution=SimpleNamespace(list_plugins=_owner_inventory),
+        upgrade=SimpleNamespace(
+            load_upgrade_status=service_upgrade.load_upgrade_status,
+            upgrade_status_path=service_upgrade.upgrade_status_path,
+            _restart_service_names=service_upgrade._restart_service_names,
+            _child_env_from_profile=service_upgrade._child_env_from_profile,
+            _post_upgrade_service_health=service_upgrade._post_upgrade_service_health,
+        ),
+    )
+
+    def _runner(command, **kwargs):
+        state.calls.append((list(command), kwargs))
+        if command[0] == "systemctl":
+            return _fake_systemctl(command, **kwargs)
+        if command[1:3] == ["-m", "pip"]:
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if command[1:3] == ["update", "verify"]:
+            payload = {
+                "schema_version": agent_tool_contracts.SCHEMA_VERSION,
+                "tool_name": "update.verify",
+                "ok": True,
+                "data": {"ok": True, "status": "ok"},
+                "warnings": [],
+                "error": None,
+            }
+            return subprocess.CompletedProcess(command, 0, stdout=json.dumps(payload), stderr="")
+        if command[1:3] == ["service", "drift"]:
+            return _run_real_service_drift_cli(command)
+        raise AssertionError(command)
+
+    def _verified_upgrade_payload(**overrides) -> dict:
+        reconcile = {
+            "checked": True,
+            "supported": True,
+            "provider": "systemd",
+            "confirmed": True,
+            "repo_root": str(stable),
+            "runtime_root": str(runtime.resolve()),
+            "profile_path": str((runtime / "service.profile.json").resolve()),
+            "activation_policy": "preserve-existing",
+            "preserved_activation_units": sorted([paused_timer, stopped_timer]),
+            "apply_errors": [],
+            "summary": {
+                "ok": True,
+                "status": "ok",
+                "error_count": 0,
+                "warning_count": 0,
+                "preserved_activation_count": 2,
+            },
+        }
+        payload = {
+            "schema_version": 1,
+            "operation": "upgrade",
+            "ok": True,
+            "status": "upgraded",
+            "confirmed": True,
+            "changed": True,
+            "symlink_switched": True,
+            "repo_root_is_symlink": True,
+            "repo_root": str(stable),
+            "runtime_root": str(runtime.resolve()),
+            "target_dir": str(new_release.resolve()),
+            "previous_dir": str(old_release.resolve()),
+            "current_version": "1.0.0",
+            "target_version": "2.0.0",
+            "activation_policy": "preserve-existing",
+            "preserve_activation_state": True,
+            "preserved_activation_units": sorted([paused_timer, stopped_timer]),
+            "runtime_prepare": {
+                "duration_seconds": 3,
+                "dependency_hash": "same-dependencies",
+                "installer": "cache",
+                "venv_reused": True,
+            },
+            "service_reconcile": reconcile,
+            "updated_at": "2026-12-30T12:00:00Z",
+        }
+        payload.update(overrides)
+        return payload
+
+    def _write_status(payload: dict | str | None) -> None:
+        path = runtime / "upgrade_status.json"
+        if payload is None:
+            path.unlink(missing_ok=True)
+        elif isinstance(payload, str):
+            path.write_text(payload, encoding="utf-8")
+        else:
+            path.write_text(json.dumps(payload), encoding="utf-8")
+
+    _write_status(
+        {
+            "ok": True,
+            "status": "upgraded",
+            "target_version": "1.0.0",
+            "runtime_prepare": {
+                "duration_seconds": 10,
+                "dependency_hash": "same-dependencies",
+                "installer": "cache",
+                "venv_reused": True,
+            },
+        }
+    )
+    baseline = acceptance.collect_baseline(stable, runtime, runner=_runner, owners=owners)
+    assert baseline["status"] == "passed", baseline
+
+    # Switch symlink to the upgraded 2.0.0 release.
+    stable.unlink()
+    stable.symlink_to(new_release, target_is_directory=True)
+    _write_status(_verified_upgrade_payload(preserve_activation_state=False, activation_policy="ensure-active"))
+    state.calls.clear()
+    drift_commands.clear()
+
+    def _collect_accept(**kwargs):
+        kwargs.setdefault("expected_version", "2.0.0")
+        kwargs.setdefault("proc_cwd", lambda pid: str(stable))
+        return acceptance.collect_acceptance(stable, runtime, runner=_runner, owners=owners, **kwargs)
+
+    return SimpleNamespace(
+        stable=stable,
+        old_release=old_release,
+        new_release=new_release,
+        runtime=runtime,
+        units=units,
+        state=state,
+        owners=owners,
+        baseline=baseline,
+        runner=_runner,
+        collect_accept=_collect_accept,
+        verified_upgrade_payload=_verified_upgrade_payload,
+        write_status=_write_status,
+    )
+
+
+def test_explicit_preserve_activation_state_passes_with_paused_timers_without_mutation(
+    real_drift_target, tmp_path, monkeypatch, capsys
+):
+    fx = real_drift_target
+    before = tmp_path / "baseline.json"
+    before.write_text(json.dumps(fx.baseline), encoding="utf-8")
+    output = tmp_path / "after-explicit"
+
+    original = acceptance.collect_acceptance
+
+    def bound(repo, runtime, **kwargs):
+        return original(
+            repo,
+            runtime,
+            owners=fx.owners,
+            runner=fx.runner,
+            proc_cwd=lambda pid: str(fx.stable),
+            **kwargs,
+        )
+
+    monkeypatch.setattr(acceptance, "collect_acceptance", bound)
+    rc = acceptance.main(
+        [
+            "accept",
+            "--repo-root",
+            str(fx.stable),
+            "--runtime-root",
+            str(fx.runtime),
+            "--expected-version",
+            "2.0.0",
+            "--baseline",
+            str(before),
+            "--output-dir",
+            str(output),
+            "--preserve-activation-state",
+        ]
+    )
+    assert rc == 0
+    assert json.loads(capsys.readouterr().out)["status"] == "passed"
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert "--confirm" not in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert fx.state.timer_states[fx.state.paused_timer] == ("disabled", "inactive")
+    assert fx.state.timer_states[fx.state.stopped_timer] == ("enabled", "inactive")
+    evidence = json.loads((output / "acceptance-evidence.json").read_text(encoding="utf-8"))
+    assert evidence["drift_preserve_activation_state"] == {"enabled": True, "source": "explicit"}
+    assert evidence["drift_summary"]["activation_policy"] == "preserve-existing"
+    assert evidence["drift_summary"]["preserved_activation_count"] == 2
+    assert evidence["drift_summary"]["error_count"] == 0
+
+
+def test_default_strict_mode_reports_drift_for_paused_timer(real_drift_target):
+    fx = real_drift_target
+    post = fx.collect_accept()
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "failed"
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" not in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert post["drift_preserve_activation_state"] == {"enabled": False, "source": "default"}
+    assert any(row["name"] == "service.drift_command" and row["status"] == "failed" for row in post["checks"])
+
+
+@pytest.mark.parametrize("mode", ["explicit", "inherited"])
+@pytest.mark.parametrize("drift_fault", ["unit_content", "profile_content", "missing_unit", "failed_timer"])
+def test_preserve_activation_state_still_fails_on_real_config_or_timer_drift(
+    real_drift_target, mode, drift_fault
+):
+    fx = real_drift_target
+    if mode == "inherited":
+        fx.write_status(fx.verified_upgrade_payload())
+    if drift_fault == "unit_content":
+        unit = fx.units / "options-monitor-tick-us.service"
+        unit.write_text(unit.read_text(encoding="utf-8") + "\n# real drift\n", encoding="utf-8")
+    elif drift_fault == "profile_content":
+        profile_path = fx.runtime / "service.profile.json"
+        profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        profile["timeout_seconds"] = 999
+        profile_path.write_text(json.dumps(profile), encoding="utf-8")
+    elif drift_fault == "missing_unit":
+        (fx.units / "options-monitor-projection-verify.timer").unlink()
+    else:
+        fx.state.timer_states["options-monitor-projection-verify.timer"] = ("enabled", "failed")
+
+    kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}
+    post = fx.collect_accept(**kwargs)
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "failed"
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert any(row["name"] == "service.drift_command" and row["status"] == "failed" for row in post["checks"])
+
+
+def test_verified_upgrade_evidence_inherits_preserve_and_respects_510_warnings(real_drift_target):
+    fx = real_drift_target
+    (fx.units / "options-monitor-custom.service").write_text("[Unit]\nDescription=custom\n", encoding="utf-8")
+    payload = fx.verified_upgrade_payload()
+    payload["service_reconcile"]["summary"].update(status="warn", warning_count=1, error_count=0, ok=True)
+    fx.write_status(payload)
+
+    post = fx.collect_accept()
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "passed", summary
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert post["drift_preserve_activation_state"] == {
+        "enabled": True,
+        "source": "inherited_upgrade_status",
+    }
+    assert post["drift_summary"]["ok"] is True
+    assert post["drift_summary"]["status"] == "warn"
+    assert post["drift_summary"]["error_count"] == 0
+    assert post["drift_summary"]["activation_policy"] == "preserve-existing"
+
+    # Explicit preserve_activation_state=False overrides verified upgrade evidence and enforces strict drift.
+    fx.state.drift_commands.clear()
+    strict_post = fx.collect_accept(preserve_activation_state=False)
+    strict_summary = acceptance.summarize(strict_post, fx.baseline)
+    assert strict_summary["status"] == "failed"
+    assert "--preserve-activation-state" not in fx.state.drift_commands[0]
+    assert strict_post["drift_preserve_activation_state"] == {
+        "enabled": False,
+        "source": "explicit_disabled",
+    }
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_file",
+        "corrupt_json",
+        "non_object_json",
+        "preserve_missing",
+        "preserve_false",
+        "preserve_string_true",
+        "preserve_int_one",
+        "policy_missing",
+        "policy_ensure_active",
+        "ok_false",
+        "ok_int_one",
+        "operation_rollback",
+        "status_runtime_prepared",
+        "status_already_current",
+        "status_ok_legacy",
+        "confirmed_false",
+        "changed_false",
+        "symlink_switched_false",
+        "repo_root_not_symlink_flag",
+        "target_version_mismatch",
+        "actual_version_mismatch",
+        "repo_root_mismatch",
+        "runtime_root_mismatch",
+        "target_dir_mismatch",
+        "preserved_units_not_list",
+        "reconcile_missing",
+        "reconcile_empty",
+        "reconcile_policy_mismatch",
+        "reconcile_not_confirmed",
+        "reconcile_provider_launchd",
+        "reconcile_summary_not_ok",
+        "reconcile_summary_error_count",
+        "reconcile_apply_errors",
+        "reconcile_repo_root_mismatch",
+        "reconcile_runtime_root_mismatch",
+        "reconcile_profile_path_mismatch",
+        "stable_not_symlink",
+    ],
+)
+def test_missing_false_or_unverified_upgrade_evidence_never_inherits_preserve(real_drift_target, tmp_path, fault):
+    fx = real_drift_target
+    payload = fx.verified_upgrade_payload()
+    if fault == "missing_file":
+        fx.write_status(None)
+    elif fault == "corrupt_json":
+        fx.write_status("{not-json")
+    elif fault == "non_object_json":
+        fx.write_status("[]")
+    else:
+        if fault == "preserve_missing":
+            payload.pop("preserve_activation_state")
+        elif fault == "preserve_false":
+            payload["preserve_activation_state"] = False
+        elif fault == "preserve_string_true":
+            payload["preserve_activation_state"] = "true"
+        elif fault == "preserve_int_one":
+            payload["preserve_activation_state"] = 1
+        elif fault == "policy_missing":
+            payload.pop("activation_policy")
+        elif fault == "policy_ensure_active":
+            payload["activation_policy"] = "ensure-active"
+        elif fault == "ok_false":
+            payload["ok"] = False
+        elif fault == "ok_int_one":
+            payload["ok"] = 1
+        elif fault == "operation_rollback":
+            payload["operation"] = "rollback"
+            payload["status"] = "rolled_back"
+        elif fault == "status_runtime_prepared":
+            payload["status"] = "runtime_prepared"
+            payload["symlink_switched"] = False
+        elif fault == "status_already_current":
+            payload["status"] = "already_current"
+            payload["changed"] = False
+        elif fault == "status_ok_legacy":
+            payload["status"] = "ok"
+        elif fault == "confirmed_false":
+            payload["confirmed"] = False
+        elif fault == "changed_false":
+            payload["changed"] = False
+        elif fault == "symlink_switched_false":
+            payload["symlink_switched"] = False
+        elif fault == "repo_root_not_symlink_flag":
+            payload["repo_root_is_symlink"] = False
+        elif fault == "target_version_mismatch":
+            payload["target_version"] = "1.9.9"
+        elif fault == "actual_version_mismatch":
+            (fx.new_release / "VERSION").write_text("1.9.9\n", encoding="utf-8")
+        elif fault == "repo_root_mismatch":
+            payload["repo_root"] = str(tmp_path / "other-current")
+        elif fault == "runtime_root_mismatch":
+            payload["runtime_root"] = str(tmp_path / "other-runtime")
+        elif fault == "target_dir_mismatch":
+            payload["target_dir"] = str(fx.old_release.resolve())
+        elif fault == "preserved_units_not_list":
+            payload["preserved_activation_units"] = fx.state.paused_timer
+        elif fault == "reconcile_missing":
+            payload.pop("service_reconcile")
+        elif fault == "reconcile_empty":
+            payload["service_reconcile"] = {}
+        elif fault == "reconcile_policy_mismatch":
+            payload["service_reconcile"]["activation_policy"] = "ensure-active"
+        elif fault == "reconcile_not_confirmed":
+            payload["service_reconcile"]["confirmed"] = False
+        elif fault == "reconcile_provider_launchd":
+            payload["service_reconcile"]["provider"] = "launchd"
+        elif fault == "reconcile_summary_not_ok":
+            payload["service_reconcile"]["summary"]["ok"] = False
+        elif fault == "reconcile_summary_error_count":
+            payload["service_reconcile"]["summary"]["error_count"] = 1
+        elif fault == "reconcile_apply_errors":
+            payload["service_reconcile"]["apply_errors"] = ["reload failed"]
+        elif fault == "reconcile_repo_root_mismatch":
+            payload["service_reconcile"]["repo_root"] = str(tmp_path / "other-current")
+        elif fault == "reconcile_runtime_root_mismatch":
+            payload["service_reconcile"]["runtime_root"] = str(tmp_path / "other-runtime")
+        elif fault == "reconcile_profile_path_mismatch":
+            payload["service_reconcile"]["profile_path"] = str(tmp_path / "other.profile.json")
+        elif fault == "stable_not_symlink":
+            fx.stable.unlink()
+            fx.stable.mkdir()
+            (fx.stable / "VERSION").write_text("2.0.0\n", encoding="utf-8")
+            payload["target_dir"] = str(fx.stable.resolve())
+        fx.write_status(payload)
+
+    post = fx.collect_accept()
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "failed"
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" not in fx.state.drift_commands[0]
+    assert post["drift_preserve_activation_state"] == {"enabled": False, "source": "default"}
+
+
+def test_preserve_activation_state_does_not_mask_baseline_timer_state_change(real_drift_target):
+    fx = real_drift_target
+    fx.write_status(fx.verified_upgrade_payload())
+    # A timer that was active in baseline unexpectedly became disabled during upgrade.
+    fx.state.timer_states["options-monitor-projection-verify.timer"] = ("disabled", "inactive")
+    post = fx.collect_accept()
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "failed"
+    assert any(row["name"] == "service.drift" and row["status"] == "passed" for row in summary["checks"])
+    assert any(row["name"] == "timer_activation_preserved" and row["status"] == "failed" for row in summary["checks"])
+
+
+def test_baseline_rejects_preserve_activation_state_flag(target, tmp_path, capsys):
+    output = tmp_path / "baseline-out"
+    rc = acceptance.main(
+        [
+            "baseline",
+            "--repo-root",
+            str(target.repo),
+            "--runtime-root",
+            str(target.runtime),
+            "--output-dir",
+            str(output),
+            "--preserve-activation-state",
+        ]
+    )
+    assert rc == 2
+    assert not target.state.calls
+    assert "accept" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    "preserve_arg,drift_overrides",
+    [
+        (True, {"activation_policy": "ensure-active", "preserved_activation_units": []}),
+        (False, {"activation_policy": "preserve-existing", "preserved_activation_units": []}),
+        (True, {"activation_policy": "preserve-existing", "confirmed": True, "preserved_activation_units": []}),
+    ],
+)
+def test_drift_response_policy_or_confirmed_mismatch_fails_acceptance(target, preserve_arg, drift_overrides):
+    target.state.drift = target.envelope(
+        "service.drift",
+        {
+            "checked": True,
+            "supported": True,
+            "summary": {
+                "ok": True,
+                "status": "ok",
+                "error_count": 0,
+                "warning_count": 0,
+                "preserved_activation_count": 0,
+            },
+            **drift_overrides,
+        },
+    )
+    post = target.collect(preserve_activation_state=preserve_arg)
+    summary = acceptance.summarize(post, target.baseline)
+    assert summary["status"] == "failed"
+    assert any(row["name"] == "service.drift" and row["status"] == "failed" for row in summary["checks"])
+
+
+def test_real_service_ops_reconcile_output_satisfies_verified_inheritance_contract(real_drift_target):
+    fx = real_drift_target
+    # Produce a real confirmed service.drift payload via service_ops + service_drift (offline fake systemctl).
+    reconcile_proc = fx.runner(
+        [
+            str(fx.stable / "om"),
+            "service",
+            "drift",
+            "--repo-root",
+            str(fx.stable),
+            "--runtime-root",
+            str(fx.runtime),
+            "--profile-path",
+            str(fx.runtime / "service.profile.json"),
+            "--confirm",
+            "--preserve-activation-state",
+        ]
+    )
+    assert reconcile_proc.returncode == 0
+    reconcile_envelope = json.loads(reconcile_proc.stdout)
+    assert reconcile_envelope["ok"] is True
+    payload = fx.verified_upgrade_payload(service_reconcile=reconcile_envelope["data"])
+    fx.write_status(payload)
+    fx.state.drift_commands.clear()
+
+    post = fx.collect_accept()
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "passed", summary
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert "--confirm" not in fx.state.drift_commands[0]
+    assert post["drift_preserve_activation_state"] == {
+        "enabled": True,
+        "source": "inherited_upgrade_status",
+    }
+    assert fx.state.mutating_systemctl_calls == []
+
+
+@pytest.mark.parametrize("mode", ["explicit", "inherited"])
+def test_unknown_timer_state_fails_closed_even_with_preserve_activation_state(real_drift_target, mode):
+    fx = real_drift_target
+    if mode == "inherited":
+        fx.write_status(fx.verified_upgrade_payload())
+    fx.state.timer_states[fx.state.paused_timer] = ("unknown", "inactive")
+    kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}
+    post = fx.collect_accept(**kwargs)
+    summary = acceptance.summarize(post, fx.baseline)
+    assert summary["status"] == "failed"
+    assert len(fx.state.drift_commands) == 1
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert any(row["name"] == "service.drift_command" and row["status"] == "failed" for row in post["checks"])
+    assert fx.state.mutating_systemctl_calls == []
+
+
+def test_non_boolean_preserve_activation_state_arg_fails_closed(target):
+    post = target.collect(preserve_activation_state="true")
+    summary = acceptance.summarize(post, target.baseline)
+    assert summary["status"] == "missing_data"
+    assert any(row["name"] == "collection" and row["status"] == "missing_data" for row in post["checks"])
+    assert not any(cmd[1:3] == ["service", "drift"] for cmd, _ in target.state.calls)
+
+
+@pytest.mark.parametrize("mode", ["explicit", "inherited"])
+def test_added_managed_timer_paused_is_rejected_under_preserve_activation_state(real_drift_target, mode):
+    fx = real_drift_target
+    added_timer = "options-monitor-projection-verify.timer"
+    # Baseline did not contain the newly introduced managed timer.
+    baseline_without_new = deepcopy(fx.baseline)
+    baseline_without_new["timers"]["names"] = [
+        name for name in baseline_without_new["timers"]["names"] if name != added_timer
+    ]
+    baseline_without_new["timers"]["rows"] = [
+        row for row in baseline_without_new["timers"]["rows"] if row["Id"] != added_timer
+    ]
+    # After upgrade, the newly introduced managed timer is disabled/inactive instead of active.
+    fx.state.timer_states[added_timer] = ("disabled", "inactive")
+    if mode == "inherited":
+        fx.write_status(fx.verified_upgrade_payload())
+    kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}
+
+    post = fx.collect_accept(**kwargs)
+    summary = acceptance.summarize(post, baseline_without_new)
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert any(row["name"] == "service.drift" and row["status"] == "passed" for row in post["checks"])
+    assert any(row["name"] == "timer_activation_preserved" and row["status"] == "passed" for row in summary["checks"])
+    assert added_timer in post["drift_preserved_activation_units"]
+    assert any(
+        row["name"] == "preserved_timer_baseline_membership"
+        and row["status"] == "failed"
+        and added_timer in row.get("detail", "")
+        for row in summary["checks"]
+    )
+    assert summary["status"] == "failed"
+
+
+@pytest.mark.parametrize("mode", ["explicit", "inherited"])
+def test_added_managed_timer_active_and_unmanaged_custom_timer_pass_under_preserve(real_drift_target, mode):
+    fx = real_drift_target
+    added_managed = "options-monitor-projection-verify.timer"
+    unmanaged_timer = "options-monitor-custom.timer"
+    # Baseline had neither the newly added managed timer nor the unmanaged custom timer.
+    baseline_without_new = deepcopy(fx.baseline)
+    baseline_without_new["timers"]["names"] = [
+        name for name in baseline_without_new["timers"]["names"] if name != added_managed
+    ]
+    baseline_without_new["timers"]["rows"] = [
+        row for row in baseline_without_new["timers"]["rows"] if row["Id"] != added_managed
+    ]
+    # Newly added managed timer is properly enabled/active; unmanaged custom timer is disabled/inactive (#510 warning).
+    fx.state.timer_states[added_managed] = ("enabled", "active")
+    fx.state.timer_states[unmanaged_timer] = ("disabled", "inactive")
+    fx.state.timer_names.append(unmanaged_timer)
+    (fx.units / unmanaged_timer).write_text("[Unit]\nDescription=custom timer\n", encoding="utf-8")
+    if mode == "inherited":
+        fx.write_status(fx.verified_upgrade_payload())
+    kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}
+
+    post = fx.collect_accept(**kwargs)
+    summary = acceptance.summarize(post, baseline_without_new)
+    assert summary["status"] == "passed", summary
+    assert "--preserve-activation-state" in fx.state.drift_commands[0]
+    assert fx.state.mutating_systemctl_calls == []
+    assert added_managed in summary["added_timers"]
+    assert unmanaged_timer in summary["added_timers"]
+    assert added_managed not in post["drift_preserved_activation_units"]
+    assert unmanaged_timer not in post["drift_preserved_activation_units"]
+    assert post["drift_summary"]["status"] == "warn"
+    assert post["drift_summary"]["error_count"] == 0
+    assert any(
+        row["name"] == "preserved_timer_baseline_membership" and row["status"] == "passed"
+        for row in summary["checks"]
+    )
+
+
+@pytest.mark.parametrize(
+    "fault",
+    [
+        "missing_list",
+        "non_list",
+        "duplicate_unit",
+        "missing_count",
+        "count_mismatch",
+        "dropped_before_summarize",
+    ],
+)
+def test_preserve_missing_or_invalid_preserved_units_evidence_never_passes(target, fault):
+    drift_data = {
+        "checked": True,
+        "supported": True,
+        "activation_policy": "preserve-existing",
+        "confirmed": False,
+        "preserved_activation_units": [next(iter(target.state.timers))],
+        "summary": {
+            "ok": True,
+            "status": "ok",
+            "error_count": 0,
+            "warning_count": 0,
+            "preserved_activation_count": 1,
+        },
+    }
+    if fault == "missing_list":
+        drift_data.pop("preserved_activation_units")
+    elif fault == "non_list":
+        drift_data["preserved_activation_units"] = "options-monitor-fixture-0.timer"
+    elif fault == "duplicate_unit":
+        unit = next(iter(target.state.timers))
+        drift_data["preserved_activation_units"] = [unit, unit]
+        drift_data["summary"]["preserved_activation_count"] = 2
+    elif fault == "missing_count":
+        drift_data["summary"].pop("preserved_activation_count")
+    elif fault == "count_mismatch":
+        drift_data["summary"]["preserved_activation_count"] = 0
+
+    target.state.drift = target.envelope("service.drift", drift_data)
+    post = target.collect(preserve_activation_state=True)
+    if fault == "dropped_before_summarize":
+        post.pop("drift_preserved_activation_units", None)
+    summary = acceptance.summarize(post, target.baseline)
+    assert summary["status"] == "missing_data"
+
+
+def test_baseline_active_timer_reported_as_preserved_fails_membership_check(target):
+    active_timer = next(
+        name for name, row in target.state.timers.items() if row["UnitFileState"] == "enabled"
+    )
+    target.state.drift = target.envelope(
+        "service.drift",
+        {
+            "checked": True,
+            "supported": True,
+            "activation_policy": "preserve-existing",
+            "confirmed": False,
+            "preserved_activation_units": [active_timer],
+            "summary": {
+                "ok": True,
+                "status": "ok",
+                "error_count": 0,
+                "warning_count": 0,
+                "preserved_activation_count": 1,
+            },
+        },
+    )
+    post = target.collect(preserve_activation_state=True)
+    summary = acceptance.summarize(post, target.baseline)
+    assert summary["status"] == "failed"
+    assert any(row["name"] == "timer_activation_preserved" and row["status"] == "passed" for row in summary["checks"])
+    assert any(
+        row["name"] == "preserved_timer_baseline_membership"
+        and row["status"] == "failed"
+        and active_timer in row.get("detail", "")
+        for row in summary["checks"]
+    )
+
+
+@pytest.mark.parametrize("mode", ["explicit", "inherited"])
+def test_masked_timer_with_load_state_masked_remains_blocked_by_load_state_gate(real_drift_target, mode):
+    fx = real_drift_target
+    # Real systemd reports LoadState=masked for masked timer units.
+    fx.state.timer_states[fx.state.paused_timer] = ("masked", "inactive")
+    baseline = acceptance.collect_baseline(fx.stable, fx.runtime, runner=fx.runner, owners=fx.owners)
+    assert baseline["status"] == "failed"
+    assert any(row["name"] == "timers" and row["status"] == "failed" for row in baseline["checks"])
+
+    if mode == "inherited":
+        fx.write_status(fx.verified_upgrade_payload())
+    kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}
+    post = fx.collect_accept(**kwargs)
+    assert post["status"] == "failed"
+    assert any(row["name"] == "timers" and row["status"] == "failed" for row in post["checks"])
+    summary = acceptance.summarize(post, baseline)
+    assert summary["status"] == "failed"
+
+
+def test_preserve_cli_help_notes_load_state_gate_without_overclaiming_masked(capsys):
+    with pytest.raises(SystemExit) as excinfo:
+        acceptance.main(["--help"])
+    assert excinfo.value.code == 0
+    help_text = capsys.readouterr().out
+    assert "--preserve-activation-state" in help_text
+    assert "LoadState=loaded" in help_text
+    assert "masked" not in help_text.lower()

@@ -214,11 +214,144 @@ def _collect_timers(evidence, recorder):
 def _upgrade_snapshot(payload, path: Path):
     if not isinstance(payload, dict):
         return {"source": str(path), "runtime_prepare": None}
-    result = {key: payload.get(key) for key in ("ok", "status", "current_version", "target_version", "previous_version", "updated_at")}
+    result = {
+        key: payload.get(key)
+        for key in (
+            "ok",
+            "status",
+            "operation",
+            "current_version",
+            "target_version",
+            "previous_version",
+            "confirmed",
+            "symlink_switched",
+            "activation_policy",
+            "preserve_activation_state",
+            "updated_at",
+        )
+    }
     raw = payload.get("runtime_prepare")
     result["runtime_prepare"] = ({key: raw.get(key) for key in
         ("duration_seconds", "dependency_hash", "installer", "venv_reused")} if isinstance(raw, dict) else None)
     return {**result, "source": str(path)}
+
+
+def _same_symlink_path(raw: object, expected: Path) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute() or not candidate.name or ".." in candidate.parts:
+        return False
+    try:
+        return (candidate.parent.resolve() / candidate.name) == (expected.parent.resolve() / expected.name)
+    except OSError:
+        return False
+
+
+def _same_resolved_path(raw: object, expected: Path) -> bool:
+    if not isinstance(raw, str) or not raw.strip():
+        return False
+    candidate = Path(raw).expanduser()
+    if not candidate.is_absolute() or ".." in candidate.parts:
+        return False
+    try:
+        return candidate.resolve() == expected.resolve()
+    except OSError:
+        return False
+
+
+def _verified_preserve_activation_from_upgrade(
+    payload: object,
+    *,
+    expected_version: object,
+    actual_version: str,
+    stable: Path,
+    repo: Path,
+    runtime: Path,
+) -> bool:
+    """Inherit --preserve-activation-state only from a complete verified systemd upgrade."""
+    if (
+        not isinstance(payload, dict)
+        or not isinstance(expected_version, str)
+        or not expected_version.strip()
+        or actual_version != expected_version
+        or not stable.is_symlink()
+    ):
+        return False
+    if (
+        payload.get("ok") is not True
+        or payload.get("operation") != "upgrade"
+        or payload.get("status") != "upgraded"
+        or payload.get("confirmed") is not True
+        or payload.get("changed") is not True
+        or payload.get("symlink_switched") is not True
+        or payload.get("repo_root_is_symlink") is not True
+        or payload.get("target_version") != expected_version
+        or payload.get("preserve_activation_state") is not True
+        or payload.get("activation_policy") != "preserve-existing"
+    ):
+        return False
+    if (
+        not _same_symlink_path(payload.get("repo_root"), stable)
+        or not _same_resolved_path(payload.get("runtime_root"), runtime)
+        or not _same_resolved_path(payload.get("target_dir"), repo)
+    ):
+        return False
+    preserved_units = payload.get("preserved_activation_units")
+    if not isinstance(preserved_units, list) or any(not isinstance(item, str) for item in preserved_units):
+        return False
+    reconcile = payload.get("service_reconcile")
+    if not isinstance(reconcile, dict):
+        return False
+    apply_errors = reconcile.get("apply_errors")
+    summary = reconcile.get("summary")
+    if (
+        reconcile.get("checked") is not True
+        or reconcile.get("supported") is not True
+        or reconcile.get("provider") != "systemd"
+        or reconcile.get("confirmed") is not True
+        or reconcile.get("activation_policy") != "preserve-existing"
+        or not isinstance(apply_errors, list)
+        or bool(apply_errors)
+        or not isinstance(summary, dict)
+        or summary.get("ok") is not True
+        or type(summary.get("error_count")) is not int
+        or summary["error_count"] != 0
+    ):
+        return False
+    return (
+        _same_symlink_path(reconcile.get("repo_root"), stable)
+        and _same_resolved_path(reconcile.get("runtime_root"), runtime)
+        and _same_resolved_path(reconcile.get("profile_path"), runtime / "service.profile.json")
+    )
+
+
+def _resolve_drift_preserve_activation_state(
+    preserve_activation_state: bool | None,
+    raw_upgrade: object,
+    *,
+    expected_version: object,
+    actual_version: str,
+    stable: Path,
+    repo: Path,
+    runtime: Path,
+) -> tuple[bool, str]:
+    if preserve_activation_state is True:
+        return True, "explicit"
+    if preserve_activation_state is False:
+        return False, "explicit_disabled"
+    if preserve_activation_state is not None:
+        raise ValueError("preserve_activation_state must be a boolean or None")
+    if _verified_preserve_activation_from_upgrade(
+        raw_upgrade,
+        expected_version=expected_version,
+        actual_version=actual_version,
+        stable=stable,
+        repo=repo,
+        runtime=runtime,
+    ):
+        return True, "inherited_upgrade_status"
+    return False, "default"
 
 
 def _metrics(snapshot, version):
@@ -234,7 +367,16 @@ def _metrics(snapshot, version):
     return raw
 
 
-def _cli_check(evidence, recorder, name, command, *, repo, timeout=120):
+def _validated_preserved_units(raw: object) -> list[str]:
+    if not isinstance(raw, list) or any(not isinstance(item, str) or not item.strip() for item in raw):
+        raise ValueError("Missing or invalid preserved_activation_units in service.drift result")
+    normalized = [item.strip() for item in raw]
+    if len(normalized) != len(set(normalized)):
+        raise ValueError("Duplicate preserved_activation_units in service.drift result")
+    return sorted(normalized)
+
+
+def _cli_check(evidence, recorder, name, command, *, repo, timeout=120, expect_preserve_activation_state=False):
     proc = _probe(evidence, recorder, name + "_command", command, cwd=repo, timeout=timeout)
     if proc is None:
         return
@@ -259,8 +401,45 @@ def _cli_check(evidence, recorder, name, command, *, repo, timeout=120):
                     or not isinstance(summary, dict) or type(summary.get("ok")) is not bool
                     or type(summary.get("error_count")) is not int):
                 raise ValueError("Missing service.drift result")
-            passed = data["checked"] and data["supported"] and summary["ok"] and summary["error_count"] == 0
-            evidence["drift_summary"] = {key: summary.get(key) for key in ("ok", "status", "error_count", "warning_count")}
+            preserved_units: list[str] | None = None
+            strict_preserved_ok = True
+            if expect_preserve_activation_state:
+                preserved_units = _validated_preserved_units(data.get("preserved_activation_units"))
+                if (
+                    type(summary.get("preserved_activation_count")) is not int
+                    or summary["preserved_activation_count"] != len(preserved_units)
+                ):
+                    raise ValueError("Missing or inconsistent preserved_activation_count in service.drift result")
+            else:
+                if "preserved_activation_units" in data:
+                    preserved_units = _validated_preserved_units(data.get("preserved_activation_units"))
+                    if preserved_units:
+                        strict_preserved_ok = False
+                if "preserved_activation_count" in summary:
+                    if type(summary.get("preserved_activation_count")) is not int:
+                        raise ValueError("Invalid preserved_activation_count in service.drift result")
+                    if summary["preserved_activation_count"] != 0:
+                        strict_preserved_ok = False
+            expected_policy = "preserve-existing" if expect_preserve_activation_state else "ensure-active"
+            policy_ok = "activation_policy" not in data or data.get("activation_policy") == expected_policy
+            read_only_ok = "confirmed" not in data or data.get("confirmed") is False
+            passed = (
+                data["checked"]
+                and data["supported"]
+                and summary["ok"]
+                and summary["error_count"] == 0
+                and policy_ok
+                and read_only_ok
+                and strict_preserved_ok
+            )
+            drift_summary = {key: summary.get(key) for key in ("ok", "status", "error_count", "warning_count")}
+            if type(summary.get("preserved_activation_count")) is int:
+                drift_summary["preserved_activation_count"] = summary["preserved_activation_count"]
+            if isinstance(data.get("activation_policy"), str):
+                drift_summary["activation_policy"] = data["activation_policy"]
+            evidence["drift_summary"] = drift_summary
+            if preserved_units is not None:
+                evidence["drift_preserved_activation_units"] = preserved_units
             evidence["warnings"] = payload.get("warnings", []) + data.get("compatibility_warnings", [])
         _check(evidence, name, "passed" if passed else "failed")
     except (TypeError, ValueError) as exc:
@@ -329,8 +508,8 @@ def _has_group_query_deployment(owners, profile: object) -> bool:
     return False
 
 
-def _collect(repo_root, runtime_root, *, post, expected_version=None, runner=subprocess.run,
-             owners=None, proc_cwd=None, evidence=None):
+def _collect(repo_root, runtime_root, *, post, expected_version=None, preserve_activation_state=None,
+             runner=subprocess.run, owners=None, proc_cwd=None, evidence=None):
     evidence = evidence if evidence is not None else {}
     stable, runtime = Path(repo_root).expanduser().absolute(), Path(runtime_root).expanduser().absolute()
     repo = stable.resolve()
@@ -347,8 +526,8 @@ def _collect(repo_root, runtime_root, *, post, expected_version=None, runner=sub
         evidence["version"] = version
         _check(evidence, "target", "passed" if not post or version == expected_version else "failed")
         # Capture before verify/health commands can affect any other runtime evidence.
-        evidence["upgrade"] = _upgrade_snapshot(
-            owners.upgrade.load_upgrade_status(runtime_root=runtime), owners.upgrade.upgrade_status_path(runtime))
+        raw_upgrade = owners.upgrade.load_upgrade_status(runtime_root=runtime)
+        evidence["upgrade"] = _upgrade_snapshot(raw_upgrade, owners.upgrade.upgrade_status_path(runtime))
         profile = owners.deploy.load_service_profile(runtime / "service.profile.json")
         if _has_group_query_deployment(owners, profile):
             raise ValueError("group_query_manual_review_required")
@@ -395,8 +574,33 @@ def _collect(repo_root, runtime_root, *, post, expected_version=None, runner=sub
             om = str(stable / "om")
             roots = ["--repo-root", str(stable), "--runtime-root", str(runtime)]
             _cli_check(evidence, recorder, "update.verify", [om, "update", "verify", *roots, "--no-check-latest"], repo=repo, timeout=180)
-            _cli_check(evidence, recorder, "service.drift", [om, "service", "drift", *roots,
-                       "--profile-path", str(runtime / "service.profile.json")], repo=repo)
+            effective_preserve, preserve_source = _resolve_drift_preserve_activation_state(
+                preserve_activation_state,
+                raw_upgrade,
+                expected_version=expected_version,
+                actual_version=version,
+                stable=stable,
+                repo=repo,
+                runtime=runtime,
+            )
+            evidence["drift_preserve_activation_state"] = {
+                "enabled": effective_preserve,
+                "source": preserve_source,
+            }
+            drift_command = [
+                om, "service", "drift", *roots,
+                "--profile-path", str(runtime / "service.profile.json"),
+            ]
+            if effective_preserve:
+                drift_command.append("--preserve-activation-state")
+            _cli_check(
+                evidence,
+                recorder,
+                "service.drift",
+                drift_command,
+                repo=repo,
+                expect_preserve_activation_state=effective_preserve,
+            )
             failed = _probe(evidence, recorder, "failed_units_command", ["systemctl", "--failed", "--no-legend", "--no-pager", "--plain"])
             if failed is not None:
                 evidence["failed_units"] = [line for line in failed.stdout.splitlines() if line.strip()]
@@ -416,8 +620,15 @@ def collect_baseline(repo_root, runtime_root, **kwargs):
     return _collect(repo_root, runtime_root, post=False, **kwargs)
 
 
-def collect_acceptance(repo_root, runtime_root, *, expected_version, **kwargs):
-    return _collect(repo_root, runtime_root, post=True, expected_version=expected_version, **kwargs)
+def collect_acceptance(repo_root, runtime_root, *, expected_version, preserve_activation_state=None, **kwargs):
+    return _collect(
+        repo_root,
+        runtime_root,
+        post=True,
+        expected_version=expected_version,
+        preserve_activation_state=preserve_activation_state,
+        **kwargs,
+    )
 
 
 def _timer_rows(snapshot):
@@ -472,6 +683,52 @@ def summarize(evidence: dict, baseline: dict) -> dict:
                         for name, row in old.items())
         checks.append({"name": "timer_activation_preserved", "status": "passed" if preserved else "failed"})
         added = sorted(new.keys() - old.keys())
+        preserve_meta = evidence.get("drift_preserve_activation_state")
+        preserve_enabled = isinstance(preserve_meta, dict) and preserve_meta.get("enabled") is True
+        if preserve_enabled:
+            drift_failed = any(
+                item.get("name") in {"service.drift_command", "service.drift"}
+                and item.get("status") == "failed"
+                for item in checks
+            )
+            if "drift_preserved_activation_units" in evidence:
+                preserved_units = _validated_preserved_units(evidence.get("drift_preserved_activation_units"))
+                drift_summary = evidence.get("drift_summary")
+                if (
+                    not isinstance(drift_summary, dict)
+                    or type(drift_summary.get("preserved_activation_count")) is not int
+                    or drift_summary["preserved_activation_count"] != len(preserved_units)
+                ):
+                    raise ValueError("Missing or inconsistent drift preserved_activation_count evidence")
+                unexpected = sorted(
+                    name for name in preserved_units
+                    if name not in old or (
+                        old[name]["UnitFileState"] not in {"disabled", "masked"}
+                        and old[name]["ActiveState"] != "inactive"
+                    )
+                )
+                if unexpected:
+                    checks.append({
+                        "name": "preserved_timer_baseline_membership",
+                        "status": "failed",
+                        "detail": "Preserved paused timer(s) were absent or active in baseline: " + ", ".join(unexpected),
+                    })
+                else:
+                    checks.append({"name": "preserved_timer_baseline_membership", "status": "passed"})
+            elif not drift_failed:
+                checks.append({
+                    "name": "preserved_timer_baseline_membership",
+                    "status": "missing_data",
+                    "detail": "Missing preserved_activation_units evidence for preserve-activation-state drift",
+                })
+        elif "drift_preserved_activation_units" in evidence:
+            strict_preserved = _validated_preserved_units(evidence.get("drift_preserved_activation_units"))
+            if strict_preserved:
+                checks.append({
+                    "name": "preserved_timer_baseline_membership",
+                    "status": "failed",
+                    "detail": "Unexpected preserved paused timer(s) in strict drift mode: " + ", ".join(strict_preserved),
+                })
     except (KeyError, TypeError, ValueError) as exc:
         checks.append({"name": "baseline_comparison", "status": "missing_data", "detail": str(exc)})
     prior = _metrics(baseline.get("upgrade"), baseline.get("version")) if baseline_matches else None
@@ -527,10 +784,17 @@ def main(argv=None) -> int:
         parser.add_argument("--" + name, type=Path, required=True)
     parser.add_argument("--expected-version")
     parser.add_argument("--baseline", type=Path)
+    parser.add_argument(
+        "--preserve-activation-state",
+        action="store_true",
+        help="Forward --preserve-activation-state to read-only om service drift for pre-existing paused or disabled loaded systemd timers (accept mode only; existing LoadState=loaded gate still applies)",
+    )
     args = parser.parse_args(argv)
     evidence = {}
     baseline = {}
     try:
+        if args.mode == "baseline" and args.preserve_activation_state:
+            raise ValueError("--preserve-activation-state is only supported in accept mode")
         if args.mode == "accept":
             if not args.expected_version or args.baseline is None:
                 raise ValueError("accept requires --expected-version and --baseline")
@@ -542,7 +806,10 @@ def main(argv=None) -> int:
             if args.mode == "baseline":
                 collect_baseline(args.repo_root, args.runtime_root, evidence=evidence)
             else:
-                collect_acceptance(args.repo_root, args.runtime_root, expected_version=args.expected_version, evidence=evidence)
+                accept_kwargs = {"expected_version": args.expected_version, "evidence": evidence}
+                if args.preserve_activation_state:
+                    accept_kwargs["preserve_activation_state"] = True
+                collect_acceptance(args.repo_root, args.runtime_root, **accept_kwargs)
         except (KeyboardInterrupt, Exception) as exc:
             evidence.update(complete=False, ended_at=_now())
             evidence.setdefault("checks", [])
