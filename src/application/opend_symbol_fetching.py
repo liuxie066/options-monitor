@@ -50,6 +50,7 @@ from src.application.expiration_normalization import normalize_expiration_ymd
 from src.application.opend_fetch_config import OpenDFetchLimits
 from src.application.opend_market_snapshot_fetching import (
     MarketSnapshotFetchResult,
+    fetch_market_calendar_receipts,
     fetch_option_snapshots,
     get_underlier_observation_opend,
     trading_calendar_dates,
@@ -590,14 +591,20 @@ def _closed_market_reference(request: FetchSymbolRequest, observation: OpeningUn
         raise ValueError("closed_market_source_time_invalid")
     source_day = expiration_market_date(source, observation.market)
     start, end = min(source_day, today) - timedelta(days=1), today + timedelta(days=14)
-    controls = {"deadline": request.deadline, "cancelled": request.cancelled}
-    receipt = rate_limited_opend_call(
-        base_dir=request.effective_base_dir, endpoint="trading_days",
-        **request.limits.history_kline.call_kwargs(), **controls,
-        call=lambda: gateway.get_trading_days_with_receipt(
-            market=observation.market, start=start.isoformat(), end=end.isoformat()),
+    fetched = fetch_market_calendar_receipts(
+        market=observation.market,
+        start=start,
+        end=end,
+        gateway=gateway,
+        state_base_dir=request.effective_base_dir,
+        limits_kwargs=request.limits.history_kline.call_kwargs(),
+        deadline=request.deadline,
+        cancelled=request.cancelled,
+        pass_controls_to_gateway=False,
     )
-    dates = trading_calendar_dates(receipt, start=start, end=end)
+    current_end = date.fromisoformat(fetched["end"])
+    receipt = fetched["receipt"]
+    dates = trading_calendar_dates(receipt, start=start, end=current_end)
     rows = receipt["rows"]
     if hasattr(rows, "to_dict"):
         rows = rows.to_dict("records")
@@ -608,9 +615,19 @@ def _closed_market_reference(request: FetchSymbolRequest, observation: OpeningUn
         if day in sessions and sessions[day] != kind:
             raise ValueError("closed_market_calendar_conflict")
         sessions[day] = kind
-    calendar = {"request_start": start.isoformat(), "request_end": end.isoformat(),
-                "sessions": {day: sessions[day] for day in dates},
-                "coverage_complete": True, "pagination_complete": True}
+    calendar: dict[str, Any] = {
+        "request_start": start.isoformat(),
+        "request_end": current_end.isoformat(),
+        "sessions": {day: sessions[day] for day in dates},
+        "coverage_complete": True,
+        "pagination_complete": True,
+    }
+    if "future_receipt" in fetched:
+        calendar["future_receipt"] = fetched["future_receipt"]
+    if "reviewed_next_year_dataset" in fetched:
+        calendar["reviewed_next_year_dataset"] = fetched["reviewed_next_year_dataset"]
+    if "scheduled_next_year" in fetched:
+        calendar["scheduled_next_year"] = fetched["scheduled_next_year"]
     reference = resolve_closed_market_reference(observation=observation.to_dict(), calendar=calendar, now_utc=now)
     return {**reference, "calendar": calendar}
 

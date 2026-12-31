@@ -17,6 +17,10 @@ from domain.domain.symbol_identity import OPTION_CODE_RE, symbol_market, symbol_
 from domain.domain.lifecycle_timing import effective_intraday_trading_age_seconds, regular_trading_intervals
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.performance.models import FXRateFact
+from domain.domain.scheduled_calendar_policy import (
+    validate_native_future_receipt,
+    validate_scheduled_next_year_calendar,
+)
 
 
 def _integer(value, name, *, minimum=0):
@@ -222,6 +226,60 @@ def _closed_market_observation(carry, market, at_ms):
     return original
 
 
+def _native_calendar_with_cross_year(
+    calendar: Any,
+    market: str,
+) -> tuple[date, date, date, str, dict[str, str], list[tuple[date, datetime, datetime]] | None]:
+    """Validate a native v2/intraday calendar, preserving strict v1 boundaries separately."""
+    if not isinstance(calendar, dict) or calendar.get("schema_version") is not None:
+        raise ValueError("invalid closed market calendar")
+    base_keys = {"start", "end", "source_observed_at_utc", "receipt"}
+    keys = set(calendar)
+    if keys == base_keys:
+        start, end, source_time, rows = _closed_calendar(calendar, market)
+        if start.year != end.year:
+            raise ValueError("cross_year_calendar_requires_split_receipts")
+        native_sessions = {
+            (r.get("time") or r.get("date") or r.get("trade_date")): str(r["trade_date_type"]).strip().upper()
+            for r in rows
+        }
+        return start, end, end, source_time, native_sessions, None
+    if keys not in (
+        base_keys | {"future_receipt"},
+        base_keys | {"future_receipt", "reviewed_next_year_dataset"},
+        base_keys | {"future_receipt", "scheduled_next_year"},
+    ):
+        raise ValueError("invalid closed market calendar")
+    base = {key: calendar[key] for key in base_keys}
+    start, current_end, source_time, rows = _closed_calendar(base, market)
+    if start.year != current_end.year:
+        raise ValueError("cross_year_calendar_first_segment_must_stay_within_single_year")
+    native_sessions = {
+        (r.get("time") or r.get("date") or r.get("trade_date")): str(r["trade_date_type"]).strip().upper()
+        for r in rows
+    }
+    future_status, future_start, future_end, future_sessions = validate_native_future_receipt(
+        future_receipt=calendar["future_receipt"],
+        market=market,
+        current_end=current_end,
+        reviewed_dataset=calendar.get("reviewed_next_year_dataset"),
+    )
+    if "scheduled_next_year" in calendar:
+        if future_status != "empty":
+            raise ValueError("scheduled_next_year_requires_empty_future_receipt")
+        scheduled_intervals = validate_scheduled_next_year_calendar(
+            scheduled=calendar["scheduled_next_year"],
+            market=market,
+            expected_year=future_start.year,
+            expected_request_start=future_start,
+            expected_request_end=future_end,
+        )
+        return start, current_end, future_end, source_time, native_sessions, scheduled_intervals
+    if future_status == "rows":
+        return start, current_end, future_end, source_time, {**native_sessions, **future_sessions}, None
+    return start, current_end, future_end, source_time, native_sessions, None
+
+
 def completed_stock_close_reference(*, symbol: str, calendar: dict, at_ms: int) -> dict:
     """Latest fully ended daily session and exclusive next-open boundary.
 
@@ -232,7 +290,9 @@ def completed_stock_close_reference(*, symbol: str, calendar: dict, at_ms: int) 
     market = symbol_market(symbol)
     if market not in {"HK", "US"} or not isinstance(calendar, dict) or calendar.get("schema_version") is not None:
         raise ValueError("completed_close_requires_native_calendar")
-    start, end, source_time, rows = _closed_calendar(calendar, market)
+    start, _current_end, coverage_end, source_time, native_sessions, scheduled_intervals = (
+        _native_calendar_with_cross_year(calendar, market)
+    )
     known = datetime.fromisoformat(_text(source_time, "calendar observed time").replace("Z", "+00:00"))
     if known.utcoffset() is None or known.timestamp() * 1000 > at_ms:
         raise ValueError("completed_close_calendar_in_future")
@@ -240,10 +300,9 @@ def completed_stock_close_reference(*, symbol: str, calendar: dict, at_ms: int) 
     zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]["timezone"])
     today = now.astimezone(zone).date()
     intervals = regular_trading_intervals({
-        "request_start": start.isoformat(), "request_end": end.isoformat(),
+        "request_start": start.isoformat(), "request_end": coverage_end.isoformat(),
         "coverage_complete": True, "pagination_complete": True,
-        "sessions": {(r.get("time") or r.get("date") or r.get("trade_date")):
-                     str(r["trade_date_type"]).strip().upper() for r in rows},
+        "sessions": native_sessions,
     }, market=market, source_date=today, current_date=today)
     sessions = {}
     for day, opening, closing in intervals:
@@ -256,11 +315,26 @@ def completed_stock_close_reference(*, symbol: str, calendar: dict, at_ms: int) 
         raise ValueError("completed_close_session_unavailable")
     day, closing = max(completed)
     following = [first for date_, (first, _) in sessions.items() if date_ > day]
-    if not following:
-        raise ValueError("completed_close_next_open_unavailable")
+    if following:
+        next_open = min(following)
+    else:
+        if scheduled_intervals is None:
+            raise ValueError("completed_close_next_open_unavailable")
+        scheduled_sessions: dict[date, tuple[datetime, datetime]] = {}
+        for sday, opening, sclose in scheduled_intervals:
+            first, last = scheduled_sessions.get(sday, (opening, sclose))
+            scheduled_sessions[sday] = min(first, opening), max(last, sclose)
+        if any(first <= now < last for first, last in scheduled_sessions.values()):
+            raise ValueError("completed_close_regular_session_not_ended")
+        if any(first <= now for first, _ in scheduled_sessions.values()):
+            raise ValueError("completed_close_next_open_unavailable")
+        scheduled_following = [first for sday, (first, _) in scheduled_sessions.items() if sday > day]
+        if not scheduled_following:
+            raise ValueError("completed_close_next_open_unavailable")
+        next_open = min(scheduled_following)
     return {"market": market, "session_date": day.isoformat(),
             "effective_at_ms": int(closing.timestamp() * 1000),
-            "valid_until_ms": int(min(following).timestamp() * 1000)}
+            "valid_until_ms": int(next_open.timestamp() * 1000)}
 
 
 def intraday_trading_age_from_calendar(
@@ -276,19 +350,19 @@ def intraday_trading_age_from_calendar(
     market_code = str(market or "").strip().upper()
     if market_code not in {"HK", "US"} or not isinstance(calendar, dict) or calendar.get("schema_version") is not None:
         raise ValueError("session_calendar_requires_native_calendar")
-    start, end, source_time, rows = _closed_calendar(calendar, market_code)
+    start, current_end, coverage_end, source_time, native_sessions, scheduled_intervals = (
+        _native_calendar_with_cross_year(calendar, market_code)
+    )
     known = datetime.fromisoformat(_text(source_time, "calendar observed time").replace("Z", "+00:00"))
     if known.utcoffset() is None or known.timestamp() * 1000 > at_ms:
         raise ValueError("session_calendar_in_future")
+    native_end = current_end if scheduled_intervals is not None else coverage_end
     normalized_calendar = {
         "request_start": start.isoformat(),
-        "request_end": end.isoformat(),
+        "request_end": native_end.isoformat(),
         "coverage_complete": True,
         "pagination_complete": True,
-        "sessions": {
-            (r.get("time") or r.get("date") or r.get("trade_date")): str(r["trade_date_type"]).strip().upper()
-            for r in rows
-        },
+        "sessions": native_sessions,
     }
     return effective_intraday_trading_age_seconds(
         market=market_code,
@@ -317,17 +391,19 @@ def validate_intraday_live_book_calendar(
     for stamp in (observed_at_utc, received_at_utc, now_utc):
         if not isinstance(stamp, datetime) or stamp.utcoffset() is None:
             raise ValueError("session_calendar_timestamp_invalid")
-    start, end, source_time, rows = _closed_calendar(calendar, market)
+    start, current_end, coverage_end, source_time, native_sessions, scheduled_intervals = (
+        _native_calendar_with_cross_year(calendar, market)
+    )
     known = datetime.fromisoformat(_text(source_time, "calendar observed time").replace("Z", "+00:00"))
     if known.utcoffset() is None or int(known.timestamp() * 1000) > at_ms:
         raise ValueError("session_calendar_in_future")
     zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]["timezone"])
     today = now_utc.astimezone(zone).date()
+    native_end = current_end if scheduled_intervals is not None else coverage_end
     intervals = regular_trading_intervals({
-        "request_start": start.isoformat(), "request_end": end.isoformat(),
+        "request_start": start.isoformat(), "request_end": native_end.isoformat(),
         "coverage_complete": True, "pagination_complete": True,
-        "sessions": {(r.get("time") or r.get("date") or r.get("trade_date")):
-                     str(r["trade_date_type"]).strip().upper() for r in rows},
+        "sessions": native_sessions,
     }, market=market, source_date=today, current_date=today)
     matching = [(opening, closing) for day, opening, closing in intervals
                 if day == today and opening <= received_at_utc < closing

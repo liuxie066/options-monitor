@@ -15,7 +15,14 @@ from numbers import Real
 from typing import Any, Mapping
 from zoneinfo import ZoneInfo
 
-from domain.domain.lifecycle_timing import regular_trading_intervals as _calendar_intervals
+from domain.domain.lifecycle_timing import (
+    _session_calendar_date,
+    regular_trading_intervals as _calendar_intervals,
+)
+from domain.domain.scheduled_calendar_policy import (
+    validate_native_future_receipt,
+    validate_scheduled_next_year_calendar,
+)
 
 OPTION_QUOTE_INTEGRITY_VERSION = "quote_integrity.v2"
 OPTION_SPOT_MAX_SYNC_DRIFT_SECONDS = 120.0
@@ -106,14 +113,93 @@ def resolve_closed_market_reference(
     if observed_at > now:
         raise ValueError("observation_in_future")
     source_date = observed_at.astimezone(_MARKET_TIMEZONES[market]).date()
-    intervals = _calendar_intervals(
-        calendar,
-        market=market,
-        source_date=source_date,
-        current_date=now.astimezone(_MARKET_TIMEZONES[market]).date(),
-    )
+    current_date = now.astimezone(_MARKET_TIMEZONES[market]).date()
+    if not isinstance(calendar, Mapping):
+        raise ValueError("calendar_invalid")
+    has_future_receipt = "future_receipt" in calendar
+    has_scheduled = "scheduled_next_year" in calendar
+    has_reviewed_dataset = "reviewed_next_year_dataset" in calendar
+    if has_scheduled and not has_future_receipt:
+        raise ValueError("scheduled_next_year_requires_future_receipt")
+    if has_reviewed_dataset and (not has_future_receipt or has_scheduled):
+        raise ValueError("calendar_invalid")
+    scheduled_intervals = None
+    if has_future_receipt:
+        base_keys = {"request_start", "request_end", "sessions", "coverage_complete", "pagination_complete"}
+        allowed_keys = (
+            base_keys
+            | {"future_receipt"}
+            | ({"scheduled_next_year"} if has_scheduled else set())
+            | ({"reviewed_next_year_dataset"} if has_reviewed_dataset else set())
+        )
+        if set(calendar) != allowed_keys:
+            raise ValueError("calendar_invalid")
+        if calendar.get("coverage_complete") is not True or calendar.get("pagination_complete") is not True:
+            raise ValueError("calendar_incomplete")
+        req_start = _session_calendar_date(calendar.get("request_start"))
+        current_end = _session_calendar_date(calendar.get("request_end"))
+        if req_start.year != current_end.year:
+            raise ValueError("cross_year_calendar_first_segment_must_stay_within_single_year")
+        base_sessions = calendar.get("sessions")
+        if not isinstance(base_sessions, Mapping):
+            raise ValueError("calendar_invalid")
+        for raw_day in base_sessions:
+            day = _session_calendar_date(raw_day)
+            if not req_start <= day <= current_end:
+                raise ValueError("calendar_invalid")
+        future_status, future_start, future_end, future_sessions = validate_native_future_receipt(
+            future_receipt=calendar["future_receipt"],
+            market=market,
+            current_end=current_end,
+            reviewed_dataset=calendar.get("reviewed_next_year_dataset"),
+        )
+        if has_scheduled:
+            if future_status != "empty":
+                raise ValueError("scheduled_next_year_requires_empty_future_receipt")
+            scheduled_intervals = validate_scheduled_next_year_calendar(
+                scheduled=calendar["scheduled_next_year"],
+                market=market,
+                expected_year=future_start.year,
+                expected_request_start=future_start,
+                expected_request_end=future_end,
+            )
+            native_sessions = dict(base_sessions)
+        elif future_status == "rows":
+            native_sessions = {**dict(base_sessions), **future_sessions}
+        else:
+            native_sessions = dict(base_sessions)
+        intervals = _calendar_intervals(
+            {
+                "request_start": req_start.isoformat(),
+                "request_end": future_end.isoformat(),
+                "coverage_complete": True,
+                "pagination_complete": True,
+                "sessions": native_sessions,
+            },
+            market=market,
+            source_date=source_date,
+            current_date=current_date,
+        )
+    else:
+        intervals = _calendar_intervals(
+            calendar,
+            market=market,
+            source_date=source_date,
+            current_date=current_date,
+        )
+        req_start = _session_calendar_date(calendar.get("request_start"))
+        req_end = _session_calendar_date(calendar.get("request_end"))
+        if req_start.year != req_end.year:
+            raise ValueError("cross_year_calendar_requires_split_receipts")
     if any(start <= now < end for _, start, end in intervals):
         raise ValueError("regular_session_active")
+    if has_future_receipt:
+        day_spans: dict[Any, tuple[datetime, datetime]] = {}
+        for day, start, end in intervals:
+            first, last = day_spans.get(day, (start, end))
+            day_spans[day] = (min(first, start), max(last, end))
+        if any(first <= now < last for first, last in day_spans.values()):
+            raise ValueError("cross_year_intraday_break_unavailable")
     elapsed = [(day, start) for day, start, _ in intervals if start <= now]
     if not elapsed:
         raise ValueError("reference_session_unavailable")
@@ -125,7 +211,15 @@ def resolve_closed_market_reference(
         raise ValueError("observation_before_open")
     valid_until = next((start for _, start, _ in intervals if start > now), None)
     if valid_until is None:
-        raise ValueError("next_open_unavailable")
+        if scheduled_intervals is None:
+            raise ValueError("next_open_unavailable")
+        if any(start <= now < end for _, start, end in scheduled_intervals):
+            raise ValueError("regular_session_active")
+        if any(start <= now for _, start, _ in scheduled_intervals):
+            raise ValueError("next_open_unavailable")
+        valid_until = next((start for _, start, _ in scheduled_intervals if start > now), None)
+        if valid_until is None:
+            raise ValueError("next_open_unavailable")
     return {
         "market": market,
         "reference_date": reference_date.isoformat(),

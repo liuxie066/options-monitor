@@ -1314,28 +1314,200 @@ def _to_float(value: Any) -> float | None:
         return None
 
 
+def _normalize_calendar_receipt(raw: Any) -> dict[str, Any]:
+    if not isinstance(raw, Mapping):
+        raise ValueError("calendar receipt incomplete")
+    rows = raw.get("rows")
+    if hasattr(rows, "to_dict"):
+        rows = rows.to_dict("records")
+    return {**raw, "rows": rows}
+
+
+def _strict_calendar_receipt_complete(receipt: Any) -> bool:
+    if not isinstance(receipt, Mapping):
+        return False
+    rows = receipt.get("rows")
+    return (
+        type(receipt.get("retcode")) is int
+        and receipt.get("retcode") == 0
+        and receipt.get("coverage_complete") is True
+        and receipt.get("pagination_complete") is True
+        and type(receipt.get("page_count")) is int
+        and receipt.get("page_count") == 1
+        and type(rows) is list
+        and all(isinstance(row, Mapping) for row in rows)
+    )
+
+
+def fetch_market_calendar_receipts(
+    *,
+    market: str,
+    start: date,
+    end: date,
+    gateway: Any,
+    state_base_dir: Path,
+    limits_kwargs: Mapping[str, Any],
+    deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
+    pass_controls_to_gateway: bool = True,
+) -> dict[str, Any]:
+    """Fetch native trading-day receipts, splitting cross-year queries by year.
+
+    Preserves unmodified native receipts without fabricating rows. When a
+    cross-year query succeeds for the current year and OpenD returns a strictly
+    complete empty receipt (with raw Python ``list`` ``rows == []``) for the
+    next year, attaches the SHA256-verified reviewed next-year schedule in an
+    independent ``scheduled_next_year`` field if that market/year is registered.
+    """
+    from src.application.scheduled_market_calendar import (
+        build_scheduled_next_year_calendar,
+        native_future_rows_agree_with_reviewed_schedule,
+        reviewed_scheduled_dataset_payload,
+    )
+
+    check_fetch_control(deadline, cancelled)
+    controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
+    gw_controls = controls if pass_controls_to_gateway else {}
+    if start.year == end.year:
+        raw = rate_limited_opend_call(
+            base_dir=state_base_dir,
+            endpoint="trading_days",
+            **limits_kwargs,
+            **controls,
+            call=lambda: gateway.get_trading_days_with_receipt(
+                market=market,
+                start=start.isoformat(),
+                end=end.isoformat(),
+                **gw_controls,
+            ),
+        )
+        check_fetch_control(deadline, cancelled)
+        rows = raw.get("rows") if isinstance(raw, Mapping) else None
+        if hasattr(rows, "to_dict"):
+            rows = rows.to_dict("records")
+        receipt = {**raw, "rows": rows} if isinstance(raw, Mapping) else raw
+        return {
+            "start": start.isoformat(),
+            "end": end.isoformat(),
+            "receipt": receipt,
+        }
+
+    if end.year != start.year + 1:
+        raise ValueError("cross_year_calendar_range_unsupported")
+
+    current_end = date(start.year, 12, 31)
+    future_start = date(end.year, 1, 1)
+    future_end = end
+
+    current_raw = rate_limited_opend_call(
+        base_dir=state_base_dir,
+        endpoint="trading_days",
+        **limits_kwargs,
+        **controls,
+        call=lambda: gateway.get_trading_days_with_receipt(
+            market=market,
+            start=start.isoformat(),
+            end=current_end.isoformat(),
+            **gw_controls,
+        ),
+    )
+    check_fetch_control(deadline, cancelled)
+    current_receipt = _normalize_calendar_receipt(current_raw)
+    if not _strict_calendar_receipt_complete(current_receipt):
+        raise ValueError("calendar receipt incomplete")
+    current_dates = trading_calendar_dates(current_receipt, start=start, end=current_end, allow_empty=False)
+    if len(current_dates) != len(current_receipt["rows"]):
+        raise ValueError("duplicate closed market calendar date")
+
+    check_fetch_control(deadline, cancelled)
+    future_raw = rate_limited_opend_call(
+        base_dir=state_base_dir,
+        endpoint="trading_days",
+        **limits_kwargs,
+        **controls,
+        call=lambda: gateway.get_trading_days_with_receipt(
+            market=market,
+            start=future_start.isoformat(),
+            end=future_end.isoformat(),
+            **gw_controls,
+        ),
+    )
+    check_fetch_control(deadline, cancelled)
+    # Strictly require a raw Python list for next-year rows; never coerce empty DataFrames via to_dict.
+    if not _strict_calendar_receipt_complete(future_raw):
+        raise ValueError("future_calendar_receipt_incomplete")
+    future_rows = list(future_raw["rows"])
+    future_receipt = {**future_raw, "rows": future_rows}
+
+    payload: dict[str, Any] = {
+        "start": start.isoformat(),
+        "end": current_end.isoformat(),
+        "receipt": current_receipt,
+        "future_receipt": {
+            "start": future_start.isoformat(),
+            "end": future_end.isoformat(),
+            "receipt": future_receipt,
+        },
+    }
+    if future_rows:
+        future_dates = trading_calendar_dates(
+            future_receipt,
+            start=future_start,
+            end=future_end,
+            allow_empty=False,
+        )
+        if len(future_dates) != len(future_rows):
+            raise ValueError("future_calendar_duplicate_date")
+        if not native_future_rows_agree_with_reviewed_schedule(
+            market=market,
+            year=future_start.year,
+            rows=future_rows,
+            request_start=future_start,
+            request_end=future_end,
+        ):
+            raise ValueError("future_calendar_source_conflict")
+        reviewed_dataset = reviewed_scheduled_dataset_payload(market, future_start.year)
+        if reviewed_dataset is not None:
+            payload["reviewed_next_year_dataset"] = reviewed_dataset
+        return payload
+
+    scheduled_next_year = build_scheduled_next_year_calendar(
+        market=market,
+        year=future_start.year,
+        request_start=future_start,
+        request_end=future_end,
+    )
+    if scheduled_next_year is not None:
+        payload["scheduled_next_year"] = scheduled_next_year
+    return payload
+
+
 def _ensure_market_calendar(*, market, calendars, gateway, state_base_dir, limits, now_ms, deadline=None, cancelled=None):
     from datetime import timedelta
     from zoneinfo import ZoneInfo
     from domain.domain.lifecycle_timing import INSTRUMENT_POLICY_REGISTRY
 
     check_fetch_control(deadline, cancelled)
-    controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     if market not in calendars:
         now = datetime.fromtimestamp(now_ms() / 1000, timezone.utc)
         zone = ZoneInfo(INSTRUMENT_POLICY_REGISTRY[f"{market}:standard_equity_option"]["timezone"])
         today = now.astimezone(zone).date()
         start, end = today - timedelta(days=14), today + timedelta(days=14)
-        raw = rate_limited_opend_call(
-            base_dir=state_base_dir, endpoint='trading_days', **limits.call_kwargs(), **controls,
-            call=lambda: gateway.get_trading_days_with_receipt(market=market, start=start.isoformat(),
-                                                      end=end.isoformat(), **controls))
-        rows = raw.get('rows')
-        if hasattr(rows, 'to_dict'):
-            rows = rows.to_dict('records')
-        calendars[market] = {'start': start.isoformat(), 'end': end.isoformat(),
-            'source_observed_at_utc': datetime.fromtimestamp(now_ms() / 1000, timezone.utc).isoformat(),
-            'receipt': {**raw, 'rows': rows}}
+        payload = fetch_market_calendar_receipts(
+            market=market,
+            start=start,
+            end=end,
+            gateway=gateway,
+            state_base_dir=state_base_dir,
+            limits_kwargs=limits.call_kwargs(),
+            deadline=deadline,
+            cancelled=cancelled,
+            pass_controls_to_gateway=True,
+        )
+        calendars[market] = {
+            **payload,
+            "source_observed_at_utc": datetime.fromtimestamp(now_ms() / 1000, timezone.utc).isoformat(),
+        }
     return calendars[market]
 
 

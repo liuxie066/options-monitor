@@ -63,6 +63,13 @@
 - 下次检查方式：设计或修改聚合通知前，逐一核对全部 producer 的实际载荷与状态映射（`writer_lifecycle_support.py`、`writer_lifecycle_allocation.py`、`writer_lifecycle_evidence.py`、`writer_lifecycle_state.py`、`domain/domain/option_close_reason.py`），确认同一 `transition_type` 是否承载不同业务事实，同一分配载荷跨确认、更正与部分处理三分支是否保留已知数量，并分别验证缺失原因与未识别内部码/原因；用“同事件名不同事实（如部分处理中 vs 等待结算证据）”、“确认/更正指派数量与未知原因”及“异常多行字段”反例补齐回归测试。
 - 证据：`src/application/trades/receipt.py::_batch_member_effective_state` / `_batch_partial_resolution_detail` / `build_trade_lifecycle_notification_batch_message`、`src/application/ledger/writer_lifecycle_support.py::_lifecycle_notification_transition`、`src/application/ledger/writer_lifecycle_allocation.py`；回归见 `tests/test_trades_receipt.py::test_lifecycle_batch_distinguishes_partially_resolved_from_plain_option_leg_closed` 与 `test_lifecycle_batch_flattens_multiline_fields_to_preserve_flat_markdown`。
 
+### L010：OpenD 跨年查询成功仍可能只返回当年交易日
+
+- 触发条件：休市估值或候选参考需要跨年确定下一次开盘。
+- 错误原因：跨年请求返回当年行且状态成功，无法据此判断次年是否已有日历。次年单查成功但为空，也不能推断整个区间休市；仅校验首开盘或信任自报会话摘要会漏检首日之后的中间漏日/周末/半日市错配，先 `to_dict` 会把空 DataFrame 误判为原生空列表；若领域单段分支未按实际年份拒绝跨年区间或分段首段未约束同年，调用方合并两段为单段即可绕过次年完整校验与跨年午休门禁。
+- 下次检查方式：分别核对两段原生回执及市场本地日期，次年空必须核对原始 Python `list`（禁止先 `to_dict`）；领域层普通单段按实际年份严格拒绝跨年并约束分段首段保持单年内（独立保留 v1 历史路径）。已审核年份的原生次年非空须与整个请求区间的完整交易日集和时段类型完全匹配（含首日之后中间漏日、尾日、周末与半日市），并在 domain 按固定 SHA-256 复验官方原始载荷后独立推导完整区间，不复制日历表也不信任重算自报摘要。仅在当年有效且次年完整成功返回原始空列表时，才考虑有独立来源凭证的已审核计划。重验时区分已完成收盘与计划开盘，计划不能证明实际收盘，跨年午休等盘中休市时段两端均 fail closed。
+- 证据：#1662、`src/application/opend_market_snapshot_fetching.py::fetch_market_calendar_receipts`、`domain/domain/scheduled_calendar_policy.py`、`tests/test_cross_year_closed_market_calendar.py`。
+
 ### L009：同一失败测试 ID 不等于同一根因，对照验证须核对真实失败步骤与断言并隔离环境干扰
 
 - 触发条件：基线与改动版在相同环境中出现完全相同的失败测试 ID 集合，尤其是外层仅报 `blocked` 或聚合状态的多阶段验证。
