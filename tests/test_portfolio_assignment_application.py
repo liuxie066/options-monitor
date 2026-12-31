@@ -1136,6 +1136,8 @@ def test_assignment_consumers_revalidate_stocks_after_quote_io(monkeypatch, entr
 @pytest.fixture
 def sizing_recovery_inputs(monkeypatch):
     from datetime import timedelta
+    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.application.opening_quote_evidence import normalize_underlier_observation
     from src.application.required_data_snapshot import FrozenRequiredDataBatch
 
     now = application.datetime.now(timezone.utc)
@@ -1166,20 +1168,49 @@ def sizing_recovery_inputs(monkeypatch):
         },
         evaluated_at=now,
     )
-    old = {
-        **_futu_quote("TIGR", 4.261),
-        "is_stale": True,
-        "valuation_quality": "stale",
-        "observed_at": (now - timedelta(seconds=332)).isoformat(),
-        "market": "US",
-        "trading_calendar": None,
-    }
-    warning = f"TIGR: Futu quote is dated ({old['observed_at']})"
-    monkeypatch.setattr(application, "_read_futu_quotes", lambda *a, **kw: ([old], [warning]))
+    stale_time = (now - timedelta(seconds=332)).isoformat()
+    base_obs = normalize_underlier_observation(
+        code="US.TIGR",
+        market="US",
+        snapshot_row={
+            "code": "US.TIGR",
+            "last_price": 4.261,
+            "update_time": stale_time,
+            "sec_status": "NORMAL",
+            "suspension": False,
+        },
+        market_state_row={"code": "US.TIGR", "market_state": "AFTERNOON"},
+        now_utc=now,
+    )
+    stale_obs = OpenDUnderlierObservation(
+        **base_obs.to_dict(),
+        snapshot_requested_at_utc=(now - timedelta(seconds=2)).isoformat(),
+        snapshot_received_at_utc=(now - timedelta(seconds=1)).isoformat(),
+        raw_snapshot_diagnostics={"bid_price": 4.20, "ask_price": 4.30},
+    )
+
+    class _Gateway:
+        def get_quote_rights(self, *, market, **_kwargs):
+            return {"status": "ok", "market": market, "underlier_right": "BMP"}
+
+        def get_trading_days_with_receipt(self, **_kwargs):
+            return _calendar([now.date().isoformat()])
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **_kw: _Gateway())
+    monkeypatch.setattr(
+        application,
+        "get_underlier_observations_opend",
+        lambda *a, **kw: {"US.TIGR": stale_obs},
+    )
     context["position_sizing_evidence"] = application.collect_assignment_portfolio_evidence(
         accounts=["lx"], runtime_config=cfg, futu_contexts={"lx": context}, option_positions=[], fx_observation=fx
     )
     assert context["position_sizing_evidence"]["status"] == "partial", context["position_sizing_evidence"]["warnings"]
+    assert context["position_sizing_evidence"]["rejected_quotes"][0]["scope"] == "held_baseline"
+    assert context["position_sizing_evidence"]["rejected_quotes"][0]["reject_reason"] == "underlier_quote_stale"
     context["option_ctx"] = {
         "context_status": "available",
         "decision_snapshot_status": "trusted",
@@ -1317,14 +1348,27 @@ def test_quote_recovery_keeps_incomplete_or_untrusted_inputs_closed(sizing_recov
     elif failure == "unknown_reason":
         evidence["freshness"]["reason_codes"].append("UNKNOWN")
     elif failure == "second_stale":
-        other = {**evidence["quotes"][0], "code": "NVDA"}
-        warning = f"NVDA: Futu quote is dated ({other['observed_at']})"
-        evidence["quotes"].append(other)
+        other = {**evidence["rejected_quotes"][0], "code": "NVDA", "provider_code": "US.NVDA"}
+        warning = "NVDA: Futu quote unavailable (underlier_quote_stale)"
+        evidence["rejected_quotes"].append(other)
         evidence["warnings"].append(warning)
         evidence["freshness"]["reason_codes"].append(warning)
     elif failure == "other_quote_aged":
+        context["position_snapshot_input"]["rows"].append(
+            {
+                "instrument_ref": {"asset_type": "stock", "symbol": "NVDA", "currency": "USD", "market": "US"},
+                "quantity": "10",
+                "position_side": "long",
+            }
+        )
         evidence["quotes"].append(
-            {**evidence["quotes"][0], "code": "NVDA", "is_stale": False, "valuation_quality": "fresh"}
+            {
+                **_futu_quote("NVDA", 120.0),
+                "market": "US",
+                "is_stale": False,
+                "valuation_quality": "fresh",
+                "observed_at": (now - timedelta(seconds=332)).isoformat(),
+            }
         )
     result = application.recover_position_sizing_quotes(
         context=context, runtime_config=cfg, account=account, run_id=run_id, quotes=batch
@@ -1371,7 +1415,7 @@ def test_quote_recovery_preserves_300_second_boundary(sizing_recovery_inputs, ag
     assert (result is not context) is recovered
 
 
-def test_quote_recovery_preserves_non_futu_holdings_and_closed_market_quotes(sizing_recovery_inputs):
+def test_quote_recovery_preserves_non_futu_holdings_and_closed_market_quotes(sizing_recovery_inputs, monkeypatch):
     from copy import deepcopy
 
     context, cfg, batch = sizing_recovery_inputs
@@ -1385,15 +1429,29 @@ def test_quote_recovery_preserves_non_futu_holdings_and_closed_market_quotes(siz
         "quantity": "50",
         "market_value_cny": "50",
     }
-    quote = {
-        "code": "0700.HK",
-        "source": "futu_opend_market_snapshot",
-        "currency": "HKD",
-        "is_stale": False,
-        "valuation_quality": "closed_market_carried",
-        "observed_at": "2026-07-23T08:08:00Z",
-        "trading_calendar": {"latest_trading_date": "2026-07-23"},
-    }
+
+    class _ClosedGateway:
+        def close(self):
+            pass
+
+        def get_trading_days_with_receipt(self, **kwargs):
+            return _calendar(["2026-07-22", "2026-07-23", "2026-07-24"])
+
+        def request_history_kline(self, **kwargs):
+            return _daily("US.TSLA", 45, "2026-07-23")
+
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **kw: _ClosedGateway())
+    monkeypatch.setattr(
+        application,
+        "get_underlier_observations_opend",
+        lambda *a, **kw: {"US.TSLA": _observed("US.TSLA", 50, "2026-07-23T20:00:00Z", state="CLOSED")},
+    )
+    closed_quotes, closed_warnings = application._read_futu_quotes(
+        ["TSLA"], runtime_config=cfg, contexts={"lx": context}, fx_observation={"rates": {"USDCNY": 7.2}}
+    )
+    assert not closed_warnings and len(closed_quotes) == 1
+    quote = closed_quotes[0]
+    assert quote["valuation_quality"] == "closed_market_carried" and isinstance(quote.get("market_evidence"), dict)
     evidence["holdings"].append(holding)
     evidence["quotes"].append(quote)
     before = deepcopy(evidence)
@@ -1877,17 +1935,118 @@ def test_9898_live_mid_restores_0700_position_sizing_end_to_end(monkeypatch):
 
 
 @pytest.mark.parametrize("age_seconds,recovers", [(299, True), (301, False)])
-def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(sizing_recovery_inputs, age_seconds, recovers):
+def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(
+    sizing_recovery_inputs, monkeypatch, age_seconds, recovers
+):
     from datetime import timedelta
+    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.application.opening_quote_evidence import normalize_underlier_observation
+
     context, cfg, batch = sizing_recovery_inputs
     now = application.datetime.now(timezone.utc)
-    # The second quote is already accepted; recovery of TIGR must still check it.
-    mid = {**_futu_quote("NVDA", 100), "market": "US", "source": "futu_opend_market_snapshot",
-           "price_field": "bid_ask_mid", "valuation_quality": "intraday_live_book_mid", "is_stale": False,
-           "observed_at": (now - timedelta(seconds=age_seconds)).isoformat()}
+    # Build a real qualified live-book-mid quote captured at (now - age_seconds) during regular US session.
+    captured_at = now - timedelta(seconds=age_seconds)
+    # Use a fixed US regular-session instant (2026-07-23 15:00 UTC = 11:00 EDT) for calendar validity,
+    # advancing recovery clock by age_seconds.
+    session_capture = datetime(2026, 7, 23, 15, 0, 0, tzinfo=timezone.utc)
+    session_now = session_capture + timedelta(seconds=age_seconds)
+
+    class _SessionClock(datetime):
+        current = session_capture
+
+        @classmethod
+        def now(cls, tz=None):
+            return cls.current if tz is not None else cls.current.replace(tzinfo=None)
+
+    from src.application import portfolio_context_service
+
+    monkeypatch.setattr(application, "datetime", _SessionClock)
+    monkeypatch.setattr(portfolio_context_service, "datetime", _SessionClock)
+    context["source_observed_at"] = session_capture.isoformat()
+    context["cash_source_observed_at"] = session_capture.isoformat()
+    context["as_of_utc"] = session_capture.isoformat()
+    context["position_snapshot_input"]["observed_at_utc"] = session_capture.isoformat()
+    context["cash_snapshot"]["source_observed_at"] = session_capture.isoformat()
+    context["cash_snapshot"]["evaluated_at"] = session_capture.isoformat()
+    # Refresh batch & rejected timestamps to session_now so TIGR itself is recoverable at session_now.
+    tigr_rej = context["position_sizing_evidence"]["rejected_quotes"][0]
+    tigr_rej["raw_observed_at_utc"] = (session_now - timedelta(seconds=400)).isoformat()
+    batch_entry, _ = batch.entries["TIGR"]
+    batch_obs_dt = session_now - timedelta(seconds=10)
+    batch_entry["source_observed_at"] = session_now.isoformat()
+    batch_entry["expires_at"] = (session_now + timedelta(seconds=300)).isoformat()
+    batch_entry["expected_fetch_contract"]["fetch_plan"]["underlier_observation"].update(
+        update_time=batch_obs_dt.astimezone(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d %H:%M:%S"),
+        observed_at_utc=batch_obs_dt.isoformat(),
+        age_seconds=10.0,
+    )
+
+    class _LiveMidGateway:
+        def close(self):
+            pass
+
+        def get_trading_days_with_receipt(self, **kwargs):
+            return _calendar(["2026-07-22", "2026-07-23", "2026-07-24"])
+
+        def get_quote_rights(self, *, market, **_kw):
+            return {
+                "status": "ok",
+                "market": market,
+                "underlier_right": "LV1",
+                "received_at_utc": session_capture.isoformat(),
+            }
+
+    stale_trade = session_capture - timedelta(seconds=400)
+    base_obs = normalize_underlier_observation(
+        code="US.NVDA",
+        market="US",
+        snapshot_row={
+            "code": "US.NVDA",
+            "last_price": 100.0,
+            "update_time": stale_trade.astimezone(timezone(timedelta(hours=-4))).strftime("%Y-%m-%d %H:%M:%S"),
+            "sec_status": "NORMAL",
+            "suspension": False,
+        },
+        market_state_row={"code": "US.NVDA", "market_state": "MORNING"},
+        now_utc=session_capture,
+    )
+    nvda_obs = OpenDUnderlierObservation(
+        **base_obs.to_dict(),
+        snapshot_requested_at_utc=(session_capture - timedelta(milliseconds=50)).isoformat(),
+        snapshot_received_at_utc=session_capture.isoformat(),
+        raw_snapshot_diagnostics={"bid_price": 99.9, "ask_price": 100.1, "bid_vol": 100, "ask_vol": 100},
+    )
+    monkeypatch.setattr(application, "build_ready_futu_quote_gateway", lambda **kw: _LiveMidGateway())
+    monkeypatch.setattr(application, "get_underlier_observations_opend", lambda *a, **kw: {"US.NVDA": nvda_obs})
+    mid_quotes, mid_warnings = application._read_futu_quotes(
+        ["NVDA"], runtime_config=cfg, contexts={"lx": context}, fx_observation={"rates": {"USDCNY": 7.2}}
+    )
+    assert not mid_warnings and len(mid_quotes) == 1
+    mid = mid_quotes[0]
+    assert mid["price_field"] == "bid_ask_mid" and mid["valuation_quality"] == "intraday_live_book_mid"
+
+    context["position_snapshot_input"]["rows"].append(
+        {
+            "instrument_ref": {"asset_type": "stock", "symbol": "NVDA", "currency": "USD", "market": "US"},
+            "quantity": "10",
+            "position_side": "long",
+        }
+    )
     context["position_sizing_evidence"]["quotes"].append(mid)
+    # Keep broker stock/cash snapshots fresh at session_now so outer _broker_context_error cannot mask the 301s live-mid recheck.
+    context["source_observed_at"] = session_now.isoformat()
+    context["cash_source_observed_at"] = session_now.isoformat()
+    context["as_of_utc"] = session_now.isoformat()
+    context["position_snapshot_input"]["observed_at_utc"] = session_now.isoformat()
+    context["cash_snapshot"]["source_observed_at"] = session_now.isoformat()
+    context["cash_snapshot"]["evaluated_at"] = session_now.isoformat()
+    _SessionClock.current = session_now
+    assert application._broker_context_error("lx", context, now_utc=session_now) is None
+    reval = application._existing_direct_quote_revalidation_reason(mid, now_utc=session_now)
+    assert reval == (None if recovers else "valuation_snapshot_receipt_stale")
     updated = application.recover_position_sizing_quotes(
-        context=context, runtime_config=cfg, account="lx", run_id="run-1", quotes=batch)
+        context=context, runtime_config=cfg, account="lx", run_id="run-1", quotes=batch
+    )
     if recovers:
         assert updated is not context
         assert updated["position_sizing_evidence"]["status"] == "complete"
