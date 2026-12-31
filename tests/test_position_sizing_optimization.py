@@ -2356,9 +2356,17 @@ def test_real_receipt_load_recovery_seal_and_five_archive_audit(
         stock_positions=[_stock_position("0700.HK", 1000, currency="HKD")],
         observed_at=now - timedelta(seconds=295),
     )
-    aged_prep = prepare_position_sizing_evidence(
-        context=aged_ctx, runtime_config=cfg, account="acct_a", fx_observation=_fx_observation(hkd=0.9, now=now),
-    )
+
+    class _FixedNowPrep(datetime):
+        @classmethod
+        def now(cls, tz: Any = None) -> datetime:
+            return now
+
+    with monkeypatch.context() as mp:
+        mp.setattr(app, "datetime", _FixedNowPrep)
+        aged_prep = prepare_position_sizing_evidence(
+            context=aged_ctx, runtime_config=cfg, account="acct_a", fx_observation=_fx_observation(hkd=0.9, now=now),
+        )
     assert app._broker_context_error("acct_a", aged_prep, now_utc=now) is None
     assert app._broker_context_error("acct_a", aged_prep, now_utc=now + timedelta(seconds=5)) is None
     assert app._broker_context_error("acct_a", aged_prep, now_utc=now + timedelta(seconds=10)) is not None
