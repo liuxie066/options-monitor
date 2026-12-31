@@ -265,7 +265,7 @@ def _seed_v46124_managed_plugin(
 def _host_bundle_platform(
     system: str | None = None, machine: str | None = None
 ) -> tuple[str, str]:
-    """Return (platform_id, minimum_system) matching v4.6.124 runtime_bundle.current_platform()."""
+    """Return (platform_id, minimum_system) matching v4.6.124 runtime_bundle."""
     sys_name = system if system is not None else platform.system()
     arch = (machine if machine is not None else platform.machine()).lower()
     if sys_name == "Darwin" and arch in {"arm64", "aarch64"}:
@@ -273,7 +273,7 @@ def _host_bundle_platform(
     if sys_name == "Darwin" and arch == "x86_64":
         return "macos-x86_64", "macOS 14.0"
     if sys_name == "Linux" and arch in {"x86_64", "amd64"}:
-        return "linux-x86_64", "Linux x86_64 (glibc >= 2.31)"
+        return "linux-x86_64", "glibc 2.28; optional services require systemd and systemd-creds"
     raise RuntimeError(f"unsupported runtime bundle platform: {sys_name}-{arch}")
 
 
@@ -293,9 +293,17 @@ def _snapshot_tree_digests(root: Path) -> dict[str, str]:
     return out
 
 
-def _write_valid_bundle_manifest(release_dir: Path, *, tag: str, version: str, commit: str) -> str:
+def _write_valid_bundle_manifest(
+    release_dir: Path,
+    *,
+    tag: str,
+    version: str,
+    commit: str,
+    system: str | None = None,
+    machine: str | None = None,
+) -> str:
     """Create a schema-valid platform-adaptive v4.6.124 om.runtime.json that passes real validate_runtime."""
-    platform_id, minimum_system = _host_bundle_platform()
+    platform_id, minimum_system = _host_bundle_platform(system=system, machine=machine)
     py_dir = release_dir / "runtime" / "python"
     bin_dir = py_dir / "bin"
     bin_dir.mkdir(parents=True, exist_ok=True)
@@ -539,7 +547,7 @@ def test_host_bundle_platform_matches_v46124_runtime_bundle_for_linux_and_macos(
     """Ensure synthetic bundle platform generation agrees with unmodified v4.6.124 on Linux and macOS."""
     v46124 = _extract_v46124_tree(tmp_path / "v46124")
     _make_shared_site_venv(v46124 / ".venv")
-    helper_platform, _min_sys = _host_bundle_platform(system=sys_name, machine=arch)
+    helper_platform, helper_min_sys = _host_bundle_platform(system=sys_name, machine=arch)
     assert helper_platform == expected_platform
     observed = _run_v46124_python(
         v46124,
@@ -548,11 +556,62 @@ import json, platform
 from src.application import runtime_bundle as rb
 platform.system = lambda: {sys_name!r}
 platform.machine = lambda: {arch!r}
-print(json.dumps({{"platform": rb.current_platform(), "asset": rb.asset_name({WU1_TAG!r}, rb.current_platform())}}))
+current = rb.current_platform()
+print(json.dumps({{
+    "platform": current,
+    "asset": rb.asset_name({WU1_TAG!r}, current),
+    "minimum_system": rb.MINIMUM_SYSTEMS[current],
+    "minimum_systems": rb.MINIMUM_SYSTEMS,
+}}))
 """,
     )
     assert observed["platform"] == helper_platform
     assert observed["asset"] == f"options-monitor-{WU1_TAG}-{helper_platform}.tar.gz"
+    assert set(observed["minimum_systems"]) == {"macos-arm64", "macos-x86_64", "linux-x86_64"}
+    assert helper_min_sys == observed["minimum_system"]
+
+
+def test_linux_bundle_manifest_passes_unmodified_v46124_load_manifest(tmp_path: Path) -> None:
+    """Validate offline that a generated Linux bundle manifest passes unmodified v4.6.124 load_manifest."""
+    v46124 = _extract_v46124_tree(tmp_path / "v46124")
+    _make_shared_site_venv(v46124 / ".venv")
+    linux_bundle = _materialize_wu1_tree(tmp_path / "linux-bundle")
+    platform_id = _write_valid_bundle_manifest(
+        linux_bundle,
+        tag=WU1_TAG,
+        version=WU1_VERSION,
+        commit=V46124_COMMIT,
+        system="Linux",
+        machine="x86_64",
+    )
+    assert platform_id == "linux-x86_64"
+
+    loaded = _run_v46124_python(
+        v46124,
+        f"""
+import json
+from pathlib import Path
+from src.application import runtime_bundle as rb
+manifest = rb.load_manifest(
+    Path({str(linux_bundle)!r}),
+    expected_tag={WU1_TAG!r},
+    expected_platform="linux-x86_64",
+    verify_files=True,
+)
+print(json.dumps({{
+    "platform": manifest["platform"],
+    "minimum_system": manifest["minimum_system"],
+    "expected_minimum_system": rb.MINIMUM_SYSTEMS["linux-x86_64"],
+    "tag": manifest["tag"],
+    "version": manifest["version"],
+}}))
+""",
+    )
+    assert loaded["platform"] == "linux-x86_64"
+    assert loaded["minimum_system"] == loaded["expected_minimum_system"]
+    assert loaded["minimum_system"] == "glibc 2.28; optional services require systemd and systemd-creds"
+    assert loaded["tag"] == WU1_TAG
+    assert loaded["version"] == WU1_VERSION
 
 
 # ---------------------------------------------------------------------------
