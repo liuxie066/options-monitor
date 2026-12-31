@@ -69,7 +69,7 @@ def _operations(proof):
 def readiness(monkeypatch, tmp_path):
     root = next(parent for parent in Path(__file__).resolve().parents
                 if (parent / "src/infrastructure/futu_gateway.py").is_file())
-    provider_path = root / "plugins/market-opend/src/om_market_opend/__init__.py"
+    provider_path = root / "src/application/plugins/market_opend/__init__.py"
     spec = importlib.util.spec_from_file_location("_readiness_market_opend_source", provider_path)
     provider_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(provider_module)

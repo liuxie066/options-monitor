@@ -10,10 +10,15 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("om_feishu_channel", "om_wechat_channel")
+PACKAGES = ("src.application.plugins.feishu", "src.application.plugins.wechat")
+BLOCKED_PLUGIN_IDS = {
+    "src.application.plugins.feishu": "feishu",
+    "src.application.plugins.wechat": "wechat",
+}
 
 
 def _run(code: str, *, blocked: tuple[str, ...] = ()) -> None:
+    blocked_ids = tuple(BLOCKED_PLUGIN_IDS[name] for name in blocked if name in BLOCKED_PLUGIN_IDS)
     prelude = f'''
 import importlib.util
 import socket
@@ -21,6 +26,7 @@ import sys
 import urllib.request
 from importlib.abc import MetaPathFinder
 blocked = {blocked!r}
+blocked_ids = {blocked_ids!r}
 original_find_spec = importlib.util.find_spec
 def find_spec(name, *args, **kwargs):
     if any(name == root or name.startswith(root + ".") for root in blocked):
@@ -32,6 +38,10 @@ class AbsentChannel(MetaPathFinder):
         if any(fullname == root or fullname.startswith(root + ".") for root in blocked):
             raise ModuleNotFoundError("channel intentionally absent", name=fullname)
 sys.meta_path.insert(0, AbsentChannel())
+if blocked_ids:
+    from src.application import plugin_runtime as _pr
+    _orig_installed = _pr.plugin_installed
+    _pr.plugin_installed = lambda key: False if key in blocked_ids else _orig_installed(key)
 network_calls = []
 def forbidden_network(*args, **kwargs):
     network_calls.append((args, kwargs))
@@ -65,17 +75,22 @@ assert "lark_oapi" not in sys.modules
 
 def test_installed_distributions_have_isolated_wheels_and_lazy_facades():
     _run('''
-from importlib.metadata import distribution
-for name, module in (("om-feishu-channel-plugin", "om_feishu_channel"),
-                     ("om-wechat-channel-plugin", "om_wechat_channel")):
-    dist = distribution(name)
-    assert dist.version == "0.1.0"
-    assert any(str(path).startswith(module + "/") for path in dist.files)
-    assert not any(str(path).startswith(("src/", "domain/")) for path in dist.files)
+from importlib.metadata import PackageNotFoundError, distribution
+from src.application.plugin_runtime import PLUGINS, plugin_installed
+for plugin_id, retired_dist, module in (
+    ("feishu", "om-feishu-channel-plugin", "src.application.plugins.feishu"),
+    ("wechat", "om-wechat-channel-plugin", "src.application.plugins.wechat"),
+):
+    assert PLUGINS[plugin_id]["delivery"] == "builtin"
+    assert PLUGINS[plugin_id]["module"] == module
+    assert plugin_installed(plugin_id) is True
+    try:
+        distribution(retired_dist)
+    except PackageNotFoundError:
+        pass
+    else:
+        raise AssertionError("retired external plugin distribution still installed: " + retired_dist)
     assert module not in sys.modules
-feishu = distribution("om-feishu-channel-plugin")
-assert any(req.split(";")[0].strip() == "lark-oapi" for req in feishu.requires)
-assert not distribution("om-wechat-channel-plugin").requires
 from src.infrastructure.feishu_bot import send_message, FEISHU_SEND_TOO_LARGE
 from src.infrastructure.feishu_ws_client import start_feishu_ws_client
 from src.application.channels.wechat_clawbot.ilink_client import (
@@ -84,18 +99,18 @@ from src.application.channels.wechat_clawbot.ilink_client import (
 assert callable(send_message) and callable(start_feishu_ws_client)
 assert callable(WechatClawbotClient) and issubclass(WechatClawbotError, RuntimeError)
 assert DEFAULT_ILINK_BASE_URL and FEISHU_SEND_TOO_LARGE
-assert "om_feishu_channel" not in sys.modules
-assert "om_wechat_channel" not in sys.modules
+assert "src.application.plugins.feishu" not in sys.modules
+assert "src.application.plugins.wechat" not in sys.modules
 ''')
 
 
-@pytest.mark.parametrize("channel,distribution,call", [
-    ("feishu", "om-feishu-channel-plugin", "send_text_message(app_id='fixture', app_secret='fixture', open_id='fixture', text='fixture')"),
-    ("feishu", "om-feishu-channel-plugin", "start_feishu_ws_client(app_id='fixture', app_secret='fixture', on_event=lambda event: None)"),
-    ("wechat_clawbot", "om-wechat-channel-plugin", "WechatClawbotClient(bot_token='fixture')"),
-    ("wechat_clawbot", "om-wechat-channel-plugin", "http_json('POST', 'https://fixture.invalid')"),
+@pytest.mark.parametrize("channel,plugin_id,call", [
+    ("feishu", "feishu", "send_text_message(app_id='fixture', app_secret='fixture', open_id='fixture', text='fixture')"),
+    ("feishu", "feishu", "start_feishu_ws_client(app_id='fixture', app_secret='fixture', on_event=lambda event: None)"),
+    ("wechat_clawbot", "wechat", "WechatClawbotClient(bot_token='fixture')"),
+    ("wechat_clawbot", "wechat", "http_json('POST', 'https://fixture.invalid')"),
 ])
-def test_absent_transport_fails_explicitly_before_network(channel, distribution, call):
+def test_absent_transport_fails_explicitly_before_network(channel, plugin_id, call):
     _run(f'''
 from src.application.agent_tool_contracts import AgentToolError
 from src.infrastructure.feishu_bot import send_text_message
@@ -106,12 +121,12 @@ try:
     {call}
 except AgentToolError as exc:
     assert exc.code == "CHANNEL_PLUGIN_NOT_INSTALLED"
-    assert {distribution!r} in str(exc)
-    assert "om plugins install" in exc.hint
+    assert {plugin_id!r} in str(exc)
+    assert "om plugins list" in exc.hint
 else:
     raise AssertionError("absent transport was accepted")
-assert "om_feishu_channel" not in sys.modules
-assert "om_wechat_channel" not in sys.modules
+assert "src.application.plugins.feishu" not in sys.modules
+assert "src.application.plugins.wechat" not in sys.modules
 ''', blocked=PACKAGES)
 
 
@@ -147,8 +162,8 @@ with TemporaryDirectory() as directory:
     assert message in str(state["state"])
     assert query_daily_brief_receipts(base=base, account="lx", market="US", query={})
 assert feishu_bitable.safe_float("12.5") == 12.5
-assert "om_feishu_channel" not in sys.modules
-assert "om_wechat_channel" not in sys.modules
+assert "src.application.plugins.feishu" not in sys.modules
+assert "src.application.plugins.wechat" not in sys.modules
 assert "lark_oapi" not in sys.modules
 ''', blocked=blocked)
 
@@ -172,8 +187,8 @@ assert feishu_bot.send_text_message(
     app_id="fixture", app_secret="fixture", open_id="fixture", text="fixture",
     http_json_fn=lambda *args, **kwargs: {"code": 0},
 ) == {"code": 0}
-assert "om_feishu_channel.bot" in sys.modules
-assert "om_wechat_channel" not in sys.modules
+assert "src.application.plugins.feishu.bot" in sys.modules
+assert "src.application.plugins.wechat" not in sys.modules
 '''
         blocked = (PACKAGES[1],)
     else:
@@ -181,8 +196,8 @@ assert "om_wechat_channel" not in sys.modules
 from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient
 client = WechatClawbotClient(bot_token="fixture", http_json_fn=lambda *args, **kwargs: {"ret": 0})
 assert client.send_text_message(to_user_id="fixture", context_token="fixture", text="fixture") == {"ret": 0}
-assert "om_wechat_channel.ilink_client" in sys.modules
-assert "om_feishu_channel" not in sys.modules
+assert "src.application.plugins.wechat.ilink_client" in sys.modules
+assert "src.application.plugins.feishu" not in sys.modules
 '''
         blocked = (PACKAGES[0],)
     _run(code, blocked=blocked)

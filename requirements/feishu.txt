@@ -1,0 +1,3 @@
+# Optional Feishu long-connection (WebSocket) SDK; never required by default OM installs.
+# Use with `-c constraints/server.txt`.
+lark-oapi

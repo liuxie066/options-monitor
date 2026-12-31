@@ -593,10 +593,10 @@ def _expected_release_assets(config, folder, deadline, command, task):
     tree = Path(worktree) if worktree else None
     if (
         tree is None
-        or not (tree / "src/application/plugin_release.py").is_file()
+        or not (tree / "src/application/plugin_runtime.py").is_file()
         or not (tree / "VERSION").is_file()
     ):
-        raise ValueError("release worktree plugin release contract missing")
+        raise ValueError("release worktree contract missing")
     actual_head = execute(config, folder, deadline, command, [config["git"], "-C", str(tree), "rev-parse", "HEAD"])
     if actual_head != head:
         raise ValueError("release worktree HEAD does not match reviewed release commit")
@@ -604,47 +604,12 @@ def _expected_release_assets(config, folder, deadline, command, task):
         raise ValueError("release worktree is dirty")
     if (tree / "VERSION").read_text(encoding="utf-8").strip() != version:
         raise ValueError("release worktree VERSION does not match task version")
-    python = config.get("verification_python") or sys.executable
-    script = (
-        "import json, sys; "
-        "sys.path.insert(0, sys.argv[1]); "
-        "from src.application import plugin_release as pr; "
-        "v = pr._package_version(sys.argv[2]); "
-        "print(json.dumps({"
-        "'catalog': pr.CATALOG, "
-        "'notes': pr.NOTES, "
-        "'wheels': sorted(pr._asset(d, v) for _, d, _, _ in pr.OFFICIAL_PLUGINS)"
-        "}))"
-    )
-    raw = execute(
-        config, folder, deadline, command,
-        [python, "-I", "-S", "-B", "-c", script, str(tree), version],
-        cwd=tree,
-    )
-    try:
-        payload = json.loads(raw)
-    except json.JSONDecodeError as exc:
-        raise ValueError("release plugin contract payload is invalid") from exc
-    if (
-        not isinstance(payload, dict)
-        or not isinstance(payload.get("catalog"), str) or not payload["catalog"]
-        or not isinstance(payload.get("notes"), str) or not payload["notes"]
-        or not isinstance(payload.get("wheels"), list)
-        or not payload["wheels"]
-        or any(not isinstance(item, str) or not item.endswith(".whl") for item in payload["wheels"])
-    ):
-        raise ValueError("release plugin contract payload is invalid")
-    expected_wheels = set(payload["wheels"])
-    if len(expected_wheels) != len(payload["wheels"]):
-        raise ValueError("release plugin contract payload contains duplicate wheels")
     tag = "v" + version
     required = {
         f"options-monitor-{tag}.tar.gz",
         "om-schema.json",
         "VERSION",
-        payload["catalog"],
-        payload["notes"],
-    } | expected_wheels
+    }
     return tag, required
 
 

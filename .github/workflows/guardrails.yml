@@ -80,12 +80,11 @@ jobs:
           cache-dependency-path: |
             requirements/*.txt
             constraints/*.txt
-            plugins/*/pyproject.toml
 
       - name: Resolve virtualenv cache identity
         id: venv-key
         env:
-          DEPS_HASH: ${{ hashFiles('requirements/**', 'constraints/**', 'plugins/**') }}
+          DEPS_HASH: ${{ hashFiles('requirements/**', 'constraints/**') }}
         run: |
           PYTHON_VERSION="$(python -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
           KEY="venv-v1-${RUNNER_OS}-py${PYTHON_VERSION}-${DEPS_HASH}"
@@ -131,9 +130,6 @@ jobs:
       - name: Lint
         run: |
           ./.venv/bin/python -m ruff check .
-
-      - name: Qualify official plugin Release assets
-        run: ./.venv/bin/python scripts/build_plugin_wheels.py --output "$RUNNER_TEMP/plugin-wheels"
 
       - name: Guardrails checks
         run: |
@@ -202,11 +198,10 @@ jobs:
           cache-dependency-path: |
             requirements/*.txt
             constraints/*.txt
-            plugins/*/pyproject.toml
       - name: Resolve virtualenv cache identity
         id: venv-key
         env:
-          DEPS_HASH: ${{ hashFiles('requirements/**', 'constraints/**', 'plugins/**') }}
+          DEPS_HASH: ${{ hashFiles('requirements/**', 'constraints/**') }}
         run: |
           PYTHON_VERSION="$(python -c 'import sys; print("%d.%d.%d" % sys.version_info[:3])')"
           KEY="venv-v1-${RUNNER_OS}-py${PYTHON_VERSION}-${DEPS_HASH}"

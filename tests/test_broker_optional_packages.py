@@ -56,7 +56,7 @@ def test_missing_broker_rejects_even_valid_cash_cache_before_reading(tmp_path, m
     assert result["cash_snapshot"]["status"] == "unknown"
     assert result["cash_provider_error"] == "PluginUnavailableError"
     assert "cash_by_currency" not in result and "stocks_by_symbol" not in result
-    assert f"om plugins install broker-{broker}" in result["errors"][0]
+    assert f"broker-{broker}" in result["errors"][0]
 
 
 @pytest.mark.parametrize("missing", ["futu", "longbridge"])
@@ -96,7 +96,7 @@ def test_market_only_gateway_cannot_access_accounts_even_with_injected_client(mo
         kwargs = {"expected_account_id": "123", "trd_env": "REAL", "expected_market": "US"}
     if method == "get_account_candidates":
         kwargs = {"trd_env": "REAL", "expected_market": "US"}
-    with pytest.raises(runtime.PluginUnavailableError, match="om plugins install broker-futu"):
+    with pytest.raises(runtime.PluginUnavailableError, match="broker-futu"):
         getattr(gateway, method)(**kwargs)
 
 
@@ -153,7 +153,7 @@ def test_broker_package_cannot_grant_raw_quote_access(monkeypatch, method, kwarg
         pytest.fail("missing market must precede quote client access")
     backend = SimpleNamespace(_ensure_quote_client=deny)
     gateway = FutuGateway(client=SimpleNamespace(**{method: deny}), backend=backend, host="offline.invalid", port=1)
-    with pytest.raises(runtime.PluginUnavailableError, match="om plugins install market-opend"):
+    with pytest.raises(runtime.PluginUnavailableError, match="market-opend"):
         getattr(gateway, method)(**kwargs)
 
 
@@ -173,14 +173,14 @@ def test_raw_quote_transport_and_cached_clients_require_market_package(monkeypat
 
 
 def test_longbridge_package_uses_core_environment_owner_after_import(monkeypatch):
-    import om_broker_longbridge  # Load before patching to detect a captured alias.
+    from src.application.plugins import broker_longbridge  # Load before patching to detect a captured alias.
     from src.infrastructure import longbridge_gateway as core
     from tests.test_longbridge_portfolio_context import bound_config, binding_env, Client
     monkeypatch.setattr(core, "build_effective_env", lambda: SimpleNamespace(values=binding_env()))
     settings = bound_config()["account_settings"]["demo"]["longbridge"]
     client = Client()
     gateway = core.LongbridgeGateway(settings, client=client)
-    assert isinstance(gateway, om_broker_longbridge.LongbridgeGateway)
+    assert isinstance(gateway, broker_longbridge.LongbridgeGateway)
     assert gateway.bound_account_id == settings["account_id"]
     assert gateway.identity_error is None
     gateway.close()
@@ -245,17 +245,19 @@ def test_prepared_worker_absence_stops_before_cache_fx_or_valuation(tmp_path, mo
     result = json.loads(result_path.read_text())
     assert result["status"] == "unavailable"
     assert result["error_type"] == "PluginUnavailableError"
-    assert f"om plugins install broker-{broker}" in result["reason"]
+    assert f"broker-{broker}" in result["reason"]
     assert "portfolio_context" not in result
 
 
 @pytest.mark.parametrize("broker", ["futu", "longbridge"])
 def test_official_installed_broker_metadata_has_no_dependencies(broker):
-    dist = importlib.metadata.distribution(f"om-broker-{broker}-plugin")
-    assert dist.version == "0.1.0"
-    assert dist.metadata["Requires-Python"] == ">=3.12"
-    assert not dist.requires
-    module = importlib.import_module(f"om_broker_{broker}")
+    plugin_id = f"broker-{broker}"
+    spec = runtime.PLUGINS[plugin_id]
+    assert spec["delivery"] == "builtin"
+    assert spec["module"] == f"src.application.plugins.broker_{broker}"
+    with pytest.raises(importlib.metadata.PackageNotFoundError):
+        importlib.metadata.distribution(f"om-broker-{broker}-plugin")
+    module = importlib.import_module(spec["module"])
     assert callable(module.resolve_portfolio_provider)
     assert callable(getattr(module, "LongbridgeGateway" if broker == "longbridge" else "build_ready_broker_gateway"))
 
@@ -266,7 +268,7 @@ import sys
 from importlib.abc import MetaPathFinder
 class Deny(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.startswith(("om_broker_", "longbridge", "futu")):
+        if fullname.startswith(("src.application.plugins.broker_", "om_broker_", "longbridge", "futu")):
             raise AssertionError("core import loaded optional module: " + fullname)
 sys.meta_path.insert(0, Deny())
 from src.application import broker_provider, portfolio_context_service, prepared_portfolio_context

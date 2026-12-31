@@ -138,57 +138,14 @@ def test_audit_schema_cache_reinitializes_truncated_or_recycled_inode_db(tmp_pat
     assert audit.list_recent() == []
 
 
-@pytest.mark.parametrize("source", [False, True])
-def test_warm_plugin_checks_names_file_metadata_and_receipt(tmp_path, monkeypatch, source):
-    plugin_id = "feishu"
-    item = plugin_runtime.PLUGINS[plugin_id]
-    (tmp_path / "VERSION").write_text("1.0.0")
-    store_fn = plugin_runtime.source_plugin_store if source else plugin_runtime.plugin_store
-    read = plugin_runtime.read_source_plugin if source else plugin_runtime.read_managed_plugin
-    target = store_fn(tmp_path) / plugin_id
-    module_name = f"{item['module']}/__init__.py"
-    module = target / "site" / module_name
-    module.parent.mkdir(parents=True)
-    module.write_bytes(b"good")
-    files = {module_name: hashlib.sha256(b"good").hexdigest()}
-    if source:
-        metadata = target / "site" / "om_feishu_channel_plugin-1.0.0.dist-info" / "METADATA"
-        metadata.parent.mkdir()
-        metadata.write_text("Name: om-feishu-channel-plugin\nVersion: 1.0.0\n")
-        files[metadata.relative_to(target / "site").as_posix()] = hashlib.sha256(metadata.read_bytes()).hexdigest()
-        tested_file = module
-        extra = {"source_sha256": "a" * 64}
-    else:
-        tested_file = target / "dependencies" / "sdk.py"
-        tested_file.parent.mkdir()
-        tested_file.write_bytes(b"good")
-        extra = {"wheel_sha256": "a" * 64, "om_version": "1.0.0", "repo_root": str(tmp_path),
-                 "module": item["module"], "dependency_files": {"sdk.py": files[module_name]}}
-    receipt_path = target / "receipt.json"
-    receipt = {"schema_version": 1, "plugin_id": plugin_id, "version": "1.0.0",
-               "distribution": item["distribution"], "files": files, **extra}
-    receipt_path.write_text(json.dumps(receipt))
-    assert read(tmp_path, plugin_id) == receipt
-
-    def forbid_hash(*args, **kwargs):
-        pytest.fail("unchanged verified files should require no hashing")
-
-    with monkeypatch.context() as patch:
-        patch.setattr(hashlib, "file_digest", forbid_hash)
-        returned = read(tmp_path, plugin_id)
-        returned["files"].clear()
-        assert read(tmp_path, plugin_id) == receipt
-
-    unexpected = tested_file.with_name("unexpected.py")
-    unexpected.touch()
-    with pytest.raises(ValueError, match="unlisted"):
-        read(tmp_path, plugin_id)
-    unexpected.unlink()
-    original = tested_file.stat()
-    tested_file.write_bytes(b"evil")
-    os.utime(tested_file, ns=(original.st_atime_ns, original.st_mtime_ns))
-    with pytest.raises(ValueError, match="inventory mismatch"):
-        read(tmp_path, plugin_id)
+def test_builtin_plugin_availability_checks_local_tree_without_external_store(tmp_path):
+    for plugin_id in plugin_runtime.PLUGINS:
+        assert plugin_runtime.builtin_plugin_available(plugin_id) is True
+    assert not hasattr(plugin_runtime, "plugin_store")
+    assert not hasattr(plugin_runtime, "source_plugin_store")
+    assert not hasattr(plugin_runtime, "read_managed_plugin")
+    assert not hasattr(plugin_runtime, "read_source_plugin")
+    assert plugin_runtime.builtin_plugin_available("feishu", repo_root=tmp_path) is False
 
 
 def test_bot_config_cache_keeps_current_authority_and_returns_a_copy(tmp_path):

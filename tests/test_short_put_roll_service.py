@@ -78,7 +78,7 @@ class Provider:
 
 @pytest.fixture
 def setup_service(monkeypatch):
-    import om_position_advice_plugin as policy
+    from domain.domain import position_advice as policy
 
     provider = Provider()
     rows = [_position(account="sample", lot_id="old", expiration=OLD_EXPIRY)]

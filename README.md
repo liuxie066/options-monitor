@@ -25,7 +25,7 @@ OM 面向自己做交易决策的期权投资者，支持富途账户及长桥�
 | 持仓评估与建议 | 评估账本或临时输入的多笔 short Put / Call，扫描时复用同一规则；展示指标、持有／平仓依据及休市历史参考，不自动平仓；`position-advice` 已内置，默认 `close_advice.enabled: false`，按需启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
 | Short Put 向下移仓 | 为已有 short Put 查询更低行权价、严格价外且双腿扣费后净收现金的替代合约，比较收益率与延期；`position-advice` 已内置，默认 `close_advice.enabled: false`，按需启用 | [移仓查询](docs/TOOL_REFERENCE.md#short-put-向下移仓) |
 | Covered Call 上滚 | 先核实股票覆盖，查询更高行权价且到期不早于旧仓的替代 Call；仅推荐扣费净现金严格为正的候选，并展示交股价提升；`position-advice` 已内置，默认 `close_advice.enabled: false`，按需启用 | [CC 滚仓查询](docs/TOOL_REFERENCE.md#covered-call-上滚) |
-| 决策简报与提醒 | 查看最近成功扫描、候选变化、平仓及移仓建议和数据缺口；发送消息需安装并配置对应渠道插件 | [报告与通知规则](docs/OPTION_NOTIFICATION_EXPERIENCE_PRD.md) |
+| 决策简报与提醒 | 查看最近成功扫描、候选变化、平仓及移仓建议和数据缺口；发送消息需配置对应渠道（飞书长连接入站另按需安装 `lark-oapi`） | [报告与通知规则](docs/OPTION_NOTIFICATION_EXPERIENCE_PRD.md) |
 | 候选解释与决策历史 | 解释已有扫描的排序、未入选原因，查询明确关联的结果 | [工具参考](docs/TOOL_REFERENCE.md)、[决策历史](docs/DECISION_HISTORY.md) |
 | 期权账本 | 查询开仓、平仓、指派和行权记录；写入与修复需要预览和确认 | [账本架构](docs/LEDGER_ARCHITECTURE.md)、[修账指南](docs/OPTION_POSITIONS_REPAIR.md) |
 | 期权现金流与绩效 | 默认查询本月已终结期权净收益，包含平仓、到期和指派的期权部分；期间现金流用于对账，开仓批次分析可单独选择 | [绩效说明](docs/OPTION_PERFORMANCE_DESIGN.md) |
@@ -43,7 +43,7 @@ OM 面向自己做交易决策的期权投资者，支持富途账户及长桥�
 
 #### 选择安装方式
 
-默认安装通过 `uv` 与锁定 Python 3.12 直接消费通用 Release 源码归档与官方插件 wheel，支持 Apple Silicon Mac（`macos-arm64`）、Intel Mac（`macos-x86_64`）与 Linux（`linux-x86_64`），无需预装系统 Python、Git 或 Homebrew。安装细节、离线 `--asset-dir` / `--offline` 与受管服务边界以[安装指南](docs/INSTALL.md#默认安装uv与源码安装)为准。
+默认安装通过 `uv` 与锁定 Python 3.12 直接消费通用 Release 源码归档（全部官方能力均已内置），支持 Apple Silicon Mac（`macos-arm64`）、Intel Mac（`macos-x86_64`）与 Linux（`linux-x86_64`），无需预装系统 Python、Git 或 Homebrew。安装细节、离线 `--asset-dir` / `--offline` 与受管服务边界以[安装指南](docs/INSTALL.md#默认安装uv与源码安装)为准。
 
 需要部署受管长期服务（使用 `om update apply` 自动升级）或开发安装时，可显式选择源码安装（`--source`），另行准备 **Python 3.12+ 和 Git**。Homebrew 只是 Mac 上准备源码依赖或手动安装 `uv` 的可选方式，不是 OM 的必装组件；默认安装失败不会自动退回源码安装。
 
@@ -74,18 +74,15 @@ OpenD 是 OM 连接富途行情和账户数据所需的网关程序。先从[富
 curl -fsSL https://raw.githubusercontent.com/liuxie066/options-monitor/main/scripts/install.sh | bash
 ```
 
-安装器默认解析最新稳定 GitHub Release，校验通用源码归档的 SHA-256 摘要，使用 `uv` + 锁定 Python 3.12 创建隔离虚拟环境并安装基础依赖与默认行情插件；不安装 `main` 的未发布代码。受管长期服务部署请按[显式源码安装](docs/INSTALL.md#默认安装uv与源码安装)执行。安装不会创建账户配置、保存密钥、连接券商、安装服务或启动定时扫描。
+安装器默认解析最新稳定 GitHub Release，校验通用源码归档的 SHA-256 摘要，使用 `uv` + 锁定 Python 3.12 创建隔离虚拟环境并安装核心运行依赖（全部官方能力均已内置，可选 SDK 按有效配置按需安装）；不安装 `main` 的未发布代码。受管长期服务部署请按[显式源码安装](docs/INSTALL.md#默认安装uv与源码安装)执行。安装不会创建账户配置、保存密钥、连接券商、安装服务或启动定时扫描。
 
 以下命令使用安装器创建的完整路径，不需要先配置 `PATH`。需要指定版本或安装目录时，见[安装指南](docs/INSTALL.md)。
 
-v4.6.9 新安装默认只有 OpenD 行情插件。本节使用富途账户，进入向导前先预览并确认安装富途券商插件；安装本身不连接账户，也不启用配置：
+全部官方能力（OpenD 行情、富途券商、长桥券商、持仓建议、PM、飞书、微信）均已随 OM 内置，安装本身不连接账户，也不启用配置。可使用以下只读命令核对内置能力与可选 SDK 就绪状态：
 
 ```bash
-"$HOME/.local/bin/om" plugins install broker-futu
-"$HOME/.local/bin/om" plugins install broker-futu --confirm
+"$HOME/.local/bin/om" plugins list
 ```
-
-v4.6.8 的富途适配仍在核心内，不执行这两条命令。
 
 ### 3. 用向导配置账户并扫描
 
@@ -202,42 +199,34 @@ OM · 决策简报 · [你的账户标签]
 
 ## 插件与接入
 
-OM 通过插件接入行情、券商账户和消息渠道，并提供可选的持仓建议与 Portfolio Management 集成。按账户和使用需求选择，无需全部安装；行情来源与券商账户分别配置。
+OM 将行情、券商账户、消息渠道、持仓建议与 Portfolio Management 集成全部内置为单一 `PLUGIN_CATALOG` 中的懒加载能力，随 OM 一起安装升级，不再分发独立外置 wheel。只有未启用时不载入的外部第三方 SDK（飞书长连接 `lark-oapi` 与长桥 `longbridge`）按有效配置按需安装；行情来源与券商账户分别配置。
 
-下表适用于 v4.6.9 起的插件划分。新安装默认包含 OpenD 行情，不默认安装券商插件。
-
-| 类别 | 插件 | 用途与安装选择 | 文档 |
+| 类别 | 内置能力 | 用途与依赖说明 | 文档 |
 |---|---|---|---|
-| 行情 | `market-opend` | 通过 OpenD 获取行情；新安装默认包含，仍需准备并登录 OpenD | [OpenD 接入](docs/GETTING_STARTED.md#3-完成外部接入) |
-| 券商 | `broker-futu` | 接入富途账户；使用富途账户数据时安装 | [首次扫描](#在-mac-上完成第一次扫描) |
-| 券商 | `broker-longbridge` | 接入长桥 AP/REAL 股票、现金，参与账户容量与风险计算；需 SDK 前提并明确绑定凭据与账号，暂不支持下单、成交同步或完整期权持仓身份 | [长桥接入](CONFIGS.md#可选能力与长桥账户)、[SDK 前提](docs/INSTALL.md#可选-pm-与长桥依赖) |
-| 持仓建议 | `position-advice`（内置） | 评估已有卖出 Put / Call，提供持有、止盈或移仓依据；随 OM 内置安装升级，默认 `close_advice.enabled: false`，按需显式启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
-| 资产补充 | Portfolio Management（安装标识：`pm`） | 接入同机 Portfolio Management，为全局持仓风险补充非富途资产；已直接读取的同账户券商镜像不重复计入，Portfolio Management 现金不增加券商开仓容量；默认关闭，按需安装并启用 | [Portfolio Management 安装](docs/INSTALL.md#可选-pm-与长桥依赖)、[配置指南](CONFIGURATION_GUIDE.md) |
-| 消息 | `feishu` | 飞书消息收发、简报与提醒；按需安装，分别配置收信和主动通知 | [消息渠道](CONFIGS.md#消息渠道) |
-| 消息 | `wechat` | 微信消息收发、简报与提醒；按需安装，分别配置收信和主动通知 | [消息渠道](CONFIGS.md#消息渠道) |
+| 行情 | `market-opend` | 通过 OpenD 获取行情；随 OM 内置（复用核心 `futu-api`），仍需准备并登录 OpenD | [OpenD 接入](docs/GETTING_STARTED.md#3-完成外部接入) |
+| 券商 | `broker-futu` | 接入富途账户；随 OM 内置（复用核心 `futu-api`），按配置账户启用 | [首次扫描](#在-mac-上完成第一次扫描) |
+| 券商 | `broker-longbridge` | 接入长桥 AP/REAL 股票、现金，参与账户容量与风险计算；随 OM 内置，需按需安装 `requirements/longbridge.txt`（固定 `longbridge==5.3.0`）并明确绑定凭据与账号，暂不支持下单、成交同步或完整期权持仓身份 | [长桥接入](CONFIGS.md#可选能力与长桥账户)、[SDK 前提](docs/INSTALL.md#可选-pm-与长桥依赖) |
+| 持仓建议 | `position-advice` | 评估已有卖出 Put / Call，提供持有、止盈或移仓依据；随 OM 内置安装升级，默认 `close_advice.enabled: false`，按需显式启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
+| 资产补充 | Portfolio Management（`pm`） | 接入同机 Portfolio Management，为全局持仓风险补充非富途资产；已直接读取的同账户券商镜像不重复计入，Portfolio Management 现金不增加券商开仓容量；随 OM 内置，默认关闭，按需启用 | [PM 与长桥说明](docs/INSTALL.md#可选-pm-与长桥依赖)、[配置指南](CONFIGURATION_GUIDE.md) |
+| 消息 | `feishu` | 飞书消息收发、简报与提醒；REST 发送仅用标准库，飞书长连接入站按需安装 `requirements/feishu.txt`（`-c constraints/server.txt`） | [消息渠道](CONFIGS.md#消息渠道) |
+| 消息 | `wechat` | 微信消息收发、简报与提醒；随 OM 内置，无第三方 SDK 依赖，分别配置收信和主动通知 | [消息渠道](CONFIGS.md#消息渠道) |
 
-券商插件可同时安装，也可均不安装。缺券商时，行情分析与历史查询仍可用，当前账户持仓、现金和容量明确不可用。行情至少需要一个，托管卸载会拒绝移除最后一个有效行情插件。
+### 查看内置能力与可选 SDK 就绪状态
 
-### 查看、安装和移除
-
-源码版与完整运行包共用以下入口。`list` 显示内置能力与外置插件状态，`install`/`uninstall` 仅适用于外置插件（以 `pm` 为例）：
+`om plugins list` 为纯离线只读命令，展示全部内置能力、可选 SDK 就绪状态以及残留旧分发告警（已退役 `om plugins install` / `uninstall`）：
 
 ```bash
-om plugins list                   # 查看本地内置能力与外置插件状态
-om plugins install pm             # 预览
-om plugins install pm --confirm   # 确认安装
-om plugins uninstall pm           # 预览移除；加 --confirm 才执行
+om plugins list                   # 只读查看本地内置能力与可选 SDK 状态
+om plugins list --format json
 ```
 
-**安装或内置不等于启用。** Portfolio Management 仍需配置 `portfolio_management.enabled`，持仓建议仍需配置 `close_advice.enabled`，消息渠道仍需配置收信、通知开关与目标。安装、移除不修改配置、凭据或账本，也不自动重启服务。
-
-各版本实际可安装的插件以对应 Release 清单为准，插件与 OM 版本精确配套；缺少对应资产时明确失败。v4.6.8 仅提供 Portfolio Management、持仓建议、飞书和微信四个插件，不能安装表中的三个行情／券商插件。已有 pip 安装继续由原 Python 环境管理。
+**内置不等于启用。** Portfolio Management 仍需配置 `portfolio_management.enabled`，持仓建议仍需配置 `close_advice.enabled`，消息渠道仍需配置收信、通知开关与目标。查看命令不修改配置、凭据或账本，也不重启服务。
 
 | 想了解什么 | 文档 |
 |---|---|
-| 官方插件安装、SDK 依赖和版本兼容 | [官方插件指南](docs/INSTALL.md#官方可选插件) |
-| 消息渠道的安装与配置 | [安装消息渠道](docs/INSTALL.md#可选消息渠道)、[渠道配置](CONFIGS.md#消息渠道) |
-| 升级时保留插件选择与回滚 | [发布与升级流程（仓库文档）](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md) |
+| 内置能力、可选 SDK 依赖与跨版本迁移 | [官方安装指南](docs/INSTALL.md#官方可选插件) |
+| 消息渠道的可选 SDK 与配置 | [消息渠道说明](docs/INSTALL.md#可选消息渠道)、[渠道配置](CONFIGS.md#消息渠道) |
+| 升级时按有效配置选装 SDK 与回滚 | [发布与升级流程（仓库文档）](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md) |
 
 ## 日常使用
 

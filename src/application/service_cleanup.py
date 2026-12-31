@@ -18,6 +18,219 @@ from src.application.agent_tool_contracts import AgentToolError
 from src.application.file_locks import single_instance_lock
 from src.application.version_check import compare_versions
 
+_KNOWN_LEGACY_PLUGIN_IDS = frozenset(
+    {
+        "pm",
+        "position-advice",
+        "feishu",
+        "wechat",
+        "market-opend",
+        "broker-futu",
+        "broker-longbridge",
+    }
+)
+_LEGACY_HASH_DIR_RE = re.compile(r"^[0-9a-f]{24}$")
+
+
+def _legacy_plugin_store_identity(release_path: Path) -> str:
+    return hashlib.sha256(str(release_path.resolve()).encode("utf-8")).hexdigest()[:24]
+
+
+def _legacy_store_contains_group_query_bot(store_dir: Path) -> bool:
+    candidate = store_dir / "group-query-bot"
+    if candidate.exists() or candidate.is_symlink():
+        return True
+    try:
+        children = list(store_dir.iterdir())
+    except OSError:
+        return False
+    for child in children:
+        if child.is_symlink() or not child.is_dir():
+            continue
+        receipt_path = child / "receipt.json"
+        if receipt_path.is_symlink() or not receipt_path.is_file():
+            continue
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            continue
+        if isinstance(receipt, dict) and receipt.get("plugin_id") == "group-query-bot":
+            return True
+    return False
+
+
+def _classify_orphan_legacy_store(
+    entry: Path,
+    *,
+    legacy_root: Path,
+    releases_root: Path,
+    existing_or_retained_identities: set[str],
+) -> tuple[bool, str]:
+    if legacy_root.is_symlink() or not legacy_root.is_dir():
+        return False, "legacy_root_invalid_or_symlink"
+    try:
+        entry_info = entry.lstat()
+    except OSError:
+        return False, "unreadable_entry"
+    if stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+        return False, "symlink_or_non_dir_entry"
+    if entry.parent != legacy_root or not _LEGACY_HASH_DIR_RE.fullmatch(entry.name):
+        return False, "unknown_parent_entry"
+    if entry.name in existing_or_retained_identities:
+        return False, "owned_by_existing_or_retained_release"
+    if _legacy_store_contains_group_query_bot(entry):
+        return False, "group_query_manual_review_required"
+
+    try:
+        children = sorted(entry.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return False, "unreadable_directory"
+
+    plugin_dirs: list[Path] = []
+    for child in children:
+        try:
+            child_info = child.lstat()
+        except OSError:
+            return False, f"unreadable_child:{child.name}"
+        if stat.S_ISLNK(child_info.st_mode):
+            return False, f"symlink_child:{child.name}"
+        if child.name == ".lock":
+            if not stat.S_ISREG(child_info.st_mode):
+                return False, "invalid_lock_entry"
+            continue
+        if child.name in _KNOWN_LEGACY_PLUGIN_IDS and stat.S_ISDIR(child_info.st_mode):
+            plugin_dirs.append(child)
+            continue
+        return False, f"unknown_child:{child.name}"
+
+    if not plugin_dirs:
+        return False, "no_known_plugin_directories"
+
+    resolved_releases = releases_root.resolve()
+    for pdir in plugin_dirs:
+        receipt_path = pdir / "receipt.json"
+        try:
+            receipt_info = receipt_path.lstat()
+        except OSError:
+            return False, f"missing_receipt:{pdir.name}"
+        if stat.S_ISLNK(receipt_info.st_mode) or not stat.S_ISREG(receipt_info.st_mode):
+            return False, f"invalid_receipt_file:{pdir.name}"
+        try:
+            receipt = json.loads(receipt_path.read_text(encoding="utf-8"))
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False, f"unreadable_receipt:{pdir.name}"
+        if not isinstance(receipt, dict):
+            return False, f"invalid_receipt_schema:{pdir.name}"
+        if receipt.get("schema_version") != 1 or receipt.get("plugin_id") != pdir.name:
+            return False, f"receipt_metadata_mismatch:{pdir.name}"
+        raw_repo = receipt.get("repo_root")
+        if not isinstance(raw_repo, str) or not raw_repo.strip() or raw_repo != raw_repo.strip():
+            return False, f"receipt_repo_root_invalid:{pdir.name}"
+        repo_path = Path(raw_repo)
+        if not repo_path.is_absolute() or any(part in {"..", "."} for part in repo_path.parts):
+            return False, f"receipt_repo_root_outside_releases:{pdir.name}"
+        try:
+            repo_parent = repo_path.parent.resolve()
+        except OSError:
+            return False, f"receipt_repo_root_outside_releases:{pdir.name}"
+        if repo_parent != resolved_releases or repo_path == resolved_releases:
+            return False, f"receipt_repo_root_outside_releases:{pdir.name}"
+        if repo_path.exists() or repo_path.is_symlink():
+            return False, f"owner_release_still_exists:{pdir.name}"
+        if hashlib.sha256(raw_repo.encode("utf-8")).hexdigest()[:24] != entry.name:
+            return False, f"receipt_identity_mismatch:{pdir.name}"
+
+    return True, "verified_orphan"
+
+
+def _plan_legacy_plugin_store_cleanup(
+    *,
+    releases: Path,
+    all_releases: list[Path],
+    kept_set: set[Path],
+    delete_releases: list[Path],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    legacy_root = releases / ".om-plugins"
+    if not legacy_root.exists() and not legacy_root.is_symlink():
+        return [], []
+    if legacy_root.is_symlink() or not legacy_root.is_dir():
+        return [], [{"path": str(legacy_root), "reason": "legacy_root_invalid_or_symlink"}]
+
+    delete_by_identity = {
+        _legacy_plugin_store_identity(path): path for path in delete_releases
+    }
+    existing_or_retained_identities: set[str] = {
+        _legacy_plugin_store_identity(path) for path in kept_set
+    }
+    for path in all_releases:
+        existing_or_retained_identities.add(_legacy_plugin_store_identity(path))
+    # Also protect any other direct non-symlink directory under releases/ (e.g. non-release dirs).
+    try:
+        for sibling in releases.iterdir():
+            if sibling.name == ".om-plugins" or sibling.is_symlink() or not sibling.is_dir():
+                continue
+            existing_or_retained_identities.add(_legacy_plugin_store_identity(sibling))
+    except OSError:
+        pass
+
+    delete_items: list[dict[str, Any]] = []
+    skipped_items: list[dict[str, Any]] = []
+    try:
+        entries = sorted(legacy_root.iterdir(), key=lambda p: p.name)
+    except OSError as exc:
+        return [], [{"path": str(legacy_root), "reason": f"unreadable_legacy_root:{exc}"}]
+
+    for entry in entries:
+        if entry.name in delete_by_identity:
+            paired_release = delete_by_identity[entry.name]
+            try:
+                entry_info = entry.lstat()
+            except OSError:
+                skipped_items.append({"path": str(entry), "reason": "unreadable_entry"})
+                continue
+            if stat.S_ISLNK(entry_info.st_mode) or not stat.S_ISDIR(entry_info.st_mode):
+                skipped_items.append({"path": str(entry), "reason": "symlink_or_non_dir_entry"})
+                continue
+            if _legacy_store_contains_group_query_bot(entry):
+                skipped_items.append(
+                    {
+                        "path": str(entry),
+                        "paired_release": str(paired_release),
+                        "reason": "group_query_manual_review_required",
+                    }
+                )
+                continue
+            delete_items.append(
+                {
+                    "path": str(entry),
+                    "identity": entry.name,
+                    "kind": "paired_release_plugin_store",
+                    "paired_release": str(paired_release),
+                    "estimated_bytes": _path_size(entry),
+                }
+            )
+            continue
+
+        eligible, reason = _classify_orphan_legacy_store(
+            entry,
+            legacy_root=legacy_root,
+            releases_root=releases,
+            existing_or_retained_identities=existing_or_retained_identities,
+        )
+        if eligible:
+            delete_items.append(
+                {
+                    "path": str(entry),
+                    "identity": entry.name,
+                    "kind": "orphan_legacy_plugin_store",
+                    "estimated_bytes": _path_size(entry),
+                }
+            )
+        elif reason != "owned_by_existing_or_retained_release":
+            skipped_items.append({"path": str(entry), "reason": reason})
+
+    return delete_items, skipped_items
+
 
 def _default_releases_root(repo_root: Path) -> Path:
     repo = Path(repo_root).expanduser()
@@ -722,6 +935,12 @@ def _service_cleanup_under_transition_lock(
         {"path": str(path), "version": path.name, "estimated_bytes": _path_size(path)}
         for path in delete_releases
     ]
+    delete_legacy_plugin_stores, skipped_legacy_plugin_stores = _plan_legacy_plugin_store_cleanup(
+        releases=releases,
+        all_releases=releases_list,
+        kept_set=kept_set,
+        delete_releases=delete_releases,
+    )
     runtime_now = now or datetime.now(timezone.utc)
     output_runs_cleanup = {"enabled": False}
     runtime_cleanup_root = runtime or repo_link.parent.resolve()
@@ -742,6 +961,7 @@ def _service_cleanup_under_transition_lock(
 
     estimated = (
         sum(int(item["estimated_bytes"]) for item in release_items)
+        + sum(int(item["estimated_bytes"]) for item in delete_legacy_plugin_stores)
         + sum(int(item["estimated_bytes"]) for item in cache_items)
         + int(output_runs_cleanup.get("estimated_bytes") or 0)
         + int(runtime_logs_cleanup.get("estimated_bytes") or 0)
@@ -766,6 +986,12 @@ def _service_cleanup_under_transition_lock(
         }
 
     if confirm:
+        legacy_root = releases / ".om-plugins"
+        paired_stores_by_release = {
+            str(item["paired_release"]): Path(str(item["path"]))
+            for item in delete_legacy_plugin_stores
+            if item.get("kind") == "paired_release_plugin_store" and item.get("paired_release")
+        }
         for path in delete_releases:
             if path.resolve() == active_release or path.resolve() in kept_set or not _safe_child(path, parent=releases):
                 operations.append({"path": str(path), "ok": False, "skipped": True, "reason": "unsafe_release_path"})
@@ -774,6 +1000,70 @@ def _service_cleanup_under_transition_lock(
             operations.append(operation)
             if operation.get("ok"):
                 deleted_paths.append(str(path))
+                paired_store = paired_stores_by_release.get(str(path))
+                if (
+                    paired_store is not None
+                    and not legacy_root.is_symlink()
+                    and not paired_store.is_symlink()
+                    and _safe_child(paired_store, parent=legacy_root)
+                    and not _legacy_store_contains_group_query_bot(paired_store)
+                ):
+                    store_op = _delete_path_result(paired_store, kind="paired_release_plugin_store")
+                    operations.append(store_op)
+                    if store_op.get("ok"):
+                        deleted_paths.append(str(paired_store))
+        for item in delete_legacy_plugin_stores:
+            if item.get("kind") != "orphan_legacy_plugin_store":
+                continue
+            orphan_path = Path(str(item["path"]))
+            if (
+                legacy_root.is_symlink()
+                or orphan_path.is_symlink()
+                or not _safe_child(orphan_path, parent=legacy_root)
+                or _legacy_store_contains_group_query_bot(orphan_path)
+            ):
+                operations.append(
+                    {
+                        "path": str(orphan_path),
+                        "ok": False,
+                        "skipped": True,
+                        "reason": "unsafe_legacy_plugin_store_path",
+                        "kind": "orphan_legacy_plugin_store",
+                    }
+                )
+                continue
+            orphan_op = _delete_path_result(orphan_path, kind="orphan_legacy_plugin_store")
+            operations.append(orphan_op)
+            if orphan_op.get("ok"):
+                deleted_paths.append(str(orphan_path))
+        if (
+            legacy_root.exists()
+            and not legacy_root.is_symlink()
+            and legacy_root.is_dir()
+            and _safe_child(legacy_root, parent=releases)
+        ):
+            try:
+                if not any(legacy_root.iterdir()):
+                    legacy_root.rmdir()
+                    operations.append(
+                        {
+                            "path": str(legacy_root),
+                            "kind": "legacy_plugin_store_root",
+                            "ok": True,
+                            "freed_bytes": 0,
+                        }
+                    )
+                    deleted_paths.append(str(legacy_root))
+            except OSError as exc:
+                operations.append(
+                    {
+                        "path": str(legacy_root),
+                        "kind": "legacy_plugin_store_root",
+                        "ok": False,
+                        "error": f"{type(exc).__name__}: {exc}",
+                        "freed_bytes": 0,
+                    }
+                )
         for item in cache_items:
             path = Path(str(item["path"]))
             if not item.get("exists"):
@@ -937,6 +1227,8 @@ def _service_cleanup_under_transition_lock(
         "kept_releases": [{"path": str(path), "version": path.name} for path in kept],
         "retained_legacy_releases": [{"path": str(path), "version": path.name} for path in retained_legacy],
         "delete_releases": release_items,
+        "delete_legacy_plugin_stores": delete_legacy_plugin_stores,
+        "skipped_legacy_plugin_stores": skipped_legacy_plugin_stores,
         "cache_dirs": cache_items,
         "output_runs_cleanup": output_runs_cleanup,
         "output_runs_plan_sha256": _output_runs_plan_sha256(output_runs_cleanup),

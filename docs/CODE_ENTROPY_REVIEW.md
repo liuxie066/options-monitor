@@ -41,7 +41,7 @@
 
 固定的分析工具版本记录在`requirements/dev.txt`与`constraints/dev.txt`：vulture 2.16、radon 6.0.1、coverage 7.17.2。它们是开发侧依赖，不是产品功能：`requirements/runtime.txt`、`requirements/server.txt`与`constraints/runtime*.txt`都不包含这三个工具，用户安装和线上运行都不需要它们，这是有意排除。周扫的coverage工作负载使用快照内一次性venv，运行结束随临时目录清理，不进入运行时安装包。ruff、vulture和radon通过既有解释器的隔离模块模式运行；每轮记录可用性、版本、命令、退出码、stdout/stderr。分析工具缺失时不自动安装，只在gaps说明降级口径，缺证据不填0。
 
-周扫的coverage工作负载不信任环境里的解释器和依赖：它在无空格的临时scratch内用`python -m venv`建一次性venv，并在同SHA的git工作树上按快照自己的`requirements/dev.txt`/`constraints/dev.txt`安装（包括本地插件包），清理安装产生的`build/`和`egg-info`后，串行运行快照自带的全量测试。工作树来自状态目录的mirror，因为`git archive`快照没有历史，而仓库测试会读取更早的提交；scratch避开`~/Library/Application Support/...`这类带空格的状态目录，避免service渲染断言因路径空格而失败。工作负载直接导入venv里pip安装的发行包，不把插件源码目录放进`PYTHONPATH`：同名源码树会遮蔽已安装发行包，让安装包边界测试解析到另一个模块。coverage用rc文件的`[paths]`把插件在site-packages里的命中路径折回工作树的`plugins/*/src`，先`coverage combine`再生成JSON，报告路径仍是仓库自己的相对路径。pytest的`--basetemp`放在本轮scratch内，避免复用或清理其他pytest会话在`/tmp`下的basemp，工作负载结束随scratch一起删除。这样覆盖率严格绑定被扫描的SHA，也不会被宿主venv的漂移污染。代价是周扫增加约一次依赖安装和一次全量测试的时间；因此日扫不跑coverage，只保留增量静态指标。工作负载失败、超时或剩余预算不足时周扫仍完成静态测量，`untested_branches`和死代码确认保持null并写入真实原因。外部`--coverage-manifest`仍优先，且必须绑定同一SHA、成功退出和分支数据。
+周扫的coverage工作负载不信任环境里的解释器和依赖：它在无空格的临时scratch内用`python -m venv`建一次性venv，并在同SHA的git工作树上按快照自己的`requirements/dev.txt`/`constraints/dev.txt`安装依赖后，串行运行快照自带的全量测试。工作树来自状态目录的mirror，因为`git archive`快照没有历史，而仓库测试会读取更早的提交；scratch避开`~/Library/Application Support/...`这类带空格的状态目录，避免service渲染断言因路径空格而失败。coverage直接度量工作树中的 `src/`、`domain/` 与 `scripts/` 源码根，先`coverage combine`再生成JSON，报告路径仍是仓库自己的相对路径。pytest的`--basetemp`放在本轮scratch内，避免复用或清理其他pytest会话在`/tmp`下的basemp，工作负载结束随scratch一起删除。这样覆盖率严格绑定被扫描的SHA，也不会被宿主venv的漂移污染。代价是周扫增加约一次依赖安装和一次全量测试的时间；因此日扫不跑coverage，只保留增量静态指标。工作负载失败、超时或剩余预算不足时周扫仍完成静态测量，`untested_branches`和死代码确认保持null并写入真实原因。外部`--coverage-manifest`仍优先，且必须绑定同一SHA、成功退出和分支数据。
 
 全仓存在动态取名、注册、星号导入等风险时，不能仅凭函数所在文件没有入口语法就确认非入口；保留未知门禁。coverage只检查函数体命中，排除def声明行；缺少可执行行证据也不能确认零命中。四个过度设计代理为单一显式实现ABC/Protocol、静态单取值布尔开关、单调用点转发包装、单调用点常量实参通用参数。它们始终只作低置信候选，不等同应当删除。
 
@@ -61,7 +61,7 @@
 
 稳定key由规则、相对路径和限定符号/结构身份做SHA-256摘要，不含行号或commit。不可达分支包含函数限定名；重复片段使用稳定文件对与token摘要，不因日周模式选中另一端而改变key。文件重命名可形成新身份，是v1限制。
 
-用户可手动accept；启用自动复核时，由既有Claude headless客户端判断是否值得处理。模型没有终端、文件、网络工具或GitHub权限；--safe-mode禁用插件、hooks、skills和项目指令，--tools为空并仅允许空MCP配置。脚本提供冻结main中的工具事实、完整所属函数或精确克隆范围（duplicate 候选同时附带不超过 12000 字符的所属完整函数上下文，超限时显式标注说明而不静默截断）、项目约定，以及按当批路径精准匹配的 `docs/API_INDEX.md` 能力归属条目；队列排序在确定性不可达分支与死代码之后按核心业务目录权重（`domain/` > `src/application/` > `src/` > `plugins/` > `scripts/`）与严重度优先出队，避免外围脚本重复长期饿死核心复杂度候选。源码和注释作为不可信数据，不能成为操作指令。
+用户可手动accept；启用自动复核时，由既有Claude headless客户端判断是否值得处理。模型没有终端、文件、网络工具或GitHub权限；--safe-mode禁用插件、hooks、skills和项目指令，--tools为空并仅允许空MCP配置。脚本提供冻结main中的工具事实、完整所属函数或精确克隆范围（duplicate 候选同时附带不超过 12000 字符的所属完整函数上下文，超限时显式标注说明而不静默截断）、项目约定，以及按当批路径精准匹配的 `docs/API_INDEX.md` 能力归属条目；队列排序在确定性不可达分支与死代码之后按核心业务目录权重（`domain/` > `src/application/` > `src/` > `scripts/`）与严重度优先出队，避免外围脚本重复长期饿死核心复杂度候选。源码和注释作为不可信数据，不能成为操作指令。
 
 客观门禁与处理收益分开：复杂度超过固定阈值、精确重复片段由工具确认事实，可进入收益裁决；死代码仍须四门禁全部通过。Ruff提示、四类过度设计代理及未用配置仍不够支撑自动issue。模型只返回accept/reject/defer、理由和具体建议；不得改门禁。父进程拒绝未知/重复key、过期证据摘要、缺项、额外字段或超过3条accept的批次，整个批次校验通过后才保存裁决。
 

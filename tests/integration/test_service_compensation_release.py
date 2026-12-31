@@ -62,6 +62,8 @@ def _release_fixture(tmp_path: Path, *, scenario: str = "ok"):
     (module / "service_upgrade.py").write_text(_OLD_OWNER)
     (module / "bot").mkdir()
     (module / "bot/runtime.py").write_text("# Fixture uses a Python Bot runtime.\n")
+    _real_pr = (Path(__file__).resolve().parents[2] / "src/application/plugin_runtime.py").read_text(encoding="utf-8")
+    (module / "plugin_runtime.py").write_text(_real_pr, encoding="utf-8")
     python = old / ".venv" / "bin" / "python"
     python.parent.mkdir(parents=True)
     python.symlink_to(sys.executable)
@@ -69,6 +71,7 @@ def _release_fixture(tmp_path: Path, *, scenario: str = "ok"):
     new.mkdir()
     (new / "src/application/bot").mkdir(parents=True)
     (new / "src/application/bot/runtime.py").write_text("# Fixture uses a Python Bot runtime.\n")
+    (new / "src/application/plugin_runtime.py").write_text(_real_pr, encoding="utf-8")
     current = tmp_path / "current"
     current.symlink_to(new)
     runtime = tmp_path / "runtime"
@@ -234,13 +237,14 @@ def test_public_upgrade_does_not_claim_rollback_of_incompatible_config(monkeypat
     (new / "src/application/bot").mkdir(parents=True, exist_ok=True)
     (new / "src/application/bot/runtime.py").write_text("# Python fixture\n")
     (runtime / "service.profile.json").write_text(json.dumps(profile))
+    (runtime / "config.us.json").write_text("{}\n")
+    (runtime / "config.yaml").write_text("accounts: {}\nmarkets: {}\n")
     (runtime / "backup.json").write_text("incompatible independent migration\n")
     monkeypatch.setattr(upgrade, "service_upgrade_check", lambda **_: {
         "ok": True, "latest_version": "1.0.1", "release_tag": "v1.0.1"})
     monkeypatch.setattr(upgrade, "_materialize_release_from_git_cache", lambda **_: {
         "status": "reused", "target_dir": str(new)})
     monkeypatch.setattr(upgrade, "_ensure_release_runtime", lambda **_: {"status": "ready"})
-    monkeypatch.setattr(upgrade, "_installed_optional_packages", lambda **_: (False, False, False))
     monkeypatch.setattr(upgrade, "_run_required", lambda *_a, **_k: None)
     monkeypatch.setattr(upgrade, "_prepare_runtime_configs_for_release", lambda **_: {"status": "prepared"})
     monkeypatch.setattr(upgrade, "_commit_prepared_runtime_configs", lambda **_: commit)

@@ -1,4 +1,4 @@
-"""Run with om-pm-plugin explicitly installed in the test environment."""
+"""Built-in PM module lazy-loading and boundary tests."""
 from __future__ import annotations
 
 import os
@@ -12,12 +12,9 @@ import pytest
 ROOT = Path(__file__).resolve().parents[1]
 ABSENT_PLUGIN = '''
 import sys
-from importlib.abc import MetaPathFinder
-class AbsentPM(MetaPathFinder):
-    def find_spec(self, fullname, path=None, target=None):
-        if fullname == "om_pm_plugin" or fullname.startswith("om_pm_plugin."):
-            raise ModuleNotFoundError("PM intentionally absent", name=fullname)
-sys.meta_path.insert(0, AbsentPM())
+from src.application import plugin_runtime as _pr
+_orig_installed = _pr.plugin_installed
+_pr.plugin_installed = lambda plugin_id: False if plugin_id == "pm" else _orig_installed(plugin_id)
 '''
 
 
@@ -38,6 +35,7 @@ def test_core_public_startup_without_plugin(entry, args):
     _run(ABSENT_PLUGIN + f'''
 from importlib import import_module
 assert import_module({entry!r}).main({args!r}) == 0
+assert "src.application.plugins.pm" not in sys.modules
 assert "om_pm_plugin" not in sys.modules
 ''')
 
@@ -70,9 +68,10 @@ for construct in (
     except PortfolioManagementUnavailableError as exc:
         assert isinstance(exc, PortfolioManagementError)
         assert portfolio_management_failure_code(exc) == PORTFOLIO_MANAGEMENT_UNAVAILABLE
-        assert "om-pm-plugin" in str(exc)
+        assert "pm" in str(exc)
     else:
         raise AssertionError("missing plugin was accepted")
+assert "src.application.plugins.pm" not in sys.modules
 assert "om_pm_plugin" not in sys.modules
 ''')
 
@@ -80,28 +79,30 @@ assert "om_pm_plugin" not in sys.modules
 def test_installed_plugin_remains_unloaded_when_disabled():
     _run('''
 import sys
-from importlib.metadata import version
-assert version("om-pm-plugin")
+from src.application.plugin_runtime import PLUGINS, plugin_installed
+assert PLUGINS["pm"]["delivery"] == "builtin"
+assert plugin_installed("pm") is True
 from src.application.portfolio_management import resolve_portfolio_management_client, PORTFOLIO_MANAGEMENT_DISABLED
 from src.infrastructure.portfolio_management_client import PortfolioManagementClient
 assert resolve_portfolio_management_client({"portfolio_management": {"enabled": False}}) == PORTFOLIO_MANAGEMENT_DISABLED
+assert "src.application.plugins.pm" not in sys.modules
 assert "om_pm_plugin" not in sys.modules
 ''')
 
 
 def test_installed_plugin_uses_shared_errors_and_compatibility_constructor():
-    from importlib.metadata import distribution
+    from importlib.metadata import PackageNotFoundError, distribution
 
-    import om_pm_plugin
+    from src.application.plugins import pm as pm_plugin
     from src.application.portfolio_management import resolve_portfolio_management_client
     from src.application.portfolio_management_contract import PortfolioManagementConfigError
     from src.infrastructure.portfolio_management_client import PortfolioManagementClient
 
-    dist = distribution("om-pm-plugin")
-    assert not any(str(path).startswith("src/application") for path in dist.files)
+    with pytest.raises(PackageNotFoundError):
+        distribution("om-pm-plugin")
     client = resolve_portfolio_management_client({"portfolio_management": {"enabled": True}})
-    assert isinstance(client, om_pm_plugin.PortfolioManagementClient)
-    assert isinstance(PortfolioManagementClient(), om_pm_plugin.PortfolioManagementClient)
+    assert isinstance(client, pm_plugin.PortfolioManagementClient)
+    assert isinstance(PortfolioManagementClient(), pm_plugin.PortfolioManagementClient)
     with pytest.raises(PortfolioManagementConfigError):
         PortfolioManagementClient(service_url="https://remote.invalid")
 

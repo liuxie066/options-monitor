@@ -23,7 +23,7 @@ def status_block(tag, sha, state, run_url):
         "",
         f"Tag: `{tag}` · Commit: `{sha}`",
         "",
-        "Distribution: universal cross-platform source archive + official wheels (`uv` + Python 3.12).",
+        "Distribution: universal cross-platform source archive (`uv` + Python 3.12; all official capabilities built in).",
     ]
     if state == "building":
         lines += [
@@ -40,10 +40,9 @@ def status_block(tag, sha, state, run_url):
         ]
     elif state == "ready":
         core_assets, _ = checks.core_publication_assets(tag)
-        plugin_count = len(checks.OFFICIAL_PLUGINS)
         lines += [
             "",
-            f"核心 Release 的 {len(core_assets)} 项通用资产（源码归档、`VERSION`、`om-schema.json`、{plugin_count} 个官方插件 wheel 及 `om-plugins.json` / `om-plugins.md`）已完成远端大小与 SHA-256 回读核对。",
+            f"核心 Release 的 {len(core_assets)} 项通用资产（源码归档、`VERSION`、`om-schema.json`）已完成远端大小与 SHA-256 回读核对；全部官方能力均已内置于源码归档。",
             "支持 macOS arm64 / macOS x86_64 / Linux x86_64 共用本套资产：默认使用 `scripts/install.sh`（`uv` + Python 3.12），受管长期服务继续使用 `install.sh --source` 与 `om update apply`。",
         ]
     else:

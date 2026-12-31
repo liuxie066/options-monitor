@@ -345,7 +345,6 @@ def handle_service_update_command(
             releases_root=args.releases_root,
             cache_root=args.cache_root,
             target_version=args.target_version,
-            plugin_asset_dir=args.plugin_asset_dir,
             remote_name=args.remote_name,
             confirm=confirmed,
             auto=bool(args.auto),

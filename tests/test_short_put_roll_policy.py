@@ -7,7 +7,7 @@ from decimal import Decimal
 import pytest
 
 from domain.domain.fee_calc import estimate_futu_option_buy_fee, estimate_futu_option_sell_fee
-from om_position_advice_plugin import (
+from domain.domain.position_advice import (
     evaluate_short_put_roll,
     old_position_in_roll_scope,
     rank_short_put_roll_candidates,

@@ -38,68 +38,31 @@ fi
     return env
 
 
-def test_with_position_advice_is_compatibility_noop_in_default_and_source_modes(tmp_path):
+def test_with_position_advice_is_retired_in_default_and_source_modes(tmp_path):
     env = _advice_installer_env(tmp_path, legacy_package=False)
-    # In --source mode on a built-in release (no plugins/position-advice/pyproject.toml),
-    # --with-position-advice succeeds as a compatibility no-op without pip-installing or enabling config.
     result = _run_installer(tmp_path, "--with-position-advice", env=env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    assert not Path(env["FAKE_ADVICE_INSTALL_LOG"]).exists()
-    release = tmp_path / "apps/options-monitor/current"
-    assert not (release / "config.yaml").exists()
-    assert not (release / "config.us.json").exists()
+    assert result.returncode != 0
+    assert "--with-position-advice" in (result.stderr + result.stdout)
+    assert not (tmp_path / "apps/options-monitor/current").exists()
 
-    # In default uv mode, --with-position-advice no longer fails preflight with --source mode error.
     prefix_uv = tmp_path / "apps/options-monitor-uv"
     script = Path(__file__).resolve().parents[1] / "scripts/install.sh"
     uv_check = subprocess.run(
-        ["bash", str(script), "--version", "v9.9.9", "--prefix", str(prefix_uv),
-         "--with-position-advice", "--help"],
+        ["bash", str(script), "--version", "v9.9.9", "--prefix", str(prefix_uv), "--with-position-advice"],
         env=env, text=True, capture_output=True,
     )
-    assert uv_check.returncode == 0
-    assert "--with-position-advice" in uv_check.stdout
-    assert "no-op" in uv_check.stdout
+    assert uv_check.returncode != 0
+    assert "--with-position-advice" in (uv_check.stderr + uv_check.stdout)
+    assert not prefix_uv.exists()
 
 
-@pytest.mark.parametrize("args,installed", [
-    ([], False), (["--with-position-advice"], True), (["--with-dev"], True),
-    (["--with-dev", "--with-position-advice"], True),
-])
-def test_legacy_release_source_install_still_honors_with_position_advice(monkeypatch, tmp_path, args, installed):
-    caller = tmp_path / "caller"
-    decoy = caller / "plugins/position-advice"
-    decoy.mkdir(parents=True)
-    (decoy / "package-fixture").write_text("wrong package from caller\n")
-    monkeypatch.chdir(caller)
-    env = _advice_installer_env(tmp_path, legacy_package=True)
-    result = _run_installer(tmp_path, *args, env=env)
-    assert result.returncode == 0, result.stdout + result.stderr
-    log = tmp_path / "advice-install.log"
-    assert log.exists() is installed
-    if installed:
-        assert log.read_text() == "target advice package\n"
-    release = tmp_path / "apps/options-monitor/current"
-    assert not (release / "config.yaml").exists()
-    assert not (release / "config.us.json").exists()
-
-
-def test_legacy_advice_install_failure_preserves_current_release_and_wrappers(tmp_path):
-    env = _advice_installer_env(tmp_path, legacy_package=True)
-    first = _run_installer(tmp_path, env=env)
-    assert first.returncode == 0, first.stdout + first.stderr
-    current = tmp_path / "apps/options-monitor/current"
-    before = current.resolve()
-    wrappers = tmp_path / "home/.local/bin"
-    originals = {"om": (wrappers / "om").read_bytes()}
-    assert not (wrappers / "om-agent").exists()
-    env["FAKE_RELEASE_PATCH"] = "10"
-    env["FAKE_ADVICE_INSTALL_FAIL"] = "1"
-    result = _run_installer(tmp_path, "--version", "v9.9.10", "--with-position-advice", env=env)
-    assert result.returncode == 44, result.stdout + result.stderr
-    assert current.resolve() == before
-    assert {name: (wrappers / name).read_bytes() for name in originals} == originals
-    assert not (current.parent / "releases/v9.9.10").exists()
+def test_help_omits_retired_noop_flags_and_documents_optional_sdks():
+    script = Path(__file__).resolve().parents[1] / "scripts/install.sh"
+    out = subprocess.run(["bash", str(script), "--help"], text=True, capture_output=True, check=True).stdout
+    assert "--with-feishu" in out
+    assert "--with-broker-longbridge" in out
+    for retired in ("--with-wechat", "--with-broker-futu", "--with-position-advice"):
+        assert retired not in out
 
 
 def _install_sh_functions_prefix() -> str:
@@ -157,7 +120,7 @@ def test_cross_boundary_unmanaged_install_guard_blocks_pre_builtin_and_allows_fr
     assert "cross-boundary upgrade" in blocked_ext.stderr
     assert "cd <abs-new-release-dir> && ./om update apply" in blocked_ext.stderr
     assert "--no-install-cli" in blocked_ext.stderr
-    assert "cd <abs-new-prefix>/current && OM_RUNTIME_ROOT=" in blocked_ext.stderr
+    assert "cd <abs-new-prefix>/current && export OM_RUNTIME_ROOT=" in blocked_ext.stderr
     assert current.resolve() == old_ext.resolve()
 
     # 3. Existing legacy pre-plugin builtin release -> blocked before switch
@@ -380,7 +343,33 @@ def test_r4_cwd_with_old_src_loads_new_cli_only_after_cd_for_source_and_pure_uv_
     (uv_tree / "requirements.txt").write_text("", encoding="utf-8")
     (uv_tree / "constraints.txt").write_text("", encoding="utf-8")
     (uv_tree / "requirements" / "server.txt").write_text("", encoding="utf-8")
+    (uv_tree / "requirements" / "feishu.txt").write_text("lark-oapi\n", encoding="utf-8")
+    (uv_tree / "requirements" / "longbridge.txt").write_text("longbridge==5.3.0\n", encoding="utf-8")
     (uv_tree / "constraints" / "server.txt").write_text("", encoding="utf-8")
+    (uv_tree / "src" / "application" / "plugin_runtime.py").write_text(
+        'PLUGIN_CATALOG_SCHEMA_VERSION = 3\n'
+        'PLUGIN_CATALOG = {"schema_version": 3, "plugins": {\n'
+        '    "pm": {"delivery": "builtin", "distribution": "om-pm-plugin", "module": "src.application.plugins.pm"},\n'
+        '    "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "src.application.plugins.position_advice"},\n'
+        '    "feishu": {"delivery": "builtin", "distribution": "om-feishu-plugin", "module": "src.application.plugins.feishu"},\n'
+        '    "wechat": {"delivery": "builtin", "distribution": "om-wechat-plugin", "module": "src.application.plugins.wechat"},\n'
+        '    "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend"},\n'
+        '    "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu"},\n'
+        '    "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge"},\n'
+        '}}\n'
+        'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+        'def builtin_plugin_available(plugin_id, *, repo_root=None): return True\n'
+        'def detect_retired_plugin_distributions(): return []\n'
+        'def validate_plugin_import(plugin_id, *, require_optional_sdk=True): return None\n'
+        'def validate_feishu_sdk(): return None\n'
+        'def validate_longbridge_sdk(*, repo_root=None): return None\n',
+        encoding="utf-8",
+    )
+    (uv_tree / "src" / "application" / "optional_sdk_selection.py").write_text(
+        'class OptionalSdkSelectionError(ValueError): pass\n'
+        'def resolve_install_effective_sdk_selection(**kw): return {"include_feishu": False, "include_longbridge": False}\n',
+        encoding="utf-8",
+    )
     (uv_tree / "om").write_bytes(real_om)
     (uv_tree / "om").chmod(0o755)
     (uv_tree / "scripts" / "python_runtime.sh").write_bytes(real_py_runtime)
@@ -499,7 +488,33 @@ def test_r5_execute_actual_printed_no_install_cli_guidance_from_old_src_cwd(tmp_
     (uv_tree / "requirements.txt").write_text("", encoding="utf-8")
     (uv_tree / "constraints.txt").write_text("", encoding="utf-8")
     (uv_tree / "requirements" / "server.txt").write_text("", encoding="utf-8")
+    (uv_tree / "requirements" / "feishu.txt").write_text("lark-oapi\n", encoding="utf-8")
+    (uv_tree / "requirements" / "longbridge.txt").write_text("longbridge==5.3.0\n", encoding="utf-8")
     (uv_tree / "constraints" / "server.txt").write_text("", encoding="utf-8")
+    (uv_tree / "src" / "application" / "plugin_runtime.py").write_text(
+        'PLUGIN_CATALOG_SCHEMA_VERSION = 3\n'
+        'PLUGIN_CATALOG = {"schema_version": 3, "plugins": {\n'
+        '    "pm": {"delivery": "builtin", "distribution": "om-pm-plugin", "module": "src.application.plugins.pm"},\n'
+        '    "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "src.application.plugins.position_advice"},\n'
+        '    "feishu": {"delivery": "builtin", "distribution": "om-feishu-plugin", "module": "src.application.plugins.feishu"},\n'
+        '    "wechat": {"delivery": "builtin", "distribution": "om-wechat-plugin", "module": "src.application.plugins.wechat"},\n'
+        '    "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend"},\n'
+        '    "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu"},\n'
+        '    "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge"},\n'
+        '}}\n'
+        'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+        'def builtin_plugin_available(plugin_id, *, repo_root=None): return True\n'
+        'def detect_retired_plugin_distributions(): return []\n'
+        'def validate_plugin_import(plugin_id, *, require_optional_sdk=True): return None\n'
+        'def validate_feishu_sdk(): return None\n'
+        'def validate_longbridge_sdk(*, repo_root=None): return None\n',
+        encoding="utf-8",
+    )
+    (uv_tree / "src" / "application" / "optional_sdk_selection.py").write_text(
+        'class OptionalSdkSelectionError(ValueError): pass\n'
+        'def resolve_install_effective_sdk_selection(**kw): return {"include_feishu": False, "include_longbridge": False}\n',
+        encoding="utf-8",
+    )
     (uv_tree / "om").write_bytes(real_om)
     (uv_tree / "om").chmod(0o755)
     (uv_tree / "scripts" / "python_runtime.sh").write_bytes(real_py_runtime)

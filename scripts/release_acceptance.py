@@ -134,11 +134,16 @@ def _bind_target(repo: Path):
         raise ValueError("Application owners are already bound to another checkout")
     sys.path.insert(0, str(repo))
     upgrade = importlib.import_module("src.application.service_upgrade")
-    distribution = importlib.import_module("src.application.plugin_distribution")
     deploy = importlib.import_module("src.application.service_deploy")
     runtime = importlib.import_module("src.application.plugin_runtime")
     contracts = importlib.import_module("src.application.agent_tool_contracts")
-    for module in (upgrade, distribution, deploy, runtime, contracts):
+    if hasattr(runtime, "list_plugins"):
+        distribution = runtime
+        checked = (upgrade, deploy, runtime, contracts)
+    else:
+        distribution = importlib.import_module("src.application.plugin_distribution")
+        checked = (upgrade, distribution, deploy, runtime, contracts)
+    for module in checked:
         if not Path(module.__file__).resolve().is_relative_to(repo):
             raise ValueError("Application owner resolved outside the selected release")
     return SimpleNamespace(upgrade=upgrade, distribution=distribution, deploy=deploy, runtime=runtime, contracts=contracts)

@@ -179,7 +179,7 @@ def test_0883_normal_frozen_entry_csv_brief_and_both_outputs(tmp_path, monkeypat
     from domain.domain.daily_decision_brief import daily_brief_roll_notification_identities
 
     args, _ = frozen_roll_ranges
-    import om_position_advice_plugin as real_policy
+    from domain.domain import position_advice as real_policy
 
     monkeypatch.setattr(service, "require_position_advice_plugin", lambda: real_policy)
     now = datetime(2026, 12, 7, 2, 2, 59, tzinfo=timezone.utc)

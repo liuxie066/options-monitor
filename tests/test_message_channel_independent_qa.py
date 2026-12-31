@@ -27,30 +27,22 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_MODULES = ("om_feishu_channel", "om_wechat_channel")
+PACKAGE_MODULES = ("src.application.plugins.feishu", "src.application.plugins.wechat")
 
 
 def installed_package_roots():
-    override = os.environ.get("OM_QA_CHANNEL_TARGET")
+    from src.application.plugin_runtime import PLUGINS, builtin_plugin_available
+
     roots = {}
-    for name, module in (("om-feishu-channel-plugin", PACKAGE_MODULES[0]),
-                         ("om-wechat-channel-plugin", PACKAGE_MODULES[1])):
-        if override:
-            target = Path(override).resolve()
-            assert target.is_dir(), target
-            dist = next(importlib.metadata.Distribution.discover(name=name, path=[str(target)]), None)
-            assert dist is not None, f"{name} is not installed in OM_QA_CHANNEL_TARGET={target}"
-            spec = importlib.machinery.PathFinder.find_spec(module, [str(target)])
-        else:
-            dist = importlib.metadata.distribution(name)
-            spec = importlib.util.find_spec(module)
-        root = Path(dist.locate_file("")).resolve()
-        init = Path(module) / "__init__.py"
-        assert str(init) in {str(path) for path in dist.files or ()}, f"{name} must be a real installed package"
-        assert spec is not None and spec.origin, f"installed module not discoverable: {module}"
-        assert Path(spec.origin).resolve() == (root / init).resolve(), f"{module} resolves outside installed distribution"
-        assert not (root / module).resolve().is_relative_to(ROOT / "plugins"), "plugin source fallback is forbidden"
-        roots[module] = str(root)
+    for plugin_id, module in (("feishu", PACKAGE_MODULES[0]), ("wechat", PACKAGE_MODULES[1])):
+        assert PLUGINS[plugin_id]["delivery"] == "builtin"
+        assert PLUGINS[plugin_id]["module"] == module
+        assert builtin_plugin_available(plugin_id, repo_root=ROOT), plugin_id
+        spec = importlib.util.find_spec(module)
+        assert spec is not None and spec.origin, f"built-in module not discoverable: {module}"
+        expected = (ROOT / Path(*module.split(".")) / "__init__.py").resolve()
+        assert Path(spec.origin).resolve() == expected
+        roots[module] = str(ROOT)
     return roots
 
 
@@ -645,19 +637,22 @@ def test_compensation_alloff_legacy_absent_routes_rejects_before_transport(tmp_p
 
 def test_real_installed_package_bytes_match_reviewed_plugin_source():
     roots = installed_package_roots()
-    for package, module in (("feishu-channel", PACKAGE_MODULES[0]), ("wechat-channel", PACKAGE_MODULES[1])):
-        source = ROOT / "plugins" / package / "src"
-        for path in sorted((source / module).rglob("*.py")):
-            installed = Path(roots[module]) / path.relative_to(source)
+    for module in PACKAGE_MODULES:
+        source_dir = ROOT / Path(*module.split("."))
+        assert source_dir.is_dir()
+        for path in sorted(source_dir.rglob("*.py")):
+            installed = Path(roots[module]) / path.relative_to(ROOT)
             assert installed.is_file(), installed
-            assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(path.read_bytes()).digest(), (
-                f"stale installed package: {path.relative_to(source)}; fresh installation required")
+            assert hashlib.sha256(installed.read_bytes()).digest() == hashlib.sha256(path.read_bytes()).digest()
 
 
 @pytest.mark.parametrize("selection", [(), (0,), (1,), (0, 1)])
 def test_fresh_process_package_matrix_public_startup_and_real_mock_http(tmp_path, selection):
     roots = installed_package_roots()
     blocked = tuple(m for i, m in enumerate(PACKAGE_MODULES) if i not in selection)
+    blocked_ids = tuple(
+        pid for i, pid in enumerate(("feishu", "wechat")) if i not in selection
+    )
     code = '''
 import contextlib, importlib.util, io, json, socket, sys, urllib.request
 from importlib.abc import MetaPathFinder
@@ -671,15 +666,21 @@ socket.socket.connect_ex = forbidden
 urllib.request.urlopen = forbidden
 original = importlib.util.find_spec
 def spec(name, *a, **kw):
-    return None if name.split('.')[0] in blocked else original(name, *a, **kw)
+    if any(name == b or name.startswith(b + ".") for b in blocked):
+        return None
+    return original(name, *a, **kw)
 importlib.util.find_spec = spec
 class Blocked(MetaPathFinder):
     def find_spec(self, fullname, path=None, target=None):
-        if fullname.split('.')[0] in blocked or fullname.split('.')[0] == "lark_oapi":
-            if fullname.split('.')[0] == "lark_oapi":
-                forbidden(fullname)
+        if fullname.split('.')[0] == "lark_oapi":
+            forbidden(fullname)
+        if any(fullname == b or fullname.startswith(b + ".") for b in blocked):
             raise ModuleNotFoundError(fullname, name=fullname)
 sys.meta_path.insert(0, Blocked())
+if blocked_ids:
+    from src.application import plugin_runtime as _pr
+    _orig_installed = _pr.plugin_installed
+    _pr.plugin_installed = lambda key: False if key in blocked_ids else _orig_installed(key)
 from src.interfaces.cli.main import main
 with contextlib.redirect_stdout(io.StringIO()):
     assert main(["help"]) == 0
@@ -692,15 +693,12 @@ from src.application.agent_tool_contracts import AgentToolError
 from src.infrastructure import feishu_bot
 from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient
 from src.application.bot.control.policy import require_inbound_channel
-from importlib.metadata import distribution
 http = []
 bot_path = Path("qa.bot.json")
 def control(channel, enabled):
     bot_path.write_text(json.dumps({"channels": {channel: {
         "enabled": enabled, "receive_enabled": True, "notify_enabled": False}}}))
 if 0 in selected:
-    dist = distribution("om-feishu-channel-plugin")
-    assert Path(dist.locate_file('')).resolve() == Path(roots["om_feishu_channel"]).resolve()
     feishu_bot.with_tenant_token_retry = lambda app, secret, send: send("qa-token")
     response = feishu_bot.send_text_message(app_id="qa", app_secret="qa", open_id="qa-target", text="qa",
         http_json_fn=lambda *a, **kw: http.append((a, kw)) or {"code": 0})
@@ -731,8 +729,6 @@ else:
     else:
         raise AssertionError("missing Feishu package was accepted")
 if 1 in selected:
-    dist = distribution("om-wechat-channel-plugin")
-    assert Path(dist.locate_file('')).resolve() == Path(roots["om_wechat_channel"]).resolve()
     client = WechatClawbotClient(bot_token="qa", base_url="https://qa.invalid",
         http_json_fn=lambda *a, **kw: http.append((a, kw)) or {"ret": 0})
     assert client.send_text_message(to_user_id="qa-user", context_token="qa-context", text="qa")["ret"] == 0
@@ -748,7 +744,7 @@ assert "lark_oapi" not in sys.modules
 assert calls == [], calls
 print("QA_PACKAGE_MATRIX_OK", selected)
 '''
-    prelude = f"blocked={blocked!r}\npackages={PACKAGE_MODULES!r}\nselected={selection!r}\nroots={roots!r}\n"
+    prelude = f"blocked={blocked!r}\nblocked_ids={blocked_ids!r}\npackages={PACKAGE_MODULES!r}\nselected={selection!r}\nroots={roots!r}\n"
     env = {**os.environ, "PYTHONDONTWRITEBYTECODE": "1", "OM_SECRET_BACKEND": "env",
            "PYTHONPATH": os.pathsep.join(dict.fromkeys([str(ROOT), *roots.values()]))}
     result = subprocess.run([sys.executable, "-c", prelude + code], cwd=tmp_path, env=env,

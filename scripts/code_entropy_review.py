@@ -361,21 +361,12 @@ def tool_runs(source, selected, execute):
 
 
 def coverage_sources(source):
-    """Source roots coverage must measure; plugin packages live under */src."""
-    roots = [name for name in ("src", "domain", "scripts") if (source / name).is_dir()]
-    roots += sorted(path.relative_to(source).as_posix()
-                    for path in (source / "plugins").glob("*/src") if path.is_dir())
-    return roots
+    """Source roots coverage must measure."""
+    return [name for name in ("src", "domain", "scripts") if (source / name).is_dir()]
 
 
 def coverage_environment(output):
-    """Ambient-neutral environment; the workload's own venv supplies its imports.
-
-    Plugin sources must never be injected through PYTHONPATH: pip installs them
-    into the disposable venv, and shadowing those distributions with the source
-    tree makes package-bound tests resolve a different module than the one the
-    environment declares.
-    """
+    """Ambient-neutral environment; the workload's own venv supplies its imports."""
     environment = {key: value for key, value in os.environ.items()
                    if key not in {"PYTHONPATH", "PYTHONHOME", "VIRTUAL_ENV",
                                   "COVERAGE_FILE", "COVERAGE_RCFILE", "COVERAGE_PROCESS_START"}}
@@ -385,34 +376,13 @@ def coverage_environment(output):
     return environment
 
 
-def coverage_plugin_mappings(source, venv):
-    """Map each installed plugin package back to the snapshot source it was built from.
-
-    Coverage traces the imported distribution in the venv's site-packages.  The
-    ``[paths]`` remapping folds those traces back onto the snapshot's
-    ``plugins/*/src`` tree so the report speaks the repository's own paths.
-    """
-    site_packages = Path(sysconfig.get_path("purelib", vars={"base": str(venv), "platbase": str(venv)}))
-    measured, mappings = [], {}
-    for root in sorted((source / "plugins").glob("*/src")):
-        for package in sorted(root.iterdir()):
-            installed = site_packages / package.name
-            if not (package / "__init__.py").is_file() or not installed.is_dir():
-                continue
-            measured.append(str(installed.resolve()))
-            mappings[package.name] = (str(package.resolve()), str(installed.resolve()))
-    return measured, mappings
-
-
-def coverage_configuration(output, measured, mappings):
-    """Write the coverage rc file: branch mode, measured roots, and path remapping."""
+def coverage_configuration(output, measured, mappings=None):
+    """Write the coverage rc file: branch mode and measured roots."""
     lines = ["[run]", "branch = True", "source ="]
     lines.extend(f"    {path}" for path in measured)
     if mappings:
         lines.extend(["", "[paths]"])
         for name, (canonical, installed) in sorted(mappings.items()):
-            # The first pattern is the canonical name coverage reports; the
-            # installed distribution is the path the workload actually imports.
             lines.extend([f"{name} =", f"    {canonical}", f"    {installed}"])
     path = output / "coverage.rc"
     path.write_text("\n".join(lines) + "\n")
@@ -480,18 +450,10 @@ def self_coverage(source, output, execute, *, scratch, time_left, repository=Non
         if result["exit_code"]:
             record.update(status="failed", reason="snapshot development requirements could not be installed")
             return None, record
-        # Building the local plugin packages writes untracked build/ and egg-info
-        # directories into the workload; remove them so they never become metrics.
-        for artifact in [*sorted((workload / "plugins").glob("*/build")),
-                         *sorted((workload / "plugins").glob("*/*.egg-info")),
-                         *sorted((workload / "plugins").glob("*/src/*.egg-info"))]:
-            shutil.rmtree(artifact)
-        installed_plugins, mappings = coverage_plugin_mappings(workload, venv)
-        measured = [str((workload / name).resolve()) for name in sources if not name.startswith("plugins/")]
-        configuration = coverage_configuration(output, [*measured, *installed_plugins], mappings)
+        measured = [str((workload / name).resolve()) for name in sources]
+        configuration = coverage_configuration(output, measured)
         environment["COVERAGE_RCFILE"] = str(configuration)
-        record["configuration"] = {"path": str(configuration), "measured_roots": len(measured),
-                                   "mapped_plugins": sorted(mappings)}
+        record["configuration"] = {"path": str(configuration), "measured_roots": len(measured)}
         workload_command = [str(venv / "bin/python"), "-m", "coverage", "run", "--branch",
                             "-m", "pytest", "-q", "-p", "no:cacheprovider",
                             "--basetemp", str(Path(scratch) / "pytest-tmp")]

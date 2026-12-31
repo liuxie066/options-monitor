@@ -15,7 +15,6 @@ from scripts import code_health_issues as issues
 from scripts import code_health_pull_requests as prs
 from scripts import code_health_repair as repair
 from scripts import code_health_review as review
-from src.application import plugin_release
 from test_code_health_issues import process, response
 from test_code_health_pull_requests import git, passing_checks, repository as pr_repository  # noqa: F401
 from test_code_health_review_shards import commit_review_run  # noqa: F401
@@ -592,7 +591,6 @@ def _copy_plugin_contract_tree(tree: Path) -> None:
         "src/__init__.py",
         "src/application/__init__.py",
         "src/application/plugin_runtime.py",
-        "src/application/plugin_release.py",
     ):
         dest = tree / rel
         dest.parent.mkdir(parents=True, exist_ok=True)
@@ -606,18 +604,10 @@ def release_observer(tmp_path):
     _copy_plugin_contract_tree(tree)
     (tree / "VERSION").write_text("1.2.4\n", encoding="utf-8")
     task = {"pr_number": 9, "head": A, "target": B, "version": "1.2.4", "worktree": str(tree), "sources": []}
-    package_version = plugin_release._package_version(task["version"])
-    official_wheels = [
-        plugin_release._asset(distribution, package_version)
-        for _, distribution, _, _ in plugin_release.OFFICIAL_PLUGINS
-    ]
     names = {
         "options-monitor-v1.2.4.tar.gz",
         "om-schema.json",
         "VERSION",
-        plugin_release.CATALOG,
-        plugin_release.NOTES,
-        *official_wheels,
     }
     state = {"pr": {"number": 9, "state": "MERGED", "headRefOid": A, "baseRefName": "main", "mergeCommit": {"oid": C},
                      "mergedAt": "2026-11-09", "mergeable": "MERGEABLE", "statusCheckRollup": passing_checks()},
@@ -690,30 +680,23 @@ def test_release_is_complete_only_with_exact_sha_workflow_tag_assets_and_runtime
         "bool_size_asset",
         "float_size_asset",
         "str_size_asset",
-        "starter_wheel",
+        "starter_asset",
         "duplicate_version_zero",
-        "wheel",
-        "duplicate_wheel",
-        "duplicate_wheel_zero",
-        "duplicate_wheel_starter",
         "extra_wheel",
         "extra_zero_wheel",
         "extra_non_wheel",
         "extra_non_wheel_starter_zero",
         "cross_page_duplicate_asset",
-        "wrong_wheel",
         "malformed_pages_dict",
         "malformed_pages_str",
         "missing_contract_worktree",
         "worktree_head_drift",
         "worktree_dirty",
         "worktree_version_mismatch",
-        "invalid_contract_json",
     ],
 )
 def test_incomplete_or_unrelated_release_evidence_is_never_reported_published(release_observer, case):
     task, state, _, observe = release_observer
-    first_wheel = next(row["name"] for row in state["assets"] if row["name"].endswith(".whl"))
     if case == "head":
         state["pr"]["headRefOid"] = B
     elif case == "tag":
@@ -734,21 +717,10 @@ def test_incomplete_or_unrelated_release_evidence_is_never_reported_published(re
         state["assets"][0]["size"] = 1.5
     elif case == "str_size_asset":
         state["assets"][0]["size"] = "100"
-    elif case == "starter_wheel":
-        for row in state["assets"]:
-            if row["name"] == first_wheel:
-                row["state"] = "starter"
-                break
+    elif case == "starter_asset":
+        state["assets"][0]["state"] = "starter"
     elif case == "duplicate_version_zero":
         state["assets"].append({"name": "VERSION", "size": 0, "state": "uploaded"})
-    elif case == "wheel":
-        state["assets"] = [row for row in state["assets"] if row["name"] != first_wheel]
-    elif case == "duplicate_wheel":
-        state["assets"].append({"name": first_wheel, "size": 100, "state": "uploaded"})
-    elif case == "duplicate_wheel_zero":
-        state["assets"].append({"name": first_wheel, "size": 0, "state": "uploaded"})
-    elif case == "duplicate_wheel_starter":
-        state["assets"].append({"name": first_wheel, "size": 100, "state": "starter"})
     elif case == "extra_wheel":
         state["assets"].append({"name": "unexpected_plugin-1.2.4-py3-none-any.whl", "size": 100, "state": "uploaded"})
     elif case == "extra_zero_wheel":
@@ -771,14 +743,6 @@ def test_incomplete_or_unrelated_release_evidence_is_never_reported_published(re
         state["worktree_status"] = " M src/application/plugin_runtime.py"
     elif case == "worktree_version_mismatch":
         (Path(task["worktree"]) / "VERSION").write_text("4.6.119\n", encoding="utf-8")
-    elif case == "invalid_contract_json":
-        state["contract_raw"] = "{}"
-    else:
-        state["assets"] = [
-            {"name": "options_monitor_wrong-1.2.4-py3-none-any.whl", "size": 100, "state": "uploaded"}
-            if row["name"] == first_wheel else row
-            for row in state["assets"]
-        ]
     with pytest.raises(ValueError):
         observe()
 
@@ -793,7 +757,6 @@ def test_incomplete_or_unrelated_release_evidence_is_never_reported_published(re
         "worktree_head_drift",
         "worktree_dirty",
         "worktree_version_mismatch",
-        "invalid_contract_json",
     ],
 )
 def test_observe_release_never_merges_open_pr_when_release_contract_is_invalid(release_observer, case):
@@ -814,7 +777,7 @@ def test_observe_release_never_merges_open_pr_when_release_contract_is_invalid(r
     elif case == "worktree_head_drift":
         state["worktree_head"] = B
     elif case == "worktree_dirty":
-        state["worktree_status"] = " M src/application/plugin_release.py"
+        state["worktree_status"] = " M src/application/plugin_runtime.py"
     elif case == "worktree_version_mismatch":
         (Path(task["worktree"]) / "VERSION").write_text("9.9.9\n", encoding="utf-8")
     else:
@@ -824,23 +787,15 @@ def test_observe_release_never_merges_open_pr_when_release_contract_is_invalid(r
     assert not any(call[1:3] == ["pr", "merge"] for call in calls)
 
 
-def test_observe_release_derives_expected_wheels_from_target_worktree_contract(release_observer):
+def test_observe_release_requires_exact_three_core_assets(release_observer):
     task, state, _, observe = release_observer
     assert observe()["status"] == "released"
 
-    runtime_path = Path(task["worktree"]) / "src/application/plugin_runtime.py"
-    runtime_text = runtime_path.read_text(encoding="utf-8")
-    added_entry = (
-        '        "extra-bot": {"distribution": "options-monitor-extra-bot", '
-        '"module": "om_extra_bot", "source": "extra-bot"},\n'
-    )
-    updated = runtime_text.replace('"plugins": {\n', '"plugins": {\n' + added_entry, 1)
-    assert updated != runtime_text
-    runtime_path.write_text(updated, encoding="utf-8")
-
+    # Dropping any core asset blocks release observation.
+    removed = state["assets"].pop()
     with pytest.raises(ValueError, match="release assets are incomplete or duplicated"):
         observe()
-    state["assets"].append({"name": "options_monitor_extra_bot-1.2.4-py3-none-any.whl", "size": 100, "state": "uploaded"})
+    state["assets"].append(removed)
     assert observe()["status"] == "released"
 
 

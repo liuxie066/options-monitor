@@ -140,13 +140,26 @@ def run_setup_check(
     add(
         "install.server_dependencies",
         "ok" if server_deps_available else "info",
-        "server dependency set is installed" if server_deps_available else "server dependency set is optional; install it before running Feishu long-connection inbound",
+        "Feishu WebSocket SDK (lark-oapi) is installed" if server_deps_available else "Feishu WebSocket SDK (lark-oapi) is optional; install it before running Feishu long-connection inbound",
         {
             "lark_oapi": server_deps_available,
             "needed_for": ["inbound.feishu_ws", "service render --include-feishu-ws"],
         },
-        hint=(bundle_repair if bundle_declared else "./.venv/bin/pip install -r requirements/server.txt -c constraints/server.txt") if not server_deps_available else None,
+        hint=(bundle_repair if bundle_declared else "./.venv/bin/pip install -r requirements/feishu.txt -c constraints/server.txt") if not server_deps_available else None,
     )
+
+    from src.application.plugin_runtime import detect_retired_plugin_distributions
+
+    retired_plugin_dists = detect_retired_plugin_distributions()
+    if retired_plugin_dists:
+        retired_names = ", ".join(f"{item['distribution']}=={item['version']}" for item in retired_plugin_dists)
+        add(
+            "install.retired_plugin_distributions",
+            "warn",
+            f"retired external plugin distributions remain installed: {retired_names}",
+            {"retired_distributions": retired_plugin_dists},
+            hint="Uninstall retired om-*-plugin packages or recreate .venv; all seven official capabilities are now built into OM.",
+        )
 
     effective_env = build_effective_env(
         repo_root=root,

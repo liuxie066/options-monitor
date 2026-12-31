@@ -13,9 +13,6 @@ from urllib.error import HTTPError
 import pytest
 import yaml
 
-from plugin_release_helpers import publication
-from src.application import plugin_release as release
-
 ROOT = Path(__file__).resolve().parents[1]
 SPEC = importlib.util.spec_from_file_location("release_checks", ROOT / ".github/ci/release_checks.py")
 checks = importlib.util.module_from_spec(SPEC)
@@ -155,7 +152,6 @@ def test_tag_movement_or_missing_blocks_tag_entrance():
 
 
 def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
-    catalog = publication(tmp_path)
     archive_path = tmp_path / f"options-monitor-{TAG}.tar.gz"
     schema_path = tmp_path / "om-schema.json"
     version_path = tmp_path / "VERSION"
@@ -174,10 +170,6 @@ def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
                 data = path.read_bytes()
                 self.assets.append(dict(id=len(self.assets) + 1, name=name, state="uploaded", size=len(data),
                                         digest="sha256:" + hashlib.sha256(data).hexdigest()))
-            for name in ["om-plugins.json", "om-plugins.md"] + [e["asset"] for e in catalog["plugins"]]:
-                data = (tmp_path / name).read_bytes()
-                self.assets.append(dict(id=len(self.assets) + 1, name=name, state="uploaded", size=len(data),
-                                        digest="sha256:" + hashlib.sha256(data).hexdigest()))
 
         def get(self, path, **kwargs):
             if "/assets?" in path:
@@ -188,38 +180,39 @@ def test_publication_readback_requires_all_assets_and_exact_tag(tmp_path):
 
     api = API()
     required, hashed = checks.core_publication_assets(TAG)
-    assert len(api.assets) == 5 + len(release.OFFICIAL_PLUGINS) == len(required)
+    assert len(api.assets) == 3 == len(required)
     assert {a["name"] for a in api.assets} == set(required) == set(hashed)
-    assert {e["asset"] for e in catalog["plugins"]} == {
-        name for name in required if name.endswith(".whl")
-    }
     checks.readback(
-        api, TAG, SHA, plugin_dir=tmp_path,
+        api, TAG, SHA,
         archive_path=archive_path, schema_path=schema_path, version_path=version_path,
     )
     # Tampering with remote archive digest blocks readback.
     api.assets[0]["digest"] = "sha256:" + "0" * 64
     with pytest.raises(checks.EvidenceError, match="digest mismatch"):
         checks.readback(
-            api, TAG, SHA, plugin_dir=tmp_path,
+            api, TAG, SHA,
             archive_path=archive_path, schema_path=schema_path, version_path=version_path,
         )
     api.assets.pop()
     with pytest.raises(checks.EvidenceError):
-        checks.readback(api, TAG, SHA, plugin_dir=tmp_path)
+        checks.readback(api, TAG, SHA)
 
 
-@pytest.mark.parametrize("asset_index", range(2 + len(release.OFFICIAL_PLUGINS)))
+@pytest.mark.parametrize("asset_index", range(3))
 @pytest.mark.parametrize("damage", ["missing", "digest_missing", "digest_mismatch", "size", "duplicate", "pending"])
-def test_plugin_readback_requires_published_bytes_for_every_new_asset(tmp_path, asset_index, damage):
-    catalog = publication(tmp_path)
-    names = ["om-plugins.json", "om-plugins.md"] + [e["asset"] for e in catalog["plugins"]]
-    assert len(names) == 2 + len(release.OFFICIAL_PLUGINS)
-    assets = [dict(id=i, name=n, state="uploaded", size=10, digest="sha256:" + "a" * 64) for i, n in enumerate(
-        [f"options-monitor-{TAG}.tar.gz", "om-schema.json", "VERSION"], 1)]
-    for name in names:
-        data = (tmp_path / name).read_bytes()
-        assets.append(dict(id=len(assets) + 1, name=name, state="uploaded", size=len(data),
+def test_core_asset_readback_requires_published_bytes_for_every_asset(tmp_path, asset_index, damage):
+    archive_path = tmp_path / f"options-monitor-{TAG}.tar.gz"
+    schema_path = tmp_path / "om-schema.json"
+    version_path = tmp_path / "VERSION"
+    archive_path.write_bytes(b"source-archive-fixture")
+    schema_path.write_bytes(b'{"cli":"om"}\n')
+    version_path.write_bytes(b"1.2.3\n")
+    paths = [archive_path, schema_path, version_path]
+    names = [p.name for p in paths]
+    assets = []
+    for i, path in enumerate(paths, 1):
+        data = path.read_bytes()
+        assets.append(dict(id=i, name=path.name, state="uploaded", size=len(data),
                            digest="sha256:" + hashlib.sha256(data).hexdigest()))
 
     class API:
@@ -230,7 +223,7 @@ def test_plugin_readback_requires_published_bytes_for_every_new_asset(tmp_path, 
                 return dict(id=1, tag_name=TAG, draft=False)
             return {"ref": f"refs/tags/{TAG}", "object": {"type": "commit", "sha": SHA}}
 
-    checks.readback(API(), TAG, SHA, plugin_dir=tmp_path)
+    checks.readback(API(), TAG, SHA, archive_path=archive_path, schema_path=schema_path, version_path=version_path)
     asset = next(a for a in assets if a["name"] == names[asset_index])
     if damage == "missing":
         assets.remove(asset)
@@ -245,18 +238,15 @@ def test_plugin_readback_requires_published_bytes_for_every_new_asset(tmp_path, 
     else:
         asset["state"] = "new"
     with pytest.raises(checks.EvidenceError):
-        checks.readback(API(), TAG, SHA, plugin_dir=tmp_path)
+        checks.readback(API(), TAG, SHA, archive_path=archive_path, schema_path=schema_path, version_path=version_path)
 
 
-def test_readback_cannot_skip_missing_or_wrong_commit_local_set(tmp_path):
+def test_readback_cannot_skip_missing_local_core_file(tmp_path):
     class API:
         def get(self, *args, **kwargs):
-            pytest.fail("local set must be validated before remote evidence")
-    with pytest.raises(checks.EvidenceError, match="local plugin"):
-        checks.readback(API(), TAG, SHA, plugin_dir=tmp_path)
-    publication(tmp_path, commit="b" * 40)
-    with pytest.raises(checks.EvidenceError, match="local plugin"):
-        checks.readback(API(), TAG, SHA, plugin_dir=tmp_path)
+            pytest.fail("local core files must be validated before remote evidence")
+    with pytest.raises(checks.EvidenceError):
+        checks.readback(API(), TAG, SHA, archive_path=tmp_path / f"options-monitor-{TAG}.tar.gz")
 
 
 def workflows():
@@ -387,7 +377,8 @@ def test_core_publication_verifies_all_core_assets_and_finalizes_ready_or_failed
     assert 'runtime_release.py prepare-notes' in metadata['run']
     publish = next(s for s in steps if s.get('id') == 'publish')
     files = publish['with']['files']
-    assert all(name in files for name in ('options-monitor-', 'om-schema.json', 'VERSION', 'plugin-wheels/*'))
+    assert all(name in files for name in ('options-monitor-', 'om-schema.json', 'VERSION'))
+    assert 'plugin-wheels/*' not in files
     assert 'om-agent-spec.json' not in files
     assert 'runtime-bundles/*' not in files
     readback_step = next(s for s in steps if s.get('id') == 'readback')

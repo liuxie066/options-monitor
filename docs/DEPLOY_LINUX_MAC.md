@@ -318,7 +318,7 @@ unit 名称，单实例可使用 `options-monitor-opend.service`，多实例按�
 每轮确认运行将结果写入 runtime root 的 `opend_upgrade_status.json`，并在
 `journalctl -u options-monitor-futu-update.service` 输出回执。安装或渲染时可显式
 加 `--opend-upgrade-send-receipt`，使用当前 OM 配置的飞书机器人收件人发送，
-并持久化投递结果。该方式需要已安装的飞书插件及有效出站配置。文件状态
+并持久化投递结果。该方式使用内置飞书 REST 能力，需要有效出站配置（无需 `lark-oapi`）。文件状态
 `unconfirmed` 表示投递结果未知，同一轮不会自动重发。
 
 ### 升级后 OpenD 就绪门禁

@@ -90,9 +90,7 @@ def _path_tier(path: str) -> int:
         return 1
     if path.startswith("src/"):
         return 2
-    if path.startswith("plugins/"):
-        return 3
-    return 4
+    return 3
 
 
 def _candidate_tier(row) -> int:

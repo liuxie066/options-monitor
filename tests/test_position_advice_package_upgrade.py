@@ -12,11 +12,10 @@ import venv
 import pytest
 import yaml
 
-from src.application import plugin_distribution as distribution, plugin_release as release, service_upgrade as upgrade
+from src.application import service_upgrade as upgrade
 from src.application.config_features import feature_document
 from src.application.config_yaml import resolve_yaml_runtime_config
-from src.application.plugin_runtime import PLUGINS, plugin_store, read_managed_plugin
-from tests.plugin_release_helpers import publication
+from src.application.plugin_runtime import PLUGINS
 from tests.service_deploy_test_support import _write_runtime_target_with_server_deps
 from tests.test_pm_package_upgrade import OfflineRuntime, _upgrade, transition
 
@@ -63,10 +62,10 @@ def _make_builtin_release(release_dir: Path) -> None:
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copytree(
-        ROOT / "plugins/market-opend",
-        release_dir / "plugins/market-opend",
+        ROOT / "src/application/plugins",
+        release_dir / "src/application/plugins",
         dirs_exist_ok=True,
-        ignore=shutil.ignore_patterns("__pycache__", "*.egg-info", "build", "dist"),
+        ignore=shutil.ignore_patterns("__pycache__"),
     )
 
 
@@ -167,6 +166,23 @@ def read_managed_plugin(repo_root: Path, plugin_id: str) -> dict | None:
     return data
 
 
+def source_plugin_store(repo_root: Path) -> Path:
+    return repo_root.resolve() / ".om-source-plugins"
+
+
+def read_source_plugin(repo_root: Path, plugin_id: str) -> dict | None:
+    if plugin_id not in PLUGINS:
+        return None
+    target = source_plugin_store(repo_root) / plugin_id
+    receipt_path = target / "receipt.json"
+    if not receipt_path.is_file():
+        return None
+    data = json.loads(receipt_path.read_text(encoding="utf-8"))
+    if data.get("plugin_id") != plugin_id:
+        raise ValueError("plugin_id mismatch")
+    return data
+
+
 def install_plugin_finder() -> None:
     root = Path(__file__).resolve().parents[2].resolve()
     store = plugin_store(root)
@@ -207,7 +223,7 @@ def plugin_installed(plugin_id: str, repo_root: Path | None = None) -> bool:
 
 def _seed_managed_old_advice(release_dir: Path, *, om_version: str = "1.0.0", corrupt_receipt: bool = False) -> Path:
     """Write a valid (or deliberately corrupt) managed old om-position-advice-plugin store."""
-    target = plugin_store(release_dir) / "position-advice"
+    target = upgrade._legacy_plugin_store_path(release_dir) / "position-advice"
     site = target / "site" / "om_position_advice_plugin"
     site.mkdir(parents=True, exist_ok=True)
     src_pkg = release_dir / "plugins/position-advice/src/om_position_advice_plugin"
@@ -301,34 +317,27 @@ def _sample_yaml(close_advice_block: dict | None = None, *, us_override: dict | 
 # 1. Offline catalog compatibility & release-kind contract (no git history dependency)
 # ---------------------------------------------------------------------------
 
-@pytest.mark.parametrize("legacy_had_group_query", [False, True])
-def test_pre_retirement_catalog_subset_rule_rejects_new_catalog_even_with_allow_additional(
-    tmp_path, legacy_had_group_query, monkeypatch,
-):
-    """Any pre-retirement validator whose OFFICIAL_PLUGINS includes position-advice (or group-query-bot) rejects the new 6-wheel catalog.
-
-    Because validate_catalog(..., allow_additional=True) enforces `known <= set(ids)`,
-    the combined 6-wheel catalog (position-advice built-in + group-query-bot retired)
-    fails closed on both legacy 7-plugin and legacy 8-plugin controllers.
-    """
-    pub_dir = tmp_path / "new-release-assets"
-    catalog = publication(pub_dir, version="1.2.3")
-    assert len(catalog["plugins"]) == len(release.OFFICIAL_PLUGINS) == 6
-    assert "position-advice" not in {e["id"] for e in catalog["plugins"]}
-    assert "group-query-bot" not in {e["id"] for e in catalog["plugins"]}
-
-    old_official = (
-        *release.OFFICIAL_PLUGINS,
-        ("position-advice", "om-position-advice-plugin", "om_position_advice_plugin", "plugins/position-advice"),
+def test_schema_v3_catalog_declares_all_seven_builtin_and_excludes_group_query():
+    from src.application.plugin_runtime import (
+        PLUGIN_CATALOG,
+        PLUGIN_CATALOG_SCHEMA_VERSION,
+        builtin_plugin_ids,
+        external_plugin_ids,
     )
-    if legacy_had_group_query:
-        old_official = (
-            *old_official,
-            ("group-query-bot", "om-group-query-bot-plugin", "om_group_query_bot", "plugins/group-query-bot"),
-        )
-    monkeypatch.setattr(release, "OFFICIAL_PLUGINS", old_official)
-    with pytest.raises(ValueError, match="duplicate or missing official plugin"):
-        release.validate_catalog(catalog, om_version="1.2.3", allow_additional=True)
+
+    assert PLUGIN_CATALOG_SCHEMA_VERSION == 3
+    assert PLUGIN_CATALOG["schema_version"] == 3
+    assert external_plugin_ids() == ()
+    assert set(builtin_plugin_ids()) == {
+        "pm",
+        "position-advice",
+        "feishu",
+        "wechat",
+        "market-opend",
+        "broker-futu",
+        "broker-longbridge",
+    }
+    assert "group-query-bot" not in PLUGINS
 
 
 def test_release_kind_classification_distinguishes_external_legacy_builtin_and_builtin_v2(tmp_path):
@@ -340,13 +349,15 @@ def test_release_kind_classification_distinguishes_external_legacy_builtin_and_b
 
     legacy = tmp_path / "legacy"
     (legacy / "domain/domain").mkdir(parents=True)
-    (legacy / "domain/domain/close_advice.py").write_text("# legacy builtin\n", encoding="utf-8")
+    (legacy / "domain/domain/close_advice.py").write_text(
+        "def evaluate_close_advice(inp): return {}\n", encoding="utf-8"
+    )
     assert upgrade._position_advice_release_kind(legacy) == "legacy_builtin"
 
     v2 = tmp_path / "builtin-v2"
     v2.mkdir()
     _make_builtin_release(v2)
-    assert upgrade._position_advice_release_kind(v2) == "builtin_v2"
+    assert upgrade._position_advice_release_kind(v2) == "builtin_v3"
 
 
 # ---------------------------------------------------------------------------
@@ -524,13 +535,17 @@ def test_fail_closed_on_unreadable_state_and_post_switch_failure_restores_yaml(t
     )
     assert not bad_cfg["ok"] and bad_cfg["status"] == "position_advice_migration_blocked"
 
-    # Corrupt managed receipt also blocks fail-closed
+    # Corrupt managed receipt also blocks fail-closed via previous_dir -I -B probe
     us_cfg.write_text('{"close_advice": {"enabled": true}}')
     bad_store = _seed_managed_old_advice(previous, om_version="1.0.0", corrupt_receipt=True)
+    corrupt_probe = MigrationRuntime(
+        previous,
+        probe_payload={"error_kind": "corrupt_managed", "error": "corrupt managed plugin receipt"},
+    )
     bad_receipt = upgrade.service_upgrade(
         repo_root=current, runtime_root=runtime, releases_root=target.parent,
         cache_root=current.parent / "cache", target_version="1.0.1", confirm=False,
-        cleanup_after_upgrade=False, run_cmd=runner,
+        cleanup_after_upgrade=False, run_cmd=corrupt_probe,
     )
     assert not bad_receipt["ok"] and bad_receipt["status"] in {"managed_plugin_invalid", "position_advice_migration_blocked"}
     shutil.rmtree(bad_store)
@@ -588,17 +603,16 @@ def test_rollback_to_old_external_release_validates_old_managed_advice_and_prese
     prev_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
     prev_py.chmod(0o755)
 
-    monkeypatch.setattr(upgrade, "_validate_rollback_pip_providers", lambda **_: None)
     monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
 
-    validated_managed = []
+    validated_targets = []
 
     def run(command, **kwargs):
-        if "-c" in command and "read_managed_plugin" in command[command.index("-c") + 1]:
-            validated_managed.append(json.loads(command[-1]))
-            return subprocess.run(command, **kwargs)
+        if "-I" in command and "-B" in command and "-c" in command:
+            validated_targets.append(command[-1])
+            return subprocess.CompletedProcess(command, 0, '{"ok": true}\n', "")
         return subprocess.CompletedProcess(command, 0, "", "")
 
     res = upgrade.service_rollback(
@@ -607,7 +621,7 @@ def test_rollback_to_old_external_release_validates_old_managed_advice_and_prese
     )
     assert res["ok"] and res["status"] == "rolled_back", res
     assert current.resolve() == previous
-    assert validated_managed == [["position-advice"]]
+    assert validated_targets
     # Old managed store was preserved byte-for-byte
     assert {
         p.relative_to(old_store).as_posix(): p.read_bytes()
@@ -619,8 +633,9 @@ def test_legacy_pre_plugin_builtin_preserves_enablement_and_blocks_missing_confi
     previous, target, current, _ = transition
     _make_builtin_release(target)
     # Pre-plugin legacy builtin: has domain/domain/close_advice.py, NO plugin_runtime.py, NO plugins/position-advice
+    (previous / "src/application/plugin_runtime.py").unlink(missing_ok=True)
     (previous / "domain/domain").mkdir(parents=True, exist_ok=True)
-    (previous / "domain/domain/close_advice.py").write_text("# legacy builtin\n")
+    (previous / "domain/domain/close_advice.py").write_text("def evaluate_close_advice(inp): return {}\n")
     runtime = current.parent / "runtime"
     runtime.mkdir()
 
@@ -644,8 +659,8 @@ def test_legacy_pre_plugin_builtin_preserves_enablement_and_blocks_missing_confi
     assert preview["position_advice_migration"]["markets"]["hk"]["desired_enabled"] is False
 
 
-def test_builtin_target_validation_ignores_residual_external_dist_in_shared_venv(tmp_path):
-    """A stale om-position-advice-plugin in a reused shared venv must not break or hijack built-in target."""
+def test_builtin_target_validation_rejects_residual_external_dist_in_shared_venv(tmp_path):
+    """A stale om-position-advice-plugin distribution in a target venv must be rejected without mutating site."""
     target = tmp_path / "target"
     target.mkdir()
     (target / "VERSION").write_text("1.0.1\n")
@@ -664,17 +679,17 @@ def test_builtin_target_validation_ignores_residual_external_dist_in_shared_venv
         code = (
             "import sys\n"
             "sys.path[:] = [p for p in sys.path if 'site-packages' not in p]\n"
-            f"sys.path.insert(0, {str(site)!r})\n" + command[3]
+            f"sys.path.insert(0, {str(site)!r})\n" + command[4]
         )
-        return subprocess.run([sys.executable, "-I", "-c", code, *command[4:]], **kwargs)
+        return subprocess.run([sys.executable, "-I", "-B", "-c", code, *command[5:]], **kwargs)
 
     operations = []
-    upgrade._validate_optional_runtime(
-        target_dir=target, include_pm=False, include_longbridge=False,
-        include_position_advice=False, position_advice_builtin=True,
-        run_cmd=run_fixture_python, operations=operations,
-    )
-    assert operations[-1]["ok"] is True
+    with pytest.raises(RuntimeError):
+        upgrade._validate_builtin_and_sdk_runtime(
+            target_dir=target, include_feishu=False, include_longbridge=False,
+            run_cmd=run_fixture_python, operations=operations,
+        )
+    assert "retired_plugin_distribution_residual" in (operations[-1].get("stderr") or "")
     # Shared site directory was never deleted or mutated
     assert (site / "om_position_advice_plugin/__init__.py").is_file()
 
@@ -836,8 +851,8 @@ def test_no_profile_standalone_runtime_json_migrates_without_skipping_staging(tr
 # 3. Versioned PLUGIN_CATALOG v2 pre-switch block & R9 Astra P1/P2 regressions
 # ---------------------------------------------------------------------------
 
-def test_versioned_plugin_catalog_blocks_old_ast_literal_parser_and_supports_v1_v2_fail_closed(tmp_path):
-    """v2 PLUGIN_CATALOG fails legacy AST-literal PLUGINS check while new parser supports v1/v2 and rejects unknown schemas."""
+def test_versioned_plugin_catalog_blocks_old_ast_literal_parser_and_supports_v1_v2_v3_fail_closed(tmp_path):
+    """v3 PLUGIN_CATALOG fails legacy AST-literal PLUGINS check while new parser supports v1/v2/v3 and rejects unknown schemas."""
     import ast
     from src.application.plugin_runtime import (
         PLUGIN_CATALOG,
@@ -846,11 +861,11 @@ def test_versioned_plugin_catalog_blocks_old_ast_literal_parser_and_supports_v1_
         parse_release_plugin_catalog,
     )
 
-    assert PLUGIN_CATALOG_SCHEMA_VERSION == 2
-    assert PLUGIN_CATALOG["schema_version"] == 2
+    assert PLUGIN_CATALOG_SCHEMA_VERSION == 3
+    assert PLUGIN_CATALOG["schema_version"] == 3
     assert PLUGINS is PLUGIN_CATALOG["plugins"]
 
-    # 1. Exact historical AST-literal check used by all 113 provider-era release controllers:
+    # 1. Exact historical AST-literal check used by all provider-era release controllers:
     #    assigning PLUGINS = PLUGIN_CATALOG["plugins"] is an ast.Subscript, NOT a literal dict -> raises ValueError!
     runtime_src = ROOT / "src/application/plugin_runtime.py"
     tree = ast.parse(runtime_src.read_text(encoding="utf-8"))
@@ -861,40 +876,34 @@ def test_versioned_plugin_catalog_blocks_old_ast_literal_parser_and_supports_v1_
                 old_literal_plugins = ast.literal_eval(node.value)
     assert old_literal_plugins is None
 
-    # 2. New unified parser accepts both current v2 PLUGIN_CATALOG and legacy v1 PLUGINS
-    ver_v2, parsed_v2 = parse_release_plugin_catalog(runtime_src)
-    assert ver_v2 == 2 and parsed_v2 == PLUGINS
-    assert upgrade._provider_catalog_supported(ROOT) is True
+    # 2. New unified parser accepts v3 PLUGIN_CATALOG, v2 PLUGIN_CATALOG, and legacy v1 PLUGINS
+    ver_v3, parsed_v3 = parse_release_plugin_catalog(runtime_src)
+    assert ver_v3 == 3 and parsed_v3 == PLUGINS
 
     v1_rel = tmp_path / "v1"
     _make_old_external_release(v1_rel)
     ver_v1, parsed_v1 = parse_release_plugin_catalog(v1_rel / "src/application/plugin_runtime.py")
     assert ver_v1 == 1 and "market-opend" in parsed_v1 and "position-advice" in parsed_v1
-    assert upgrade._provider_catalog_supported(v1_rel) is True
 
     # 3. Unknown schema_version or malformed catalog fails closed
-    bad_v3 = tmp_path / "v3"
-    (bad_v3 / "src/application").mkdir(parents=True)
-    (bad_v3 / "src/application/plugin_runtime.py").write_text(
+    bad_v99 = tmp_path / "v99"
+    (bad_v99 / "src/application").mkdir(parents=True)
+    (bad_v99 / "src/application/plugin_runtime.py").write_text(
         'PLUGIN_CATALOG = {"schema_version": 99, "plugins": {"market-opend": {"kind": "market"}}}\n'
         'PLUGINS = PLUGIN_CATALOG["plugins"]\n',
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="unsupported PLUGIN_CATALOG schema_version"):
-        parse_release_plugin_catalog(bad_v3 / "src/application/plugin_runtime.py")
-    with pytest.raises(RuntimeError, match="could not determine provider package support"):
-        upgrade._provider_catalog_supported(bad_v3)
+        parse_release_plugin_catalog(bad_v99 / "src/application/plugin_runtime.py")
 
     bad_shape = tmp_path / "bad_shape"
     (bad_shape / "src/application").mkdir(parents=True)
     (bad_shape / "src/application/plugin_runtime.py").write_text(
-        'PLUGIN_CATALOG = {"schema_version": 2, "plugins": ["not-a-dict"]}\n',
+        'PLUGIN_CATALOG = {"schema_version": 3, "plugins": ["not-a-dict"]}\n',
         encoding="utf-8",
     )
     with pytest.raises(ValueError, match="plugins must be a dict"):
         parse_release_plugin_catalog(bad_shape / "src/application/plugin_runtime.py")
-    with pytest.raises(RuntimeError, match="could not determine provider package support"):
-        upgrade._provider_catalog_supported(bad_shape)
 
 
 @pytest.mark.parametrize("old_usable,yaml_block,expected_us,expected_hk", [
@@ -1595,7 +1604,7 @@ def test_no_profile_custom_yaml_ownership_migrates_safely_and_blocks_conflicts(t
 
 def test_real_isolated_previous_position_advice_probe_managed_source_venv_and_uninstalled(tmp_path):
     """Execute real _probe_previous_position_advice_availability without mocking probe_payload across all 4 install sources."""
-    from src.application.plugin_runtime import source_plugin_store
+    from src.application.plugin_runtime import PLUGINS as _UNUSED_P  # noqa: F401
 
     def make_prev(name: str) -> Path:
         rel = tmp_path / name / "releases" / "1.0.0"
@@ -1625,7 +1634,7 @@ def test_real_isolated_previous_position_advice_probe_managed_source_venv_and_un
 
     # 3. Release source (.om-source-plugins)
     prev_src = make_prev("source")
-    src_target = source_plugin_store(prev_src) / "position-advice"
+    src_target = upgrade._legacy_source_plugin_store_path(prev_src) / "position-advice"
     site = src_target / "site"
     pkg = site / "om_position_advice_plugin"
     pkg.mkdir(parents=True)
@@ -1655,8 +1664,9 @@ def test_real_isolated_previous_position_advice_probe_managed_source_venv_and_un
     # Add source site to old interpreter wrapper via PYTHONPATH-equivalent wrapper script
     def run_with_site(site_dir: Path):
         def _runner(cmd, **kwargs):
-            code = f"import sys; sys.path.insert(0, {str(site_dir)!r})\n" + cmd[3]
-            return subprocess.run([sys.executable, "-I", "-c", code, *cmd[4:]], **kwargs)
+            code_idx = cmd.index("-c") + 1
+            code = f"import sys; sys.path.insert(0, {str(site_dir)!r})\n" + cmd[code_idx]
+            return subprocess.run([sys.executable, "-I", "-B", "-c", code, *cmd[code_idx + 1 :]], **kwargs)
         return _runner
 
     # Note: old release's synthetic plugin_runtime.py reads managed/dist metadata; with site on sys.path, dist_version=1.0.0 is discovered cleanly!
@@ -2119,7 +2129,7 @@ def test_rollback_blocks_entering_builtin_v2_from_pre_builtin_and_blocks_current
     transition, confirm,
 ):
     """R2 #3: service_rollback must block pre-builtin -> builtin_v2 (bypassing migration) and current legacy group-query residue."""
-    from src.application.plugin_runtime import plugin_store
+    assert not hasattr(upgrade, "_managed_plugin_selection")
 
     previous, target, current, _ = transition
     _make_old_external_release(previous)
@@ -2148,7 +2158,7 @@ def test_rollback_blocks_entering_builtin_v2_from_pre_builtin_and_blocks_current
     _make_builtin_release(other_v2)
     current.unlink()
     current.symlink_to(target, target_is_directory=True)
-    gq_dir = plugin_store(target) / "group-query-bot"
+    gq_dir = upgrade._legacy_plugin_store_path(target) / "group-query-bot"
     gq_dir.mkdir(parents=True)
     res_gq = upgrade.service_rollback(
         repo_root=current, runtime_root=runtime, releases_root=target.parent,

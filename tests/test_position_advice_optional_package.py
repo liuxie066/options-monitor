@@ -98,8 +98,7 @@ mod = require_position_advice_plugin()
 assert Path(mod.__file__).resolve().is_relative_to((Path({str(ROOT)!r}) / "domain/domain/position_advice").resolve())
 row = evaluate_close_advice(_input())
 assert row["evaluation_status"] == "priced"
-import om_position_advice_plugin as legacy
-assert legacy.evaluate_close_advice is mod.evaluate_close_advice
+assert "om_position_advice_plugin" not in sys.modules
 ''')
 
 
@@ -297,14 +296,13 @@ def test_builtin_position_advice_rejects_symlink_escape_but_allows_symlinked_rel
     )
     assert proc.returncode == 0, proc.stdout + proc.stderr
 
-    # And _validate_optional_runtime rejects the escaped symlink target too!
+    # And _validate_builtin_and_sdk_runtime rejects the escaped symlink target too!
     py = rel / ".venv/bin/python"
     py.parent.mkdir(parents=True, exist_ok=True)
     py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n", encoding="utf-8")
     py.chmod(0o755)
     with pytest.raises(RuntimeError):
-        upgrade._validate_optional_runtime(
-            target_dir=rel, include_pm=False, include_longbridge=False,
-            include_position_advice=False, position_advice_builtin=True,
+        upgrade._validate_builtin_and_sdk_runtime(
+            target_dir=rel, include_feishu=False, include_longbridge=False,
             run_cmd=subprocess.run, operations=[],
         )

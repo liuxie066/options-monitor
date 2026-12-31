@@ -36,7 +36,7 @@ flowchart LR
   MD --> OpenD[OpenD market data]
   BP --> Futu[Futu holdings and cash]
   BP --> LB[Longbridge holdings and cash]
-  PM --> PKG[optional om-pm-plugin package]
+  PM --> PKG[built-in src.application.plugins.pm]
   PKG --> HTTP[PM HTTP service]
 ```
 
@@ -62,50 +62,34 @@ flowchart LR
   availability before accepting caches. Missing capability stays unavailable, while
   market analysis and historical evidence readers remain available. Generic identity comes from `risk_capacity.broker_capacity_binding`;
   existing OpenD v1 identity and historical candidate snapshots remain valid.
-- PM transport lives in the separately installed `om-pm-plugin` package under
-  `plugins/portfolio-management`; core owns its shared exceptions and evidence
+- PM transport lives in the built-in lazy-loaded module under
+  `src/application/plugins/pm`; core owns its shared exceptions and evidence
   validators in `portfolio_management_contract.py`. Disabled PM never loads the
-  package. Missing enabled integration reports `PORTFOLIO_MANAGEMENT_UNAVAILABLE`;
+  module. Missing or damaged built-in capability reports `PORTFOLIO_MANAGEMENT_UNAVAILABLE`;
   OM help, tool schema and unrelated capabilities remain importable.
 
 Longbridge opening candidates use `opening_candidate_snapshot.v4` with explicit
 `broker_id`, `broker_account_id` and user-binding provenance. Readers retain
 Futu v1/v2/v3 semantics; a Longbridge ID is never stored as `futu_account_id`.
 
-Official distribution is owned by `plugin_release.py` (versioned wheels and
-catalog), `plugin_distribution.py` (preview/install/uninstall) and the stdlib-only
-`plugin_runtime.py` (fixed identities, receipt validation and lazy import).
-The fixed IDs are `pm`, `position-advice`, `feishu`, `wechat`, `market-opend`,
-`broker-futu` and `broker-longbridge`. Normal installation includes `market-opend`
-and no broker. At least one valid market package must remain; managed removal of
-the last valid market package is rejected. Configuration/diagnostics/history can
-start without it, but live quote consumers cannot. Longbridge retains its explicit
-pinned SDK prerequisite; missing SDK rejects installation/upgrade validation without
-modifying immutable bundles. Feishu alone
-declares the SDK dependency; source hosts missing it stage constrained packages
-inside the managed plugin, while immutable bundles reuse their locked SDK.
-Dependency inventories are verified before loading, and existing environment
-packages retain import precedence. SDK API/dependency checks never start clients.
-`om plugins` consumes only the exact host version's official Release assets.
-Managed files live outside the immutable code inventory, scoped to the resolved
-code root pinned at process startup; a current-symlink switch cannot rebind an
-existing process to the target's plugins. Runtime/account selection does not
-change package selection. Core
-startup registers a lazy finder without importing plugins or contacting services.
-Managed inventory and environment distribution/version admission share
-`plugin_runtime`; source checkouts use each package's project version, and hosts
-without package sources use `VERSION`. Discovery of an absent package stays empty;
-importable unowned or incompatible packages are rejected before execution.
-Application PM/advice/channel loaders also check admission for cached modules;
-a cached environment owner cannot impersonate a selected managed package. Restart
-with the intended installation instead of silently rebinding a running process.
-Standalone domain-only advice keeps its offline policy API contract without a
-host dependency; OM application evaluations and upgrade probes use the host gate.
-Upgrade stages and validates target wheels before switching the current release.
-Rollback validates the target's existing managed selection and actual loading,
-plus pip-owned Providers and SDK prerequisites when the target supports Provider packages,
-before staging configuration or switching; it neither downloads nor migrates plugins.
-Existing environment/pip installations retain their separate ownership.
+All seven official capabilities (`pm`, `position-advice`, `feishu`, `wechat`,
+`market-opend`, `broker-futu`, `broker-longbridge`) are consolidated as in-tree
+built-in lazy-loaded modules in `src/application/plugin_runtime.py::PLUGIN_CATALOG`
+(schema 3), with implementations under `domain/domain/position_advice/` and
+`src/application/plugins/`. External plugin wheel publication, `om-plugins.json`,
+`om plugins install/uninstall`, and custom `sys.meta_path` alias finders have been
+retired. `builtin_plugin_available` checks every relative path component and known
+submodule with `is_symlink()` before resolving (preventing out-of-tree symlink
+escape while allowing a symlinked release root such as `current -> releases/<ver>`).
+Optional third-party SDKs (`requirements/feishu.txt` with `-c constraints/server.txt`
+for `lark-oapi` on Feishu WebSocket inbound, and `requirements/longbridge.txt` pinning
+`longbridge==5.3.0`) are installed on demand according to effective configuration
+(`src/application/optional_sdk_selection.py`), never imported at cold start, and
+fail clearly when enabled without the required SDK. `om plugins list` is strictly
+read-only and warns if retired `om-*-plugin` distributions remain in the Python
+environment; upgrade, `verify_uv_install.py`, and `release_environment.py` reject
+residual retired distributions. Rollback to historical pre-v3 releases delegates
+read-only plugin validation to the target release's own interpreter (`-I -B`).
 
 The scope is fixed installed capability packages and shared core transport/normalization.
 OpenD market installation never grants Futu account access. There

@@ -36,16 +36,13 @@ def test_lazy_class_keeps_static_public_declaration():
 
 
 def test_package_metadata_and_lazy_class_export():
-    import om_market_opend
+    from src.application.plugins import market_opend
 
-    metadata = tomllib.loads((Path(__file__).resolve().parents[1] /
-        "plugins/market-opend/pyproject.toml").read_text())["project"]
-    assert metadata["name"] == "om-market-opend-plugin"
-    assert metadata["version"] == "0.1.0"
-    assert metadata["requires-python"] == ">=3.12"
-    assert metadata["dependencies"] == []
-    assert market.OpenDMarketDataProvider is om_market_opend.OpenDMarketDataProvider
-    assert market.require_market_data_provider({}).__class__ is om_market_opend.OpenDMarketDataProvider
+    spec = plugin_runtime.PLUGINS["market-opend"]
+    assert spec["delivery"] == "builtin"
+    assert spec["module"] == "src.application.plugins.market_opend"
+    assert market.OpenDMarketDataProvider is market_opend.OpenDMarketDataProvider
+    assert market.require_market_data_provider({}).__class__ is market_opend.OpenDMarketDataProvider
 
 
 @pytest.mark.parametrize("operation", [
@@ -67,7 +64,7 @@ def test_missing_market_disables_live_facades_even_with_sdk(monkeypatch, operati
     disable(monkeypatch, "market-opend")
     monkeypatch.setitem(sys.modules, "futu", SimpleNamespace(OpenQuoteContext=lambda **kw:
                         pytest.fail("SDK presence cannot replace a market plugin")))
-    with pytest.raises(PluginUnavailableError, match="install market-opend"):
+    with pytest.raises(PluginUnavailableError, match="market-opend"):
         operation()
 
 
@@ -128,7 +125,7 @@ def test_missing_market_public_tool_explains_installation_before_fetch(monkeypat
     with candidates.option_candidates_context(runtime_root=tmp_path):
         response = execute_tool("option_candidates", {"queries": [{"symbol": "NVDA", "strategy": "short_put"}]})
     assert not response["ok"]
-    assert "install market-opend" in response["error"]["message"]
+    assert "market-opend" in response["error"]["message"]
 
 
 @pytest.mark.parametrize("provider,expected", [("fixture", set()),

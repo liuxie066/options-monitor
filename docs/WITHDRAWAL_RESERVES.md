@@ -2,7 +2,7 @@
 
 PM Cash Flow 记录已提交出金，amount 为含手续费的预计总扣款金额，flow_date 为北京时间提交日。
 OM 通过 PM `/api/v1/cash-flows` 完整读取账户事实；不直读飞书、不回写 PM 或券商余额。
-需要提供该接口的 PM 版本及已安装 PM 插件，接口不可用时新增开仓容量不可用，不默认没有出金。
+需要提供该接口的 PM 版本、内置 PM 能力就绪且启用 PM 集成（`portfolio_management.enabled=true`），接口不可用时新增开仓容量不可用，不默认没有出金。
 
 ## 计算和匹配
 

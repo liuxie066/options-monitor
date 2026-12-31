@@ -1,4 +1,4 @@
-"""Human entry for built-in and external official OM capabilities."""
+"""Read-only CLI entry for built-in OM capabilities and optional SDK readiness."""
 from __future__ import annotations
 
 import argparse
@@ -6,15 +6,14 @@ import json
 from typing import Any
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.plugin_distribution import install_plugin, list_plugins, uninstall_plugin
-from src.application.plugin_runtime import external_plugin_ids
+from src.application.plugin_runtime import list_plugins
 
 
 def add_plugin_commands(subparsers: Any) -> None:
     from src.interfaces.cli.command_spec import build_group_subparser
     from src.interfaces.cli.specs.ops_hidden import get_plugins_spec
 
-    build_group_subparser(subparsers, get_plugins_spec(external_plugin_ids()))
+    build_group_subparser(subparsers, get_plugins_spec())
 
 
 def handle_plugin_command(args: argparse.Namespace) -> int:
@@ -22,32 +21,38 @@ def handle_plugin_command(args: argparse.Namespace) -> int:
         if args.plugin_command == "list":
             result = list_plugins()
         else:
-            fn = install_plugin if args.plugin_command == "install" else uninstall_plugin
-            result = fn(args.plugin, confirm=bool(args.confirm))
+            raise ValueError(f"unsupported plugins action: {args.plugin_command}")
     except (ValueError, OSError, TimeoutError) as exc:
-        raise AgentToolError(code="PLUGIN_ERROR", message=str(exc),
-                             hint="检查所用 OM 版本的官方 Release 与插件清单；内置能力随 OM 安装升级，不可独立安装/卸载；不要向运行包内置 Python 手动安装") from exc
+        raise AgentToolError(
+            code="PLUGIN_ERROR",
+            message=str(exc),
+            hint="运行 om plugins list 检查内置能力与可选 SDK 就绪状态",
+        ) from exc
+
     if args.format == "json":
         print(json.dumps(result, ensure_ascii=False, indent=2))
-    elif args.plugin_command == "list":
+    else:
         print(f"OM {result['om_version']} · {result['repo_root']}")
         labels = {
             "builtin": "内置（随 OM 安装升级）",
-            "installed": "已安装",
-            "not_installed": "未安装",
-            "incompatible": "版本不兼容",
-            "invalid": "安装损坏",
+            "invalid": "内置异常",
+        }
+        sdk_labels = {
+            "included": "核心自带",
+            "ready": "可选 SDK 就绪",
+            "not_installed": "可选 SDK 未安装",
+            "incompatible": "可选 SDK 版本不兼容",
         }
         for row in result["plugins"]:
-            print(f"{row['id']}: {labels[row['status']]} · {row.get('version') or '-'} · {row.get('source') or '-'}")
+            sdk_status = str(row.get("sdk_status") or "included")
+            sdk_text = sdk_labels.get(sdk_status, sdk_status)
+            if row.get("sdk_distribution"):
+                ver = f"=={row['sdk_version']}" if row.get("sdk_version") else ""
+                sdk_text = f"{sdk_text} ({row['sdk_distribution']}{ver})"
+            print(f"{row['id']}: {labels.get(row['status'], row['status'])} · {row.get('version') or '-'} · {sdk_text}")
+            if row.get("sdk_hint"):
+                print(f"  {row['sdk_hint']}")
+        for warning in result.get("warnings") or []:
+            print(f"告警：{warning}")
         print(result["note"])
-    else:
-        print(f"{result['plugin']}: {result['status']}")
-        if result.get("directory"):
-            print(f"插件目录：{result['directory']}")
-        if result.get("asset"):
-            print(f"官方资产：{result['release_tag']}/{result['asset']}\nSHA256：{result['sha256']}")
-        if result.get("status") == "preview":
-            print(f"确认执行：om plugins {args.plugin_command} {args.plugin} --confirm")
-        print(result.get("note", ""))
     return 0 if result.get("ok") else 2

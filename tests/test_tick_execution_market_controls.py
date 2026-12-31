@@ -24,7 +24,7 @@ def _no_network(monkeypatch):
 
 
 def _source_provider():
-    path = Path(__file__).resolve().parents[1] / "plugins/market-opend/src/om_market_opend/__init__.py"
+    path = Path(__file__).resolve().parents[1] / "src/application/plugins/market_opend/__init__.py"
     spec = importlib.util.spec_from_file_location("_tick_market_opend_source", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

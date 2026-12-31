@@ -1,10 +1,9 @@
 #!/usr/bin/env python3
-"""Read-only binding of development plugin packages to the selected checkout."""
+"""Read-only binding of built-in capabilities and retired distribution guard for the selected checkout."""
 from __future__ import annotations
 
 import argparse
 import hashlib
-import importlib.metadata
 import importlib.util
 import json
 from pathlib import Path
@@ -16,7 +15,11 @@ ROOT = Path(__file__).resolve().parents[1]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
 
-from src.application.plugin_runtime import PLUGINS, expected_plugin_version
+from src.application.plugin_runtime import (
+    PLUGINS,
+    detect_retired_plugin_distributions,
+    expected_plugin_version,
+)
 
 
 def _sources(package: Path) -> dict[str, str]:
@@ -31,26 +34,23 @@ def _digest(files: dict[str, str]) -> str:
 
 
 def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
-    is_builtin = item.get("delivery") == "builtin"
-    source = (
-        repo / Path(*item["module"].split("."))
-        if is_builtin
-        else repo / "plugins" / item["source"] / "src" / item["module"]
-    )
-    row = {"id": plugin_id, "delivery": "builtin" if is_builtin else "external",
-           "distribution": item["distribution"],
-           "source_path": str(source), "loaded_path": None, "version": None,
-           "source_digest": None, "loaded_digest": None, "errors": []}
+    source = repo / Path(*item["module"].split("."))
+    row = {
+        "id": plugin_id,
+        "delivery": "builtin",
+        "distribution": item["distribution"],
+        "source_path": str(source),
+        "loaded_path": None,
+        "version": None,
+        "source_digest": None,
+        "loaded_digest": None,
+        "errors": [],
+    }
     errors = row["errors"]
     try:
         expected = expected_plugin_version(plugin_id, repo_root=repo)
         row["expected_version"] = expected
-        if is_builtin:
-            row["version"] = expected
-        else:
-            row["version"] = importlib.metadata.version(item["distribution"])
-            if row["version"] != expected:
-                errors.append(f"distribution version {row['version']!r} != {expected!r}")
+        row["version"] = expected
         spec = importlib.util.find_spec(item["module"])
         locations = list(spec.submodule_search_locations or ()) if spec else []
         if len(locations) != 1:
@@ -58,11 +58,8 @@ def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
         else:
             loaded = Path(locations[0]).resolve()
             row["loaded_path"] = str(loaded)
-            if is_builtin:
-                if loaded != source.resolve():
-                    errors.append("built-in package resolved outside this checkout")
-            elif loaded != source.resolve() and not loaded.is_relative_to(Path(sys.prefix).resolve()):
-                errors.append("package is outside selected Python prefix and this checkout")
+            if loaded != source.resolve():
+                errors.append("built-in package resolved outside this checkout")
             if not source.is_dir() or not loaded.is_dir():
                 errors.append("source or loaded package directory is missing")
             else:
@@ -74,8 +71,10 @@ def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
                 for label, names in (
                     ("missing", wanted.keys() - actual.keys()),
                     ("unexpected", actual.keys() - wanted.keys()),
-                    ("changed", {name for name in wanted.keys() & actual.keys()
-                                 if wanted[name] != actual[name]}),
+                    (
+                        "changed",
+                        {name for name in wanted.keys() & actual.keys() if wanted[name] != actual[name]},
+                    ),
                 ):
                     if names:
                         errors.append(f"{label} Python files: {', '.join(sorted(names))}")
@@ -83,27 +82,46 @@ def _check_plugin(repo: Path, plugin_id: str, item: dict[str, str]) -> dict:
         errors.append(f"{type(exc).__name__}: {exc}")
     row["ok"] = not errors
     if errors:
-        row["remediation"] = (
-            "Verify this checkout's built-in module and PYTHONPATH."
-            if is_builtin
-            else "Reinstall this local plugin from the confirmed checkout into the selected Python environment."
-        )
+        row["remediation"] = "Verify this checkout's built-in module and PYTHONPATH."
     return row
 
 
 def check_environment(repo_root: Path) -> dict:
     repo = Path(repo_root).resolve()
-    result = {"ok": False, "repo_root": str(repo), "head": None,
-              "python": sys.executable, "prefix": sys.prefix, "errors": [], "plugins": []}
+    result = {
+        "ok": False,
+        "repo_root": str(repo),
+        "head": None,
+        "python": sys.executable,
+        "prefix": sys.prefix,
+        "errors": [],
+        "retired_distributions": [],
+        "plugins": [],
+    }
     try:
-        head = subprocess.run(["git", "-C", str(repo), "rev-parse", "HEAD"],
-                              capture_output=True, text=True, check=False, timeout=10)
+        head = subprocess.run(
+            ["git", "-C", str(repo), "rev-parse", "HEAD"],
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=10,
+        )
         if head.returncode or not head.stdout.strip():
             result["errors"].append("Cannot read checkout Git HEAD: " + head.stderr.strip())
         else:
             result["head"] = head.stdout.strip()
     except (OSError, subprocess.TimeoutExpired) as exc:
         result["errors"].append(f"Cannot read checkout Git HEAD: {exc}")
+
+    retired = detect_retired_plugin_distributions()
+    result["retired_distributions"] = retired
+    if retired:
+        names = ", ".join(f"{item['distribution']}=={item['version']}" for item in retired)
+        result["errors"].append(
+            f"Retired external plugin distributions are still installed in this Python environment: {names}. "
+            "Uninstall them or recreate .venv from requirements/dev.txt -c constraints/dev.txt."
+        )
+
     result["plugins"] = [_check_plugin(repo, key, item) for key, item in PLUGINS.items()]
     result["ok"] = not result["errors"] and all(row["ok"] for row in result["plugins"])
     return result

@@ -54,9 +54,6 @@ jobs:
       - name: Validate source identity
         run: ./.venv/bin/python .github/ci/release_checks.py identity
 
-      - name: Build official plugin wheels and catalog
-        run: ./.venv/bin/python scripts/build_plugin_wheels.py --output plugin-wheels
-
       - name: Validate release metadata
         run: |
           chmod +x ./om
@@ -83,9 +80,6 @@ jobs:
           test ! -e om-agent
           "${CHECKOUT_PYTHON}" scripts/release_check.py --tag "${{ inputs.tag }}"
           "${CHECKOUT_PYTHON}" -c 'import src.application.bot.host_store; import src.application.bot.runtime'
-
-      - name: Verify official plugin publication set
-        run: ./.venv/bin/python scripts/build_plugin_wheels.py --output plugin-wheels --verify-only
 
       - name: Set up uv
         uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
@@ -117,7 +111,6 @@ jobs:
             options-monitor-${{ inputs.tag }}.tar.gz
             /tmp/om-schema.json
             VERSION
-            plugin-wheels/*
 
       - name: Read back publication outcome
         id: readback

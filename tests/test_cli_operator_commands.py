@@ -1330,6 +1330,8 @@ def test_rollback_cli_enforces_actual_target_identity(monkeypatch, capsys, tmp_p
         release = releases / version
         release.mkdir(parents=True)
         (release / "VERSION").write_text(version + "\n")
+        (release / "domain/domain").mkdir(parents=True, exist_ok=True)
+        (release / "domain/domain/close_advice.py").write_text("def evaluate_close_advice(inp): return {}\n")
     current = tmp_path / "current"
     current.symlink_to(releases / "1.0.1", target_is_directory=True)
     runtime = tmp_path / "runtime"

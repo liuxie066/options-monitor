@@ -1360,9 +1360,8 @@ def test_pr_creation_receipt_is_counted_even_when_its_readback_times_out(repair_
 
 def test_dependency_inputs_match_ignores_plugin_source_changes_but_guards_manifests(tmp_path):
     source = tmp_path / "source"
-    (source / "plugins/demo/src/om_demo").mkdir(parents=True)
-    (source / "plugins/demo/pyproject.toml").write_text('[project]\nname = "om-demo"\ndependencies = []\n')
-    (source / "plugins/demo/src/om_demo/__init__.py").write_text("VALUE = 1\n")
+    (source / "src/application/plugins/demo").mkdir(parents=True)
+    (source / "src/application/plugins/demo/__init__.py").write_text("VALUE = 1\n")
     (source / "requirements").mkdir()
     (source / "requirements/dev.txt").write_text("pytest\n")
     git(source, "init", "-q")
@@ -1370,17 +1369,17 @@ def test_dependency_inputs_match_ignores_plugin_source_changes_but_guards_manife
     git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "base")
     base = git(source, "rev-parse", "HEAD")
 
-    # Editing plugin Python source or README must NOT invalidate dependency environment.
-    (source / "plugins/demo/src/om_demo/__init__.py").write_text("VALUE = 2\n")
-    (source / "plugins/demo/README.md").write_text("docs\n")
+    # Editing built-in plugin Python source or README must NOT invalidate dependency environment.
+    (source / "src/application/plugins/demo/__init__.py").write_text("VALUE = 2\n")
+    (source / "src/application/plugins/demo/README.md").write_text("docs\n")
     git(source, "add", ".")
     git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "plugin source")
     plugin_src_sha = git(source, "rev-parse", "HEAD")
 
-    # Editing plugin pyproject.toml or requirements MUST still fail dependency check.
-    (source / "plugins/demo/pyproject.toml").write_text('[project]\nname = "om-demo"\ndependencies = ["httpx"]\n')
+    # Editing requirements MUST still fail dependency check.
+    (source / "requirements/dev.txt").write_text("pytest\nhttpx\n")
     git(source, "add", ".")
-    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "plugin manifest")
+    git(source, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "-qm", "req manifest")
     plugin_manifest_sha = git(source, "rev-parse", "HEAD")
 
     root = tmp_path / "state"
@@ -1395,17 +1394,20 @@ def test_dependency_inputs_match_ignores_plugin_source_changes_but_guards_manife
 
 def test_verify_tests_prefers_worktree_plugin_source_over_installed_package(tmp_path, monkeypatch):
     tree = tmp_path / "tree"
-    plugin_pkg = tree / "plugins/feishu-channel/src/om_feishu_channel"
+    plugin_pkg = tree / "src/application/plugins/feishu"
     plugin_pkg.mkdir(parents=True)
+    (tree / "src/__init__.py").write_text("", encoding="utf-8")
+    (tree / "src/application/__init__.py").write_text("", encoding="utf-8")
+    (tree / "src/application/plugins/__init__.py").write_text("", encoding="utf-8")
     (plugin_pkg / "__init__.py").write_text("MARKER = 'from-worktree'\n", encoding="utf-8")
     test_file = tree / "tests/test_plugin_shadow.py"
     test_file.parent.mkdir(parents=True)
     test_file.write_text(
         "from pathlib import Path\n"
-        "import om_feishu_channel\n"
+        "from src.application.plugins import feishu\n"
         "def test_loads_worktree_plugin():\n"
-        f"    assert Path(om_feishu_channel.__file__).resolve() == Path({str((plugin_pkg / '__init__.py').resolve())!r})\n"
-        "    assert om_feishu_channel.MARKER == 'from-worktree'\n",
+        f"    assert Path(feishu.__file__).resolve() == Path({str((plugin_pkg / '__init__.py').resolve())!r})\n"
+        "    assert feishu.MARKER == 'from-worktree'\n",
         encoding="utf-8",
     )
     monkeypatch.setattr(repair, "sandbox_command", lambda config, tree, stage, argv: argv)
@@ -1767,8 +1769,8 @@ def test_run_repairs_blocked_does_not_burn_productive_quota_but_respects_attempt
 def test_core_module_requires_human_merge_in_repair_delivery(repair_delivery):
     assert repair.requires_human_merge(["domain/domain/ledger/a.py", "tests/test_ledger.py", "docs/ledger.md"]) == [
         "domain/domain/ledger/a.py"]
-    assert repair.requires_human_merge(["src/application/performance/p.py", "plugins/x/src/lifecycle_mgr.py"]) == [
-        "plugins/x/src/lifecycle_mgr.py", "src/application/performance/p.py"]
+    assert repair.requires_human_merge(["src/application/performance/p.py", "src/application/plugins/x/lifecycle_mgr.py"]) == [
+        "src/application/performance/p.py", "src/application/plugins/x/lifecycle_mgr.py"]
     assert repair.requires_human_merge(["scripts/code_health_repair.py", "src/application/helper.py"]) == []
 
     root, config, _, record, tree, task, state, _, deliver = repair_delivery

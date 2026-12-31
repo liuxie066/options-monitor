@@ -137,7 +137,7 @@ def run_healthcheck_tool(
     checks.append({
         "name": "market_plugin", "status": "ok" if market_installed else "error",
         "message": (f"market plugin available: {market_plugin}" if market_installed else
-                    f"required market plugin missing; om plugins install {market_plugin} --confirm"),
+                    f"required built-in market capability unavailable: {market_plugin}; run om plugins list"),
         "value": {"plugin_id": market_plugin, "installed": market_installed},
     })
 
@@ -436,7 +436,7 @@ def run_healthcheck_tool(
         if not installed:
             checks.append({
                 "name": f"broker_plugin_{account}", "status": "skipped", "required": False,
-                "message": f"optional broker unavailable; om plugins install {broker_plugin} --confirm",
+                "message": f"built-in broker capability unavailable: {broker_plugin}; run om plugins list",
                 "value": {"account": account, "plugin_id": broker_plugin, "ready": False},
             })
             continue

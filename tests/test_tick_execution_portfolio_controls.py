@@ -268,7 +268,7 @@ def test_fx_compatibility_view_forwards_controls_to_current_owner(tmp_path, monk
 
 @pytest.fixture
 def broker_plugin():
-    path = Path(__file__).resolve().parents[1] / "plugins/broker-futu/src/om_broker_futu/__init__.py"
+    path = Path(__file__).resolve().parents[1] / "src/application/plugins/broker_futu/__init__.py"
     spec = importlib.util.spec_from_file_location("tick_control_broker_futu", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

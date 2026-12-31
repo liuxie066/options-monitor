@@ -273,7 +273,7 @@ CC 仅对合格的净收现金候选排序，与 Put 使用同一排序逻辑：
 
 ### 内置交付与启用边界
 
-`position-advice` 已作为内置独立纯策略模块（`domain/domain/position_advice/`）随 OM 安装和升级，不再发布独立 wheel，不可通过 `om plugins install/uninstall` 独立装卸；`om plugins list` 明确标记其为内置。内置不等于启用：新配置默认 `close_advice.enabled=false`，仍由既有 `close_advice.enabled` 开关控制业务启用。关闭时核心可以启动、扫描，已有报告继续可读。从旧插件化版本首次迁移到内置版本由新升级控制器通过 `om update apply` 执行逐市场状态核验与配置迁移，不无意激活未安装或不可用实例的建议与通知。详见[官方可选插件](INSTALL.md#官方可选插件)和[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
+`position-advice` 作为内置独立纯策略模块（`domain/domain/position_advice/`）随 OM 安装和升级，与其他内置能力统一登记在 `PLUGIN_CATALOG`（schema 3）中，`om plugins list` 只读展示其内置状态。内置不等于启用：新配置默认 `close_advice.enabled=false`，仍由既有 `close_advice.enabled` 开关控制业务启用。关闭时核心可以启动、扫描，已有报告继续可读。从旧插件化版本首次迁移到内置版本由新升级控制器通过 `om update apply` 执行逐市场状态核验与配置迁移，不无意激活未安装或不可用实例的建议与通知。详见[内置能力与可选 SDK](INSTALL.md#官方可选插件)和[受控升级](https://github.com/liuxie066/options-monitor/blob/main/docs/RELEASE_PROCESS.md)。
 
 保留的是通用安全能力：
 

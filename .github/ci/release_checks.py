@@ -14,14 +14,13 @@ from urllib.error import HTTPError
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
-from src.application.plugin_release import CATALOG, NOTES, OFFICIAL_PLUGINS, _asset, _package_version, verify_publication
 
 REPOSITORY = "liuxie066/options-monitor"
 WORKFLOW_ID = 273127082
 WORKFLOW_PATH = "dynamic/github-code-scanning/codeql"
 LANGUAGE_JOBS = {"Analyze (actions)", "Analyze (python)"}
 TAG_RE = re.compile(
-    r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-[0-9A-Za-z]+(?:[.-][0-9A-Za-z]+)*)?"
+    r"v(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)\.(?:0|[1-9][0-9]*)(?:-(?:alpha|beta|rc)[.-]?[0-9]+)?"
 )
 
 
@@ -258,12 +257,7 @@ def readback_assets(api, tag, sha, *, required, hashed_assets, local_files):
 def core_publication_assets(tag: str) -> tuple[set[str], set[str]]:
     if not isinstance(tag, str) or not TAG_RE.fullmatch(tag):
         raise EvidenceError("invalid release tag")
-    try:
-        package_version = _package_version(tag[1:])
-    except ValueError:
-        raise EvidenceError("invalid release tag") from None
-    plugin_assets = {CATALOG, NOTES} | {_asset(distribution, package_version) for _, distribution, _, _ in OFFICIAL_PLUGINS}
-    core_assets = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"} | plugin_assets
+    core_assets = {f"options-monitor-{tag}.tar.gz", "om-schema.json", "VERSION"}
     return core_assets, core_assets
 
 
@@ -272,19 +266,13 @@ def readback(
     tag,
     sha,
     *,
-    plugin_dir=Path("plugin-wheels"),
     archive_path=None,
     schema_path=None,
     version_path=None,
 ):
-    try:
-        catalog = verify_publication(plugin_dir, tag=tag, commit=sha)
-    except ValueError:
-        raise EvidenceError("local plugin publication set invalid or missing") from None
-    plugin_assets = {CATALOG, NOTES} | {e["asset"] for e in catalog["plugins"]}
+    required, hashed = core_publication_assets(tag)
     archive_name = f"options-monitor-{tag}.tar.gz"
-    required = {archive_name, "om-schema.json", "VERSION"} | plugin_assets
-    local_files = {name: plugin_dir / name for name in plugin_assets}
+    local_files = {}
     for name, candidate in (
         (archive_name, archive_path),
         ("om-schema.json", schema_path),
@@ -300,7 +288,7 @@ def readback(
         tag,
         sha,
         required=required,
-        hashed_assets=required,
+        hashed_assets=hashed,
         local_files=local_files,
     )
 
@@ -338,7 +326,6 @@ def main():
             )
         else:
             if mode == "before-publish":
-                verify_publication(Path("plugin-wheels"), tag=tag, commit=sha)
                 wait_codeql(api, sha)
             check_tag(api, tag, sha, allow_missing=allow_missing)
         print("publication verified" if mode == "readback" else "release evidence verified")

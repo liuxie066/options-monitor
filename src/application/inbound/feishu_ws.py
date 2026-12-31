@@ -283,7 +283,7 @@ def check_feishu_ws_settings(
             AgentToolError(
                 code="CONFIG_ERROR",
                 message="Feishu WebSocket SDK is missing",
-                hint="运行 om plugins list 检查安装；用 om plugins install feishu --confirm 安装渠道。已有安装的 SDK 故障按安装指南修复。",
+                hint="运行 om plugins list 检查内置能力与可选 SDK 状态；安装可选飞书长连接 SDK：pip install -r requirements/feishu.txt -c constraints/server.txt（或按安装指南使用 --with-feishu）。",
             )
         )
     return build_response(
