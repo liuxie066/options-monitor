@@ -262,15 +262,43 @@ def test_longbridge_option_quote_planning_uses_ledger_underlier(broker_inputs, m
 
 
 def test_same_run_quote_recovery_cannot_erase_missing_total_cash_assets(broker_inputs, monkeypatch):
+    from types import SimpleNamespace
+    from src.application.opening_quote_evidence import OPENING_UNDERLIER_OBSERVATION_SCHEMA
     from src.application.required_data_snapshot import FrozenRequiredDataBatch
     context, config, _ = broker_inputs
-    now = app.datetime.now(timezone.utc)
-    old = _quote('NVDA', currency='USD', price=10, cny_price=70, fx=7, source='futu_opend_market_snapshot')
-    old.update(is_stale=True, valuation_quality='stale', observed_at=(now - timedelta(seconds=310)).isoformat())
-    warning = app._dated_quote_warning('NVDA', old['observed_at'])
-    monkeypatch.setattr(app, '_read_futu_quotes', lambda *a, **kw: ([old], [warning]))
+    now = app.datetime.now(timezone.utc).replace(microsecond=0)
+    def _reject_nvda(*_a, rejected_out=None, **_kw):
+        if rejected_out is not None:
+            rejected_out.append({
+                'code': 'NVDA', 'provider_code': 'US.NVDA', 'market': 'US', 'currency': 'USD',
+                'source': 'futu_opend_market_snapshot', 'reject_stage': 'revalidation',
+                'reject_reason': 'underlier_quote_stale', 'sec_status': 'NORMAL', 'suspension': False,
+                'raw_observed_at_utc': (now - timedelta(seconds=310)).isoformat(),
+            })
+        return [], ['NVDA: Futu quote unavailable (underlier_quote_stale)']
+    monkeypatch.setattr(app, '_read_futu_quotes', _reject_nvda)
+    monkeypatch.setattr(app, 'resolve_futu_quote_route', lambda _cfg: SimpleNamespace(ok=True, status='ok', host='127.0.0.1', port=11111))
     context['position_sizing_evidence'] = collect(broker_inputs)
-    batch = FrozenRequiredDataBatch(manifest={'run_id': 'run-lb'}, manifest_bytes=b'', entries={}, unavailable={})
+    fresh_dt = now - timedelta(seconds=5)
+    entry = {
+        'snapshot_id': 'snap-nvda', 'receipt_relpath': 'source_receipts/quotes/NVDA/receipt.json',
+        'receipt_hash': 'r' * 64, 'payload_sha256': 'p' * 64,
+        'source_observed_at': now.isoformat(), 'expires_at': (now + timedelta(seconds=300)).isoformat(),
+        'expected_fetch_contract': {
+            'fetch_binding': {'source': 'opend', 'host': '127.0.0.1', 'port': 11111},
+            'fetch_plan': {'underlier_observation': {
+                'schema_version': OPENING_UNDERLIER_OBSERVATION_SCHEMA,
+                'code': 'US.NVDA', 'market': 'US', 'status': 'ready', 'last_price': 125.0,
+                'update_time': fresh_dt.astimezone(timezone(timedelta(hours=-4))).strftime('%Y-%m-%d %H:%M:%S'),
+                'observed_at_utc': fresh_dt.isoformat(), 'age_seconds': 5.0,
+                'market_state': 'MORNING', 'sec_status': 'NORMAL', 'suspension': False,
+            }},
+        },
+    }
+    batch = FrozenRequiredDataBatch(
+        manifest={'run_id': 'run-lb', 'symbols': {'NVDA': {'status': 'ready'}}},
+        manifest_bytes=b'{}', entries={'NVDA': (entry, b'')}, unavailable={},
+    )
     before = deepcopy(context)
     updated = app.recover_position_sizing_quotes(context=context, runtime_config=config, account='lx', run_id='run-lb', quotes=batch)
     assert updated is context

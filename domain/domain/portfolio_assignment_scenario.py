@@ -475,6 +475,16 @@ def assignment_asset_movement(*, option_type: str, shares: int, strike: Decimal,
     return stock_delta, cash_delta_native, stock_delta * spot_cny
 
 
+def _direct_quote_unavailable_symbols(portfolio_evidence: Mapping[str, Any]) -> frozenset[str]:
+    return frozenset(
+        code
+        for row in (portfolio_evidence.get("rejected_quotes") or [])
+        if isinstance(row, Mapping)
+        and row.get("scope") in {"held_baseline", "pm_only_held_direct_unquoted"}
+        and (code := canonical_symbol(row.get("code") or row.get("symbol")))
+    )
+
+
 @dataclass(frozen=True)
 class _AssignmentBaseline:
     accounts: set[str]
@@ -487,6 +497,7 @@ class _AssignmentBaseline:
     cash_brokers: set[tuple[str, str]]
     quotes_by_symbol: dict[str, Mapping[str, Any]]
     fx_rates_to_cny: Mapping[str, Any] | None
+    direct_quote_unavailable_symbols: frozenset[str] = frozenset()
 
 
 def _prepare_assignment_baseline(
@@ -496,6 +507,7 @@ def _prepare_assignment_baseline(
     unavailable, partial, warnings, _ = _portfolio_evidence_quality(accounts=accounts, portfolio_evidence=portfolio_evidence)
     reasons = list(warnings) if unavailable or partial else []
     quotes = _quote_map(portfolio_evidence.get("quotes") or [])
+    direct_quote_unavailable = _direct_quote_unavailable_symbols(portfolio_evidence)
     holdings = portfolio_evidence.get("holdings") or []
     net = _ZERO
     stock_values: dict[str, Decimal] = {}
@@ -530,8 +542,14 @@ def _prepare_assignment_baseline(
                 reasons.append("cash_fx_evidence_missing")
         if _asset_category(holding) == "stock" and symbol and quantity is not None:
             currency = normalize_scan_currency(holding.get("currency"))
+            # Direct broker holdings must not fall back to a same-symbol PM quote when direct pricing was rejected.
+            holding_quote = (
+                None
+                if (account, broker) in direct_baselines and symbol in direct_quote_unavailable
+                else quotes.get(symbol)
+            )
             if explicit_rates:
-                native, quote_error = _quote_native_value(quotes.get(symbol), expected_currency=currency)
+                native, quote_error = _quote_native_value(holding_quote, expected_currency=currency)
                 rate = Decimal("1") if currency == "CNY" else _positive(rates.get(f"{currency}CNY"))
                 stock_errors: list[str] = []
                 if quote_error:
@@ -545,7 +563,7 @@ def _prepare_assignment_baseline(
                 else:
                     value = quantity * native * rate
             else:
-                native, spot, _, error = _quote_values(quotes.get(symbol), expected_currency=currency)
+                native, spot, _, error = _quote_values(holding_quote, expected_currency=currency)
                 if error:
                     reasons.append(f"{symbol}:{error}")
                     value = None
@@ -561,6 +579,7 @@ def _prepare_assignment_baseline(
     return _AssignmentBaseline(
         selected_accounts, net, stock_values, stock_shares, reasons,
         unavailable or partial, direct_baselines, cash_brokers, quotes, rates,
+        direct_quote_unavailable,
     )
 
 
@@ -580,7 +599,11 @@ def _assignment_delta(
     currency = normalize_scan_currency(position.get("currency"))
     broker = normalize_broker(position.get("broker")) or _text(position.get("broker"))
     count, multiplier, strike = _integer(position.get("contracts_open")), _integer(position.get("multiplier")), _positive(position.get("strike"))
-    quote = baseline.quotes_by_symbol.get(symbol)
+    quote = (
+        None
+        if (account, broker) in baseline.direct_baselines and symbol in baseline.direct_quote_unavailable_symbols
+        else baseline.quotes_by_symbol.get(symbol)
+    )
     rates = baseline.fx_rates_to_cny
     if rates is not None:
         native, error = _quote_native_value(quote, expected_currency=currency)
@@ -785,6 +808,7 @@ def project_assignment_scenario(
     )
 
     direct_baselines = _direct_broker_baselines(portfolio_evidence)
+    direct_quote_unavailable = _direct_quote_unavailable_symbols(portfolio_evidence)
 
     def has_baseline(account: str, broker: str) -> bool:
         return (account, broker) in direct_baselines
@@ -989,7 +1013,11 @@ def project_assignment_scenario(
                 fees_complete = False
             continue
 
-        quote = quotes.get(symbol) if baseline_available else None
+        quote = (
+            None
+            if not baseline_available or symbol in direct_quote_unavailable
+            else quotes.get(symbol)
+        )
         if baseline_available:
             spot_native, _quoted_cny, _quoted_rate, quote_error = _quote_values(
                 quote, expected_currency=currency,

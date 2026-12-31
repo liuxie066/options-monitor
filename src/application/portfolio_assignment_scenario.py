@@ -550,8 +550,21 @@ def _read_futu_quotes(
     return quotes, warnings
 
 
-def _dated_quote_warning(code: str, observed_at: str) -> str:
-    return f"{code}: Futu quote is dated ({observed_at})"
+_REJECT_SCOPE_HELD_BASELINE = "held_baseline"
+_REJECT_SCOPE_SUPPLEMENTAL_UNHELD = "supplemental_unheld"
+_REJECT_SCOPE_PM_ONLY_DIRECT = "pm_only_held_direct_unquoted"
+_VALID_REJECT_SCOPES = frozenset({
+    _REJECT_SCOPE_HELD_BASELINE,
+    _REJECT_SCOPE_SUPPLEMENTAL_UNHELD,
+    _REJECT_SCOPE_PM_ONLY_DIRECT,
+})
+_RECOVERABLE_TRANSPORT_STOP_REASONS = frozenset({"time_budget", "max_attempts", "stop_monotonic"})
+
+
+def _holding_row_is_stock(row: Mapping[str, Any]) -> bool:
+    raw = str(row.get("asset_type") or row.get("type") or "").strip().lower()
+    normalized = str(row.get("normalized_type") or "").strip().lower()
+    return raw in {"a_stock", "hk_stock", "us_stock", "stock"} or normalized == "stock"
 
 
 def _valuation_quote(code, currency, price, rate, observed_at, market, *, is_stale=False, calendar=None,
@@ -571,6 +584,163 @@ def _valuation_quote(code, currency, price, rate, observed_at, market, *, is_sta
     }
 
 
+def _rejected_quote_is_recoverable(record: Mapping[str, Any], *, expected_source: str) -> bool:
+    if record.get("source") != expected_source:
+        return False
+    stage = str(record.get("reject_stage") or "").strip()
+    reason = str(record.get("reject_reason") or "").strip()
+    if stage == "observation_missing" and reason == "underlier_observation_missing":
+        return True
+    if stage in {"valuation_quote", "revalidation"} and reason == "underlier_quote_stale":
+        return record.get("sec_status") == "NORMAL" and record.get("suspension") is False
+    if stage == "revalidation" and reason == "quote_price_invalid":
+        if record.get("raw_price") is not None:
+            return False
+        sec_status = record.get("sec_status")
+        if sec_status not in (None, "", "NORMAL") or record.get("suspension") is True:
+            return False
+        code = canonical_symbol(record.get("code"))
+        if not code:
+            return False
+        try:
+            expected_provider_code = normalize_underlier(code, base_dir=repo_base()).code
+        except ValueError:
+            return False
+        provider_code = str(record.get("provider_code") or "").strip().upper()
+        if not provider_code or provider_code != expected_provider_code:
+            return False
+        snapshot_diags = [
+            item
+            for item in (record.get("fetch_diagnostics") or [])
+            if isinstance(item, Mapping)
+            and item.get("endpoint") == "get_snapshot"
+            and str(item.get("symbol") or "").strip().upper() == provider_code
+        ]
+        if not snapshot_diags:
+            return False
+        return all(
+            item.get("stop_reason") in _RECOVERABLE_TRANSPORT_STOP_REASONS
+            for item in snapshot_diags
+        )
+    return False
+
+
+def _existing_direct_quote_revalidation_reason(
+    quote: Mapping[str, Any], *, now_utc: datetime,
+) -> str | None:
+    observed_dt = _iso_datetime(quote.get("observed_at"))
+    quote_time_ms = int(observed_dt.timestamp() * 1000) if observed_dt is not None else None
+    now_ms = int(now_utc.timestamp() * 1000)
+    snapshot_view: dict[str, Any] = {
+        "symbol": quote.get("code"),
+        "spot": quote.get("price_native"),
+        "currency": quote.get("currency"),
+        "quote_time_ms": quote_time_ms,
+        "quote_observed_at_ms": quote.get("quote_observed_at_ms"),
+        "quote_observation": quote.get("quote_observation"),
+        "snapshot_received_at_utc": quote.get("snapshot_received_at_utc"),
+        "session_calendar_evidence": quote.get("session_calendar_evidence"),
+        "market_evidence": quote.get("market_evidence"),
+    }
+    if quote.get("price_field") == "bid_ask_mid":
+        snapshot_view.update(
+            price_field="bid_ask_mid",
+            quote_status="intraday_live_book_mid",
+            orderbook_evidence=quote.get("orderbook_evidence"),
+            quote_rights_evidence=quote.get("quote_rights_evidence"),
+            snapshot_requested_at_utc=quote.get("snapshot_requested_at_utc"),
+        )
+    return stock_valuation_quote_unavailable_reason(
+        snapshot_view,
+        now_ms,
+        expected_currency=quote.get("currency"),
+        allow_intraday_live_book_mid=(quote.get("price_field") == "bid_ask_mid"),
+    )
+
+
+def _try_recover_symbol_quote(
+    *,
+    code: str,
+    quotes: FrozenRequiredDataBatch,
+    provider_name: str,
+    route_host: str,
+    route_port: int,
+    quote_source: str,
+    fx_rates: Mapping[str, Any],
+    now_utc: datetime,
+    expected_currency: str | None = None,
+    prior_observed_at: Any = None,
+) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    try:
+        entry, _ = quotes.resolve(code, now=now_utc)
+    except FrozenRequiredDataUnavailable:
+        return None
+    contract = entry.get("expected_fetch_contract") if isinstance(entry, Mapping) else None
+    if not isinstance(contract, Mapping):
+        return None
+    binding = contract.get("fetch_binding") or {}
+    if (binding.get("source"), binding.get("host"), binding.get("port")) != (provider_name, route_host, route_port):
+        return None
+    try:
+        underlier = normalize_underlier(code, base_dir=repo_base())
+    except ValueError:
+        return None
+    raw = (contract.get("fetch_plan") or {}).get("underlier_observation") or {}
+    if (
+        not isinstance(raw, Mapping)
+        or raw.get("schema_version") != OPENING_UNDERLIER_OBSERVATION_SCHEMA
+        or str(raw.get("code") or "").strip().upper() != underlier.code
+        or raw.get("market") != underlier.market
+        or raw.get("status") != "ready"
+    ):
+        return None
+    observed = normalize_underlier_observation(
+        code=underlier.code,
+        market=underlier.market,
+        snapshot_row=raw,
+        market_state_row=raw,
+        now_utc=now_utc,
+    )
+    source_time = _iso_datetime(observed.observed_at_utc)
+    price = _amount(observed.last_price)
+    if (
+        observed.status != "ready"
+        or observed.sec_status != "NORMAL"
+        or observed.suspension is not False
+        or price is None
+        or price <= 0
+        or source_time is None
+    ):
+        return None
+    age = (now_utc - source_time).total_seconds()
+    if not 0 <= age <= 300:
+        return None
+    if prior_observed_at not in (None, ""):
+        old_time = _iso_datetime(prior_observed_at)
+        if old_time is None or source_time <= old_time:
+            return None
+    if expected_currency and normalize_currency(expected_currency) != underlier.currency:
+        return None
+    rate = Decimal(1) if underlier.currency == "CNY" else _amount(fx_rates.get(f"{underlier.currency}CNY"))
+    if rate is None or rate <= 0:
+        return None
+    recovered_quote = _valuation_quote(
+        code,
+        underlier.currency,
+        price,
+        rate,
+        observed.observed_at_utc,
+        underlier.market,
+        source=quote_source,
+    )
+    recovered_quote["quote_observed_at_ms"] = int(now_utc.timestamp() * 1000)
+    recovered_quote["quote_observation"] = observed.to_dict()
+    if entry.get("source_observed_at"):
+        recovered_quote["snapshot_received_at_utc"] = entry["source_observed_at"]
+    ref = {key: entry[key] for key in ("snapshot_id", "receipt_relpath", "receipt_hash", "payload_sha256")}
+    return recovered_quote, ref
+
+
 def recover_position_sizing_quotes(
     *,
     context: dict[str, Any],
@@ -579,124 +749,372 @@ def recover_position_sizing_quotes(
     run_id: str,
     quotes: FrozenRequiredDataBatch,
 ) -> dict[str, Any]:
-    """Revalue a stale-only prepared input from the same run's verified quotes, without provider I/O."""
+    """Revalue recoverable prepared rejections from same-run verified quotes without provider I/O.
+
+    Enforces three orthogonal scopes:
+    - Scope A (account-global non-recoverable blockers): fail closed immediately.
+    - Scope B (direct held baseline rejections): all-or-nothing recovery.
+    - Scope C (verified unheld watchlist rejections and waiting-aged optional quotes):
+      per-symbol independent recovery or eviction so expired quotes never enter assignment.
+    `pm_only_held_direct_unquoted` is intentionally excluded from recovery in this stage.
+    """
     evidence = context.get("position_sizing_evidence")
     if not isinstance(evidence, dict) or evidence.get("scope", {}).get("accounts") != [account]:
         return context
-    freshness = evidence.get("freshness") or {}
-    if (evidence.get("status"), freshness.get("status"), freshness.get("trust_status")) != (
-        "partial",
-        "stale",
-        "partial",
-    ):
-        return context
-    stale = [q for q in evidence.get("quotes", []) if q.get("is_stale") is True]
-    dated = {_dated_quote_warning(q["code"], q["observed_at"]) for q in stale}
-    # Only the owner-generated quote failure can be recovered; other source failures remain closed.
-    if (
-        not dated
-        or set(evidence.get("warnings") or []) != dated
-        or set(freshness.get("reason_codes") or []) != dated | {"SCENARIO_SOURCE_PARTIAL"}
-    ):
+    if evidence.get("status") not in {"complete", "partial"}:
         return context
     if not run_id or quotes.manifest.get("run_id") != run_id or not quotes.require_fresh:
         return context
     now = datetime.now(timezone.utc)
     if _broker_context_error(account, context, now_utc=now):
         return context
+    pm_supplement = evidence.get("pm_supplement")
+    if isinstance(pm_supplement, Mapping) and pm_supplement.get("enabled") is True:
+        pm_freshness = pm_supplement.get("freshness")
+        if (
+            pm_supplement.get("status") != "complete"
+            or not isinstance(pm_freshness, Mapping)
+            or pm_freshness.get("status") != "fresh"
+            or pm_freshness.get("trust_status") != "trusted"
+        ):
+            return context
     provider = resolve_market_data_provider(runtime_config)
     quote_source = "futu_opend_market_snapshot" if provider.name == "opend" else f"{provider.name}_market_snapshot"
+    direct_sources = {quote_source, "futu_opend_daily_close"}
     route = resolve_futu_quote_route(runtime_config)
     if not route.ok:
         return context
-    replacements = {}
-    refs = {}
-    for old in stale:
-        if old.get("source") != quote_source:
+
+    raw_rejected = evidence.get("rejected_quotes") or []
+    if not isinstance(raw_rejected, list) or any(not isinstance(item, Mapping) for item in raw_rejected):
+        return context
+    held_rejected: list[Mapping[str, Any]] = []
+    unheld_rejected: list[Mapping[str, Any]] = []
+    pm_only_rejected: list[Mapping[str, Any]] = []
+    for rec in raw_rejected:
+        scope = rec.get("scope")
+        if scope not in _VALID_REJECT_SCOPES:
             return context
-        code = old["code"]
-        try:
-            entry, _ = quotes.resolve(code, now=now)
-        except FrozenRequiredDataUnavailable:
+        if scope == _REJECT_SCOPE_HELD_BASELINE:
+            held_rejected.append(rec)
+        elif scope == _REJECT_SCOPE_SUPPLEMENTAL_UNHELD:
+            unheld_rejected.append(rec)
+        else:
+            pm_only_rejected.append(rec)
+
+    freshness = evidence.get("freshness") or {}
+    existing_warnings = list(evidence.get("warnings") or [])
+    if evidence.get("status") == "partial":
+        if not held_rejected or freshness.get("trust_status") != "partial":
             return context
-        contract = entry["expected_fetch_contract"]
-        binding = contract.get("fetch_binding") or {}
-        if (binding.get("source"), binding.get("host"), binding.get("port")) != (provider.name, route.host, route.port):
-            return context
-        raw = contract.get("fetch_plan", {}).get("underlier_observation") or {}
-        underlier = normalize_underlier(code, base_dir=repo_base())
+        expected_warnings = {
+            f"{rec['code']}: Futu quote unavailable ({rec['reject_reason']})"
+            for rec in held_rejected
+            if rec.get("code") and rec.get("reject_reason")
+        }
         if (
-            raw.get("schema_version") != OPENING_UNDERLIER_OBSERVATION_SCHEMA
-            or raw.get("market") != underlier.market
-            or raw.get("status") != "ready"
+            len(expected_warnings) != len(held_rejected)
+            or set(existing_warnings) != expected_warnings
+            or set(freshness.get("reason_codes") or []) != expected_warnings | {"SCENARIO_SOURCE_PARTIAL"}
         ):
             return context
-        observed = normalize_underlier_observation(
-            code=underlier.code,
-            market=underlier.market,
-            snapshot_row=raw,
-            market_state_row=raw,
-            now_utc=now,
-        )
-        old_time = _iso_datetime(old.get("observed_at"))
-        source_time = _iso_datetime(observed.observed_at_utc)
-        rate = _amount((evidence.get("fx_rates_to_cny") or {}).get(f"{underlier.currency}CNY"))
+    else:
         if (
-            observed.status != "ready"
-            or observed.suspension is not False
-            or old_time is None
-            or source_time is None
-            or source_time <= old_time
-            or old.get("currency") != underlier.currency
-            or rate is None
-            or rate <= 0
+            existing_warnings
+            or held_rejected
+            or freshness.get("status") != "fresh"
+            or freshness.get("trust_status") != "trusted"
+            or bool(freshness.get("reason_codes"))
         ):
             return context
-        replacements[code] = _valuation_quote(
-            code,
-            underlier.currency,
-            _amount(observed.last_price),
-            rate,
-            observed.observed_at_utc,
-            underlier.market,
-            source=quote_source,
-        )
-        refs[code] = {key: entry[key] for key in ("snapshot_id", "receipt_relpath", "receipt_hash", "payload_sha256")}
-    for quote in evidence["quotes"]:
-        if quote["code"] in replacements or quote.get("source") != quote_source:
+
+    direct_binding = broker_capacity_binding(context)
+    direct_key = (account, normalize_broker(direct_binding.get("broker_id")))
+    held_direct_currencies: dict[str, str] = {}
+    for row in (context.get("position_snapshot_input") or {}).get("rows") or []:
+        if not isinstance(row, Mapping) or not isinstance(row.get("instrument_ref"), Mapping):
             continue
-        observed_at = _iso_datetime(quote.get("observed_at"))
-        if quote.get("valuation_quality") != "closed_market_carried" and (
-            observed_at is None or not 0 <= (now - observed_at).total_seconds() <= 300
-        ):
+        inst = row["instrument_ref"]
+        if inst.get("asset_type") != "stock":
+            continue
+        qty = _amount(row.get("quantity"))
+        code = canonical_symbol(inst.get("symbol"))
+        if code and qty is not None and qty != 0:
+            held_direct_currencies[code] = normalize_currency(inst.get("currency"))
+    held_direct_codes = set(held_direct_currencies) | {
+        c for rec in held_rejected if (c := canonical_symbol(rec.get("code")))
+    }
+    pm_stock_codes = {
+        c
+        for row in (evidence.get("holdings") or [])
+        if isinstance(row, Mapping)
+        and (str(row.get("account") or "").strip().lower(), normalize_broker(row.get("broker"))) != direct_key
+        and _holding_row_is_stock(row)
+        and _amount(row.get("quantity")) not in (None, Decimal(0))
+        and (c := canonical_symbol(row.get("code")))
+    }
+
+    fx_rates = evidence.get("fx_rates_to_cny") if isinstance(evidence.get("fx_rates_to_cny"), Mapping) else {}
+
+    # Scope B: Direct-required baseline rejections (all-or-nothing).
+    held_replacements: dict[str, dict[str, Any]] = {}
+    refs: dict[str, dict[str, Any]] = {}
+    for rec in held_rejected:
+        code = canonical_symbol(rec.get("code"))
+        if not code or not _rejected_quote_is_recoverable(rec, expected_source=quote_source):
             return context
-    updated_quotes = [replacements.get(q["code"], q) for q in evidence["quotes"]]
-    holdings, issues = _broker_holdings(account, context, {q["code"]: q for q in updated_quotes}, now_utc=now)
+        expected_ccy = held_direct_currencies.get(code) or rec.get("currency")
+        if rec.get("currency") and held_direct_currencies.get(code) and normalize_currency(rec["currency"]) != held_direct_currencies[code]:
+            return context
+        recovered = _try_recover_symbol_quote(
+            code=code,
+            quotes=quotes,
+            provider_name=provider.name,
+            route_host=route.host,
+            route_port=route.port,
+            quote_source=quote_source,
+            fx_rates=fx_rates,
+            now_utc=now,
+            expected_currency=expected_ccy,
+            prior_observed_at=rec.get("raw_observed_at_utc"),
+        )
+        if recovered is None:
+            return context
+        held_replacements[code], refs[code] = recovered
+
+    # Revalidate all unreplaced direct-source quotes belonging to held baseline stocks (direct or PM-held).
+    held_baseline_codes = held_direct_codes | pm_stock_codes
+    invalid_held_quotes: list[tuple[str, Mapping[str, Any], str]] = []
+    for quote in evidence.get("quotes") or []:
+        if not isinstance(quote, Mapping) or quote.get("source") not in direct_sources:
+            continue
+        code = canonical_symbol(quote.get("code"))
+        if not code or code in held_replacements or code not in held_baseline_codes:
+            continue
+        reval_reason = _existing_direct_quote_revalidation_reason(quote, now_utc=now)
+        if reval_reason is not None:
+            invalid_held_quotes.append((code, quote, reval_reason))
+
+    if invalid_held_quotes:
+        if evidence.get("status") == "partial":
+            return context
+        # Native-complete evidence whose held direct quote aged out or lost qualification must fail closed.
+        invalid_codes = {code for code, _, _ in invalid_held_quotes}
+        remaining_quotes = [
+            dict(q)
+            for q in (evidence.get("quotes") or [])
+            if isinstance(q, Mapping) and canonical_symbol(q.get("code") or q.get("symbol")) not in invalid_codes
+        ]
+        invalidation_warnings: list[str] = []
+        updated_rejected: list[dict[str, Any]] = [dict(rec) for rec in raw_rejected]
+        any_stale = False
+        for code, quote, reval_reason in invalid_held_quotes:
+            if "stale" in reval_reason:
+                any_stale = True
+            invalidation_warnings.append(f"{code}: Futu quote unavailable ({reval_reason})")
+            updated_rejected.append(
+                {
+                    "code": code,
+                    "market": quote.get("market"),
+                    "currency": quote.get("currency"),
+                    "source": quote.get("source"),
+                    "reject_stage": "recovery_revalidation",
+                    "reject_reason": reval_reason,
+                    "raw_price": quote.get("price_native"),
+                    "raw_observed_at_utc": quote.get("observed_at"),
+                    "evaluated_at_utc": now.isoformat(),
+                    "scope": (
+                        _REJECT_SCOPE_HELD_BASELINE
+                        if code in held_direct_codes
+                        else _REJECT_SCOPE_PM_ONLY_DIRECT
+                    ),
+                }
+            )
+        quotes_by_code = {
+            c: q
+            for q in remaining_quotes
+            if (c := canonical_symbol(q.get("code") or q.get("symbol")))
+        }
+        try:
+            direct_rows, cash_issues = _broker_holdings(account, context, quotes_by_code, now_utc=now)
+        except ValueError:
+            direct_rows, cash_issues = [], []
+        non_direct_rows = [
+            dict(h)
+            for h in (evidence.get("holdings") or [])
+            if isinstance(h, Mapping)
+            and (str(h.get("account") or "").strip().lower(), normalize_broker(h.get("broker"))) != direct_key
+        ]
+        all_warnings = list(dict.fromkeys(invalidation_warnings + cash_issues))
+        invalidation_proof = {
+            "run_id": run_id,
+            "account": account,
+            "evaluated_at_utc": now.isoformat(),
+            "source_snapshot_id": evidence["snapshot"]["snapshot_id"],
+            "invalidated_held_codes": sorted(invalid_codes),
+        }
+        degraded_evidence = {
+            **evidence,
+            "status": "partial",
+            "warnings": all_warnings,
+            "quotes": remaining_quotes,
+            "rejected_quotes": updated_rejected,
+            "holdings": direct_rows + non_direct_rows if direct_rows else list(evidence.get("holdings") or []),
+            "freshness": {
+                **freshness,
+                "status": "stale" if any_stale else "unknown",
+                "trust_status": "partial",
+                "reason_codes": list(dict.fromkeys(["SCENARIO_SOURCE_PARTIAL"] + all_warnings)),
+            },
+            "snapshot": {**evidence["snapshot"], "snapshot_id": f"sizing-{canonical_sha256(invalidation_proof)}"},
+        }
+        return {**context, "position_sizing_evidence": degraded_evidence}
+
+    # Scope C: Verified-unheld watchlist symbols (per-symbol independent recovery + waiting-aged eviction).
+    unheld_replacements: dict[str, dict[str, Any]] = {}
+    remaining_rejected: list[dict[str, Any]] = [dict(rec) for rec in pm_only_rejected]
+    for rec in unheld_rejected:
+        code = canonical_symbol(rec.get("code"))
+        if not code or not _rejected_quote_is_recoverable(rec, expected_source=quote_source):
+            remaining_rejected.append(dict(rec))
+            continue
+        recovered = _try_recover_symbol_quote(
+            code=code,
+            quotes=quotes,
+            provider_name=provider.name,
+            route_host=route.host,
+            route_port=route.port,
+            quote_source=quote_source,
+            fx_rates=fx_rates,
+            now_utc=now,
+            expected_currency=rec.get("currency"),
+            prior_observed_at=rec.get("raw_observed_at_utc"),
+        )
+        if recovered is None:
+            remaining_rejected.append(dict(rec))
+            continue
+        unheld_replacements[code], refs[code] = recovered
+
+    evicted_unheld_codes: set[str] = set()
+    for quote in evidence.get("quotes") or []:
+        if not isinstance(quote, Mapping) or quote.get("source") not in direct_sources:
+            continue
+        code = canonical_symbol(quote.get("code"))
+        if not code or code in held_direct_codes or code in pm_stock_codes or code in unheld_replacements:
+            continue
+        reval_reason = _existing_direct_quote_revalidation_reason(quote, now_utc=now)
+        if reval_reason is None:
+            continue
+        # Only a true staleness expiry with explicit normal security status may be replaced from the same-run batch;
+        # otherwise evict so the expired quote cannot enter assignment calculations.
+        obs = quote.get("quote_observation")
+        sec_ok = (
+            isinstance(obs, Mapping)
+            and obs.get("sec_status") == "NORMAL"
+            and obs.get("suspension") is False
+        )
+        recovered = (
+            _try_recover_symbol_quote(
+                code=code,
+                quotes=quotes,
+                provider_name=provider.name,
+                route_host=route.host,
+                route_port=route.port,
+                quote_source=quote_source,
+                fx_rates=fx_rates,
+                now_utc=now,
+                expected_currency=quote.get("currency"),
+                prior_observed_at=quote.get("observed_at"),
+            )
+            if reval_reason == "underlier_quote_stale" and sec_ok
+            else None
+        )
+        if recovered is not None:
+            unheld_replacements[code], refs[code] = recovered
+        else:
+            evicted_unheld_codes.add(code)
+            remaining_rejected.append(
+                {
+                    "code": code,
+                    "market": quote.get("market"),
+                    "currency": quote.get("currency"),
+                    "source": quote.get("source"),
+                    "reject_stage": "recovery_revalidation",
+                    "reject_reason": "underlier_quote_stale_at_recovery",
+                    "revalidation_reason": reval_reason,
+                    "raw_price": quote.get("price_native"),
+                    "raw_observed_at_utc": quote.get("observed_at"),
+                    "evaluated_at_utc": now.isoformat(),
+                    "scope": _REJECT_SCOPE_SUPPLEMENTAL_UNHELD,
+                }
+            )
+
+    all_replacements = {**held_replacements, **unheld_replacements}
+    if not all_replacements and not evicted_unheld_codes:
+        return context
+
+    # Replace uniquely by canonical symbol so recovered direct quotes are never shadowed by PM quotes.
+    updated_quotes: list[dict[str, Any]] = [all_replacements[c] for c in sorted(all_replacements)]
+    seen_codes = set(all_replacements) | evicted_unheld_codes
+    for quote in evidence.get("quotes") or []:
+        if not isinstance(quote, Mapping):
+            continue
+        code = canonical_symbol(quote.get("code") or quote.get("symbol"))
+        if code and code in seen_codes:
+            continue
+        if code:
+            seen_codes.add(code)
+        updated_quotes.append(dict(quote))
+
+    quotes_by_code = {
+        code: q
+        for q in updated_quotes
+        if (code := canonical_symbol(q.get("code") or q.get("symbol")))
+    }
+    holdings, issues = _broker_holdings(account, context, quotes_by_code, now_utc=now)
     if issues:
         return context
-    proof = {
-        "run_id": run_id,
-        "account": account,
-        "evaluated_at_utc": now.isoformat(),
-        "source_snapshot_id": evidence["snapshot"]["snapshot_id"],
-        "quotes": list(replacements.values()),
-        "source_receipts": refs,
-    }
-    direct_key = (account, normalize_broker(broker_capacity_binding(context).get("broker_id")))
-    recovered = {
+    # Preserve non-direct PM holdings verbatim per design §6.1; domain explicit_rates revalues from unique quotes.
+    non_direct_holdings = [
+        dict(h)
+        for h in (evidence.get("holdings") or [])
+        if isinstance(h, Mapping)
+        and (str(h.get("account") or "").strip().lower(), normalize_broker(h.get("broker"))) != direct_key
+    ]
+    recovered_evidence: dict[str, Any] = {
         **evidence,
         "status": "complete",
         "warnings": [],
         "quotes": updated_quotes,
-        "holdings": holdings + [
-            h for h in evidence["holdings"]
-            if (str(h.get("account") or "").strip().lower(), normalize_broker(h.get("broker"))) != direct_key
-        ],
+        "rejected_quotes": remaining_rejected,
+        "holdings": holdings + non_direct_holdings,
         "freshness": {**freshness, "status": "fresh", "trust_status": "trusted", "reason_codes": []},
-        "snapshot": {**evidence["snapshot"], "snapshot_id": f"sizing-{canonical_sha256(proof)}"},
-        "quote_recovery": proof,
     }
-    return {**context, "position_sizing_evidence": recovered}
+    if all_replacements:
+        proof = {
+            "run_id": run_id,
+            "account": account,
+            "evaluated_at_utc": now.isoformat(),
+            "source_snapshot_id": evidence["snapshot"]["snapshot_id"],
+            "recovered_scopes": {
+                _REJECT_SCOPE_HELD_BASELINE: sorted(held_replacements),
+                _REJECT_SCOPE_SUPPLEMENTAL_UNHELD: sorted(unheld_replacements),
+            },
+            "quotes": [all_replacements[c] for c in sorted(all_replacements)],
+            "source_receipts": {c: refs[c] for c in sorted(refs)},
+        }
+        recovered_evidence["snapshot"] = {**evidence["snapshot"], "snapshot_id": f"sizing-{canonical_sha256(proof)}"}
+        recovered_evidence["quote_recovery"] = proof
+    else:
+        eviction_proof = {
+            "run_id": run_id,
+            "account": account,
+            "evaluated_at_utc": now.isoformat(),
+            "source_snapshot_id": evidence["snapshot"]["snapshot_id"],
+            "evicted_unheld_codes": sorted(evicted_unheld_codes),
+        }
+        recovered_evidence["snapshot"] = {**evidence["snapshot"], "snapshot_id": f"sizing-{canonical_sha256(eviction_proof)}"}
+    return {**context, "position_sizing_evidence": recovered_evidence}
 
 
 def _broker_evidence(
@@ -1071,24 +1489,37 @@ def collect_assignment_portfolio_evidence(
             if issue := _broker_context_error(account, context, now_utc=evaluated_at):
                 futu_error = issue
                 break
-    codes = {
-        canonical_symbol(row.get("symbol"))
+    direct_required_codes = {
+        code
         for row in option_positions
-        if normalize_broker(row.get("broker")) == "富途"
-        or normalize_broker(row.get("broker")) == normalize_broker(
-            broker_capacity_binding(futu_contexts.get(str(row.get("account") or "").strip().lower(), {})).get("broker_id")
+        if (
+            normalize_broker(row.get("broker")) == "富途"
+            or normalize_broker(row.get("broker")) == normalize_broker(
+                broker_capacity_binding(futu_contexts.get(str(row.get("account") or "").strip().lower(), {})).get("broker_id")
+            )
         )
+        and (code := canonical_symbol(row.get("symbol")))
     }
     if not futu_error:
         for context in futu_contexts.values():
             snapshot = context.get("position_snapshot_input")
             if isinstance(snapshot, Mapping):
                 for row in snapshot.get("rows") or []:
-                    if isinstance(row, Mapping) and isinstance(row.get("instrument_ref"), Mapping) and row["instrument_ref"].get("asset_type") == "stock":
-                        codes.add(canonical_symbol(row["instrument_ref"].get("symbol")))
-    codes.update(canonical_symbol(code) for code in supplemental_codes)
-    supplemental_codes = sorted(code for code in codes if code)
-    if not futu_error and len(supplemental_codes) > MAX_SUPPLEMENTAL_CODES:
+                    if (
+                        isinstance(row, Mapping)
+                        and isinstance(row.get("instrument_ref"), Mapping)
+                        and row["instrument_ref"].get("asset_type") == "stock"
+                        and _amount(row.get("quantity")) != Decimal(0)
+                        and (code := canonical_symbol(row["instrument_ref"].get("symbol")))
+                    ):
+                        direct_required_codes.add(code)
+    supplemental_only_codes = {
+        code
+        for raw_code in supplemental_codes
+        if (code := canonical_symbol(raw_code)) and code not in direct_required_codes
+    }
+    all_quote_codes = sorted(direct_required_codes | supplemental_only_codes)
+    if not futu_error and len(all_quote_codes) > MAX_SUPPLEMENTAL_CODES:
         raise AssignmentScenarioInputError(f"portfolio references more than {MAX_SUPPLEMENTAL_CODES} underlyings")
     if futu_error:
         evidence = _unavailable_evidence(
@@ -1156,23 +1587,185 @@ def collect_assignment_portfolio_evidence(
         except (PortfolioEvidenceReadError, ValueError) as exc:
             pm_issues.append(str(exc))
         finally:
+            direct_bindings = {account: broker_capacity_binding(context) for account, context in futu_contexts.items()}
+            direct_keys = {(account, normalize_broker(binding["broker_id"])) for account, binding in direct_bindings.items()}
+            pm_included = pm_excluded = 0
+            included_pm_rows: list[dict[str, Any]] = []
+            pm_row_issues: list[str] = []
+            pm_stock_codes: set[str] = set()
+            if include_pm and pm_status is not None:
+                for row in pm_holdings:
+                    if not isinstance(row, Mapping):
+                        pm_row_issues.append("PM holding row is invalid; skipped")
+                        continue
+                    key = (str(row.get("account") or "").strip().lower(), normalize_broker(row.get("broker")))
+                    if key in direct_keys:
+                        pm_excluded += 1
+                        continue
+                    if not key[0] or not key[1]:
+                        pm_row_issues.append("PM holding account or broker identity is missing")
+                    row_copy = dict(row)
+                    included_pm_rows.append(row_copy)
+                    pm_included += 1
+                    if _holding_row_is_stock(row_copy):
+                        pm_qty = _amount(row_copy.get("quantity"))
+                        if pm_qty is None:
+                            pm_row_issues.append("PM stock holding quantity is missing or invalid")
+                        elif pm_qty != Decimal(0):
+                            code = canonical_symbol(row_copy.get("code"))
+                            if not code:
+                                pm_row_issues.append("PM stock holding symbol is missing or invalid")
+                            else:
+                                pm_stock_codes.add(code)
+
+            pm_complete = (
+                not include_pm
+                or (
+                    pm_status == "complete"
+                    and not pm_issues
+                    and not pm_row_issues
+                    and isinstance(pm_quality, Mapping)
+                    and pm_quality.get("status") == "fresh"
+                    and pm_quality.get("trust_status") == "trusted"
+                )
+            )
+            holdings_scope_complete = evidence.get("status") == "complete" and pm_complete
+            # Exhaustive, mutually exclusive 4-state symbol classification after PM de-mirroring.
+            symbol_reject_scope: dict[str, str] = {}
+            pm_only_held_codes: set[str] = set()
+            verified_unheld_codes: set[str] = set()
+            for code in all_quote_codes:
+                if code in direct_required_codes:
+                    symbol_reject_scope[code] = _REJECT_SCOPE_HELD_BASELINE
+                elif pm_complete and code in pm_stock_codes:
+                    symbol_reject_scope[code] = _REJECT_SCOPE_PM_ONLY_DIRECT
+                    pm_only_held_codes.add(code)
+                elif holdings_scope_complete:
+                    symbol_reject_scope[code] = _REJECT_SCOPE_SUPPLEMENTAL_UNHELD
+                    verified_unheld_codes.add(code)
+                else:
+                    symbol_reject_scope[code] = _REJECT_SCOPE_HELD_BASELINE
+
             rejected_quotes: list[dict[str, Any]] = []
             futu_quotes, quote_issues = _read_futu_quotes(
-                supplemental_codes,
+                all_quote_codes,
                 runtime_config=runtime_config,
                 contexts=futu_contexts,
                 fx_observation=fx_observation,
                 rejected_out=rejected_quotes,
             )
-            futu_codes = {canonical_symbol(row.get("code")) for row in futu_quotes}
-            evidence["quotes"] = futu_quotes + [dict(row) for row in pm_quotes if canonical_symbol(row.get("code")) not in futu_codes]
-            evidence["rejected_quotes"] = rejected_quotes
+            tagged_rejected_quotes: list[dict[str, Any]] = []
+            rejected_codes: set[str] = set()
+            for rec in rejected_quotes:
+                if not isinstance(rec, Mapping):
+                    continue
+                rec_code = canonical_symbol(rec.get("code"))
+                scope = symbol_reject_scope.get(rec_code, _REJECT_SCOPE_HELD_BASELINE) if rec_code else _REJECT_SCOPE_HELD_BASELINE
+                tagged_rejected_quotes.append({**dict(rec), "scope": scope})
+                if rec_code:
+                    rejected_codes.add(rec_code)
+
+            account_quote_warnings: list[str] = []
+            supplemental_quote_issues: list[dict[str, Any]] = []
+            for issue in quote_issues:
+                matched_code: str | None = None
+                if ": " in issue:
+                    prefix = issue.split(": ", 1)[0]
+                    cand = canonical_symbol(prefix)
+                    if cand and cand in symbol_reject_scope:
+                        matched_code = cand
+                if matched_code is None:
+                    account_quote_warnings.append(issue)
+                    continue
+                scope = symbol_reject_scope[matched_code]
+                if scope == _REJECT_SCOPE_HELD_BASELINE:
+                    account_quote_warnings.append(issue)
+                elif scope == _REJECT_SCOPE_PM_ONLY_DIRECT:
+                    if "FX evidence missing" in issue:
+                        account_quote_warnings.append(issue)
+                    else:
+                        if matched_code not in rejected_codes:
+                            tagged_rejected_quotes.append(
+                                {
+                                    "code": matched_code,
+                                    "reject_stage": "direct_quote_unavailable",
+                                    "reject_reason": issue.split(": ", 1)[1],
+                                    "scope": _REJECT_SCOPE_PM_ONLY_DIRECT,
+                                }
+                            )
+                            rejected_codes.add(matched_code)
+                        if "symbol unsupported" in issue:
+                            supplemental_quote_issues.append(
+                                {
+                                    "code": matched_code,
+                                    "reason": "symbol_unsupported",
+                                    "scope": _REJECT_SCOPE_PM_ONLY_DIRECT,
+                                    "message": issue,
+                                }
+                            )
+                else:
+                    # Verified-unheld watchlist symbol failures stay isolated from account-level warnings.
+                    if "FX evidence missing" in issue:
+                        supplemental_quote_issues.append(
+                            {
+                                "code": matched_code,
+                                "reason": "fx_evidence_missing",
+                                "scope": _REJECT_SCOPE_SUPPLEMENTAL_UNHELD,
+                                "message": issue,
+                            }
+                        )
+                    elif "symbol unsupported" in issue:
+                        supplemental_quote_issues.append(
+                            {
+                                "code": matched_code,
+                                "reason": "symbol_unsupported",
+                                "scope": _REJECT_SCOPE_SUPPLEMENTAL_UNHELD,
+                                "message": issue,
+                            }
+                        )
+                    elif matched_code not in rejected_codes:
+                        tagged_rejected_quotes.append(
+                            {
+                                "code": matched_code,
+                                "reject_stage": "direct_quote_unavailable",
+                                "reject_reason": issue.split(": ", 1)[1],
+                                "scope": _REJECT_SCOPE_SUPPLEMENTAL_UNHELD,
+                            }
+                        )
+                        rejected_codes.add(matched_code)
+
+            # Deduplicate quotes uniquely by canonical symbol; direct quotes take precedence,
+            # and verified-unheld symbols never inherit stray PM quotes.
+            combined_quotes: list[dict[str, Any]] = []
+            seen_quote_codes: set[str] = set()
+            for row in futu_quotes:
+                if not isinstance(row, Mapping):
+                    continue
+                code = canonical_symbol(row.get("code") or row.get("symbol"))
+                if code and code in seen_quote_codes:
+                    continue
+                if code:
+                    seen_quote_codes.add(code)
+                combined_quotes.append(dict(row))
+            for row in pm_quotes:
+                if not isinstance(row, Mapping):
+                    continue
+                code = canonical_symbol(row.get("code") or row.get("symbol"))
+                if code and (code in seen_quote_codes or code in verified_unheld_codes):
+                    continue
+                if code:
+                    seen_quote_codes.add(code)
+                combined_quotes.append(dict(row))
+            evidence["quotes"] = combined_quotes
+            evidence["rejected_quotes"] = tagged_rejected_quotes
+            if supplemental_quote_issues:
+                evidence["supplemental_quote_issues"] = supplemental_quote_issues
             quotes: dict[str, Mapping[str, Any]] = {}
             for row in futu_quotes:
                 if isinstance(row, Mapping) and (code := canonical_symbol(row.get("code") or row.get("symbol"))):
                     quotes.setdefault(code, row)
             holdings: list[dict[str, Any]] = []
-            warnings = list(evidence.get("warnings") or []) + pm_issues + quote_issues
+            warnings = list(evidence.get("warnings") or []) + pm_issues + pm_row_issues + account_quote_warnings
             evaluated_at = datetime.now(timezone.utc)
             for account, context in futu_contexts.items():
                 try:
@@ -1187,22 +1780,7 @@ def collect_assignment_portfolio_evidence(
                 holdings.extend(rows)
                 warnings.extend(issues)
             else:
-                direct_bindings = {account: broker_capacity_binding(context) for account, context in futu_contexts.items()}
-                direct_keys = {(account, normalize_broker(binding["broker_id"])) for account, binding in direct_bindings.items()}
-                pm_included = pm_excluded = 0
-                if include_pm and pm_status is not None:
-                    for row in pm_holdings:
-                        if not isinstance(row, Mapping):
-                            warnings.append("PM holding row is invalid; skipped")
-                            continue
-                        key = (str(row.get("account") or "").strip().lower(), normalize_broker(row.get("broker")))
-                        if key in direct_keys:
-                            pm_excluded += 1
-                            continue
-                        if not key[0] or not key[1]:
-                            warnings.append("PM holding account or broker identity is missing")
-                        holdings.append(dict(row))
-                        pm_included += 1
+                holdings.extend(included_pm_rows)
                 evidence["holdings"] = holdings
                 evidence["holdings_sources"] = sorted({binding["broker_id"] for binding in direct_bindings.values()}) + (["pm_non_futu"] if include_pm and pm_status is not None else [])
                 evidence["pm_supplement"] = {

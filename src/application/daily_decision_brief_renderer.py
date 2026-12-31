@@ -20,8 +20,9 @@ from datetime import date, datetime, timezone
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 from collections import Counter
 import json
+import math
 import re
-from typing import Any, Callable, Iterable, Mapping
+from typing import Any, Callable, Iterable, Mapping, Sequence
 
 from functools import lru_cache
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
@@ -54,6 +55,8 @@ class _Block(str):
         cls, text: str, tier: str = "status", rank: int = 0,
         removable: bool = False, *, identities: Iterable[str] = (),
         summary_family: str = "",
+        sizing_gap: Mapping[str, Any] | None = None,
+        sizing_family: str = "",
     ) -> _Block:
         block = super().__new__(cls, text)
         block.tier = tier
@@ -63,11 +66,403 @@ class _Block(str):
         block.summary_family = summary_family
         block.warning_lots = []
         block.plain_text = text
+        block.sizing_gap = dict(sizing_gap) if isinstance(sizing_gap, Mapping) else None
+        block.sizing_family = sizing_family
         return block
 
     @property
     def text(self) -> str:
         return str(self)
+
+
+def _clone_block_with_text(block: _Block, *, text: str, plain_text: str) -> _Block:
+    cloned = _Block(
+        text,
+        block.tier,
+        block.rank,
+        block.removable,
+        identities=block.identities,
+        summary_family=block.summary_family,
+        sizing_gap=block.sizing_gap,
+        sizing_family=block.sizing_family,
+    )
+    cloned.warning_lots = list(block.warning_lots)
+    cloned.plain_text = plain_text
+    return cloned
+
+
+def _flatten_single_line(text: Any) -> str:
+    return " ".join(str(text or "").replace("\r", " ").replace("\n", " ").split())
+
+
+_SIZING_PM_MARKERS = (
+    "pm non_futu",
+    "pm non-futu",
+    "portfolio-management",
+    "portfolio_management_",
+    "pm holding",
+)
+_SIZING_BROKER_BASELINE_MARKERS = (
+    "broker_cash_snapshot_unavailable",
+    "futu_cash_snapshot_unavailable",
+    "cash_asset_balance_unavailable",
+    "broker_positions_unavailable",
+    "futu cash or stock snapshot",
+    "futu cash snapshot",
+    "futu stock snapshot",
+    "longbridge total cash",
+    "position_sizing_evidence_missing",
+    "sizing_evidence_read_failed",
+    "broker capacity authority unavailable",
+    "futu portfolio",
+    "broker portfolio",
+    "futu_portfolio_",
+    "broker_portfolio_",
+)
+_SIZING_FX_MARKERS = ("fx_evidence_missing", "cash_fx_evidence_missing")
+_SIZING_DIRECT_QUOTE_MARKERS = (
+    "futu quote unavailable",
+    "futu quote read failed",
+    "quote route unavailable",
+)
+_SIZING_QUOTE_CONFLICT_MARKERS = (
+    "native_price_missing",
+    "quote_currency_mismatch",
+)
+_SIZING_QUOTE_MISSING_MARKERS = (
+    "quote_missing",
+)
+_SIZING_PM_VETO_NON_PM_MARKERS = (
+    "assignment_positions_unavailable",
+    "option_close_settlement_pending",
+    "option_lifecycle_conflict",
+    "option_state_warning",
+    "candidate_net_premium_missing",
+    "terminal_baseline_missing",
+    "assignment_inputs_missing",
+    "assignment_row_invalid",
+    "holding_quantity_missing",
+    "portfolio evidence is stale",
+    "portfolio evidence freshness",
+    "portfolio evidence is not trusted",
+    "portfolio evidence trust status",
+    "portfolio evidence account scope mismatch",
+    "portfolio evidence snapshot identity",
+    "portfolio evidence success",
+    "portfolio evidence schema",
+    "portfolio evidence status",
+)
+
+
+def _has_valid_raw_capacity(candidate: Mapping[str, Any]) -> bool:
+    capacity = candidate.get("capacity")
+    if not isinstance(capacity, Mapping):
+        return False
+    if str(capacity.get("status") or "").strip().lower() == "unavailable":
+        return False
+    raw = capacity.get("contracts_available")
+    if raw is None or isinstance(raw, bool):
+        return False
+    # Must also pass the card display finite-float parser so promise never contradicts "最多手数暂不可用" (e.g. "1e400").
+    if _number(raw) is None:
+        return False
+    if isinstance(raw, int):
+        return raw >= 0
+    if isinstance(raw, float):
+        return math.isfinite(raw) and raw >= 0 and raw.is_integer()
+    if isinstance(raw, str):
+        stripped = raw.strip()
+        if not stripped:
+            return False
+        try:
+            dec = Decimal(stripped)
+        except InvalidOperation:
+            return False
+        return dec.is_finite() and dec >= 0 and dec == dec.to_integral_value()
+    return False
+
+
+def _classify_candidate_sizing_gap(
+    values: Mapping[str, Any],
+    *,
+    is_current_basis: bool,
+    has_valid_capacity: bool,
+) -> dict[str, Any] | None:
+    """Classify a candidate's Position Sizing unavailability from shape, NAVs and reason tokens."""
+    existing_key = (
+        "symbol_concentration_after_existing_assignments"
+        if is_current_basis
+        else "symbol_concentration_after_existing_puts"
+    )
+    c_cur = _number(values.get("symbol_concentration_current"))
+    c_ex = _number(values.get(existing_key))
+    c_after = _number(values.get("symbol_concentration_after"))
+    if c_cur is not None and c_ex is not None and c_after is not None:
+        return None
+
+    nav_cur = _number(values.get("portfolio_nav_cny"))
+    nav_ex = _number(values.get("portfolio_nav_after_existing_assignments_cny"))
+    nav_after = _number(values.get("portfolio_nav_after_candidate_assignment_cny"))
+
+    non_pos_cur = c_cur is None and nav_cur is not None and nav_cur <= 0
+    non_pos_ex = c_ex is None and nav_ex is not None and nav_ex <= 0
+    non_pos_after = c_after is None and nav_after is not None and nav_after <= 0
+    unk_cur = c_cur is None and nav_cur is None
+    unk_ex = c_ex is None and nav_ex is None
+    unk_after = c_after is None and nav_after is None
+
+    # Form 2: All missing items have known non-positive scenario NAV (cross-zero v3 semantics).
+    if (non_pos_cur or non_pos_ex or non_pos_after) and not (unk_cur or unk_ex or unk_after):
+        scope = "account" if (non_pos_cur and non_pos_ex and non_pos_after) else "candidate"
+        return {
+            "scope": scope,
+            "code": "non_positive_net_assets",
+            "text": "对应情景净资产非正，占比不适用",
+            "pm_only_with_capacity": False,
+        }
+
+    raw_reason = _flatten_single_line(values.get("concentration_unavailable_reason"))
+    tokens = [part.strip() for part in raw_reason.split(";") if part.strip()]
+    lowered_tokens = [token.lower() for token in tokens]
+    if not tokens:
+        if is_current_basis and unk_cur and unk_ex and unk_after:
+            return {
+                "scope": "account",
+                "code": "partial_valuation",
+                "text": "部分估值数据暂不完整",
+                "pm_only_with_capacity": False,
+            }
+        # Legacy snapshot without current sizing basis or partial-missing without reason metadata:
+        # keep an opaque gap marker so multi-card group unanimity never falsely upgrades sibling
+        # PM cards to an account-wide promise, while omitting any fabricated per-card reason line.
+        return {
+            "scope": "candidate",
+            "code": "legacy_no_reason",
+            "text": "",
+            "pm_only_with_capacity": False,
+        }
+
+    # Form 1: Baseline NAV is unknown and all three scenarios are missing.
+    if unk_cur and unk_ex and unk_after:
+        has_pm = any(any(m in t for m in _SIZING_PM_MARKERS) for t in lowered_tokens)
+        has_broker = any(any(m in t for m in _SIZING_BROKER_BASELINE_MARKERS) for t in lowered_tokens)
+        has_fx = any(any(m in t for m in _SIZING_FX_MARKERS) for t in lowered_tokens)
+        has_direct_quote = any(any(m in t for m in _SIZING_DIRECT_QUOTE_MARKERS) for t in lowered_tokens)
+        has_quote_conflict = any(any(m in t for m in _SIZING_QUOTE_CONFLICT_MARKERS) for t in lowered_tokens)
+        has_quote_missing = any(any(m in t for m in _SIZING_QUOTE_MISSING_MARKERS) for t in lowered_tokens)
+        has_pm_veto = any(any(m in t for m in _SIZING_PM_VETO_NON_PM_MARKERS) for t in lowered_tokens)
+
+        # PM partial on a non-Futu stock only cascades `<sym>:quote_missing` / `market_value_missing`;
+        # treat as pure PM non-Futu ONLY when no independent broker/FX/direct-quote/quote-conflict/option/quality gap coexists.
+        if (
+            has_pm
+            and not has_broker
+            and not has_fx
+            and not has_direct_quote
+            and not has_quote_conflict
+            and not has_pm_veto
+        ):
+            return {
+                "scope": "account",
+                "code": "pm_non_futu",
+                "text": "非富途持仓估值暂不完整",
+                "pm_only_with_capacity": bool(has_valid_capacity),
+            }
+        # Separate Form 1 root-cause classification from PM-promise veto so derived domain quality
+        # tokens (e.g. missing schema/freshness/snapshot on sizing_evidence_read_failed) never degrade
+        # a single known broker_baseline root cause into generic partial_valuation.
+        has_quote = has_direct_quote or has_quote_conflict or (has_quote_missing and not has_broker and not has_fx)
+        active_buckets = [
+            name
+            for name, present in (
+                ("pm_non_futu", has_pm),
+                ("broker_baseline", has_broker),
+                ("fx", has_fx),
+                ("quote", has_quote),
+            )
+            if present
+        ]
+        if active_buckets == ["broker_baseline"]:
+            return {
+                "scope": "account",
+                "code": "broker_baseline",
+                "text": "账户现金或持仓基线暂不可用",
+                "pm_only_with_capacity": False,
+            }
+        if active_buckets == ["fx"]:
+            return {
+                "scope": "account",
+                "code": "fx",
+                "text": "汇率数据暂不可用",
+                "pm_only_with_capacity": False,
+            }
+        if active_buckets == ["quote"]:
+            return {
+                "scope": "account",
+                "code": "quote",
+                "text": "部分持仓现价暂不可用",
+                "pm_only_with_capacity": False,
+            }
+        return {
+            "scope": "account",
+            "code": "partial_valuation",
+            "text": "部分估值数据暂不完整",
+            "pm_only_with_capacity": False,
+        }
+
+    # Form 3: Current is available, existing & candidate assignment scenarios are unknown.
+    if c_cur is not None and unk_ex and unk_after:
+        if any(t == "assignment_positions_unavailable" for t in lowered_tokens):
+            return {
+                "scope": "account",
+                "code": "assignment_positions_unavailable",
+                "text": "期权持仓快照暂不可用，指派后占比暂缺",
+                "pm_only_with_capacity": False,
+            }
+        has_opt_state = any(
+            any(m in t for m in ("option_close_settlement_pending", "option_lifecycle_conflict", "option_state_warning"))
+            for t in lowered_tokens
+        )
+        has_terminal = any("terminal_baseline_missing" in t for t in lowered_tokens)
+        if has_opt_state and not has_terminal:
+            return {
+                "scope": "candidate",
+                "code": "option_state",
+                "text": "该标的存量期权待结算或状态待核实",
+                "pm_only_with_capacity": False,
+            }
+        if has_terminal and not has_opt_state:
+            return {
+                "scope": "candidate",
+                "code": "terminal_baseline_missing",
+                "text": "该券商终局资产基线暂缺",
+                "pm_only_with_capacity": False,
+            }
+        return {
+            "scope": "candidate",
+            "code": "assignment_inputs_missing",
+            "text": "指派测算要素暂缺",
+            "pm_only_with_capacity": False,
+        }
+
+    # Form 4: Current and existing are available, only candidate assignment is unknown.
+    if c_cur is not None and c_ex is not None and unk_after:
+        has_prem = any("candidate_net_premium_missing" in t for t in lowered_tokens)
+        has_terminal = any("terminal_baseline_missing" in t for t in lowered_tokens)
+        has_inputs = any("assignment_inputs_missing" in t for t in lowered_tokens)
+        if has_prem and not has_terminal and not has_inputs:
+            return {
+                "scope": "candidate",
+                "code": "candidate_net_premium_missing",
+                "text": "该候选净权利金暂缺",
+                "pm_only_with_capacity": False,
+            }
+        if has_terminal and not has_prem and not has_inputs:
+            return {
+                "scope": "candidate",
+                "code": "terminal_baseline_missing",
+                "text": "该券商终局资产基线暂缺",
+                "pm_only_with_capacity": False,
+            }
+        return {
+            "scope": "candidate",
+            "code": "assignment_inputs_missing",
+            "text": "指派测算要素暂缺",
+            "pm_only_with_capacity": False,
+        }
+
+    # Mixed non-positive + unknown or other partial shape.
+    return {
+        "scope": "candidate",
+        "code": "partial_valuation",
+        "text": "部分估值数据暂不完整",
+        "pm_only_with_capacity": False,
+    }
+
+
+def _resolve_visible_sizing_explanations(
+    gaps_by_key: Sequence[tuple[Any, Mapping[str, Any] | None]],
+) -> tuple[str | None, dict[Any, str]]:
+    """Resolve either one shared 2-line account notice or per-candidate short lines."""
+    present = [(key, gap) for key, gap in gaps_by_key if isinstance(gap, Mapping)]
+    if not present:
+        return None, {}
+    first = present[0][1]
+    all_same_account_gap = (
+        first.get("scope") == "account"
+        and all(
+            gap.get("scope") == "account"
+            and gap.get("code") == first.get("code")
+            and gap.get("text") == first.get("text")
+            for _, gap in present
+        )
+    )
+    if all_same_account_gap:
+        text = _flatten_single_line(first.get("text"))
+        if first.get("code") == "pm_non_futu" and all(bool(gap.get("pm_only_with_capacity")) for _, gap in present):
+            detail = f"{text}，不影响开仓可用手数。"
+        else:
+            detail = f"{text}。"
+        return f"Position Sizing · 暂不可用\n{detail}", {}
+
+    per_item: dict[Any, str] = {}
+    for key, gap in present:
+        text = _flatten_single_line(gap.get("text"))
+        if not text:
+            continue
+        per_item[key] = f"暂缺原因：{text}。"
+    return None, per_item
+
+
+def _attach_optional_sizing_explanations(
+    kept_blocks: list[_Block],
+    *,
+    max_chars: int,
+    fits: Callable[[list[_Block]], bool] | None = None,
+) -> list[_Block]:
+    """Attach Position Sizing explanations ONLY if baseline cards, identities and omissions stay intact."""
+    affected = [
+        (idx, block.sizing_gap)
+        for idx, block in enumerate(kept_blocks)
+        if block.sizing_gap is not None
+    ]
+    if not affected:
+        return kept_blocks
+    account_notice, per_block_notes = _resolve_visible_sizing_explanations(affected)
+    if account_notice is None and not per_block_notes:
+        return kept_blocks
+
+    augmented = list(kept_blocks)
+    if account_notice is not None:
+        first_idx = affected[0][0]
+        first_family = kept_blocks[first_idx].sizing_family
+        insert_idx = first_idx
+        if first_family and first_family in _STRATEGY_LABELS:
+            heading_candidates = {
+                f"## {_STRATEGY_LABELS[first_family]}",
+                f"【{_STRATEGY_LABELS[first_family]}】",
+            }
+            for probe in range(first_idx - 1, -1, -1):
+                if str(kept_blocks[probe]) in heading_candidates:
+                    insert_idx = probe
+                    break
+        notice_block = _Block(account_notice, "aux", removable=False)
+        notice_block.plain_text = account_notice
+        augmented.insert(insert_idx, notice_block)
+    else:
+        for idx, note_line in per_block_notes.items():
+            block = kept_blocks[idx]
+            augmented[idx] = _clone_block_with_text(
+                block,
+                text=f"{block}\n{note_line}",
+                plain_text=f"{block.plain_text}\n{note_line}",
+            )
+
+    markdown_body = "\n\n".join(str(block) for block in augmented)
+    plain_body = "\n\n".join(block.plain_text for block in augmented)
+    if len(markdown_body) <= max_chars and len(plain_body) <= max_chars and (fits is None or fits(augmented)):
+        return augmented
+    return kept_blocks
 
 
 def _budget_omission(removed: list[_Block]) -> _Block:
@@ -1015,144 +1410,187 @@ def _render_user_view(
         if projection == "fixed_report"
         else candidate_families
     )
-    wheel_omissions: list[str] = []
-    if projection == "candidate_alert":
-        if not candidates and not view.get("wheel_batches") and not view.get("positions"):
-            lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 策略候选"])
-            lines.append(str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
+    visible_ordinary_gaps = [
+        (index, (item.get("metric_fields") or {}).get("sizing_gap"))
+        for index, item in enumerate(candidates)
+        if item.get("family") in {"sell_put", "covered_call"}
+    ]
+    account_sizing_notice, per_candidate_sizing_notes = _resolve_visible_sizing_explanations(
+        visible_ordinary_gaps
+    )
+    candidate_index_by_id = {id(item): index for index, item in enumerate(candidates)}
+
+    def _build_body_lines(*, include_sizing_explanations: bool) -> list[str]:
+        body: list[str] = []
+        notice_emitted = False
+        wheel_omissions: list[str] = []
+        if projection == "candidate_alert":
+            if not candidates and not view.get("wheel_batches") and not view.get("positions"):
+                body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 策略候选"])
+                body.append(str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
+            else:
+                for family in ("sell_put", "covered_call"):
+                    family_rows = [item for item in candidates if item.get("family") == family]
+                    if not family_rows:
+                        continue
+                    if (
+                        include_sizing_explanations
+                        and account_sizing_notice is not None
+                        and not notice_emitted
+                        and any((row.get("metric_fields") or {}).get("sizing_gap") for row in family_rows)
+                    ):
+                        body.extend([_VISIBLE_BLANK_LINE, *account_sizing_notice.splitlines()])
+                        notice_emitted = True
+                    body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+                    body.extend([_VISIBLE_BLANK_LINE, f"{subsection_mark} 新增策略候选"])
+                    for item in family_rows:
+                        body.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
+                        for leg in item.get("legs") or []:
+                            body.append(_flat_field_line(leg))
+                        for detail in item.get("details") or []:
+                            body.append(f"{_candidate_detail_label(detail)}｜{detail}")
+                        if include_sizing_explanations:
+                            note = per_candidate_sizing_notes.get(candidate_index_by_id[id(item)])
+                            if note:
+                                body.append(_flat_field_line(note))
+                        body.extend(item.get("macro_notes") or [])
+                for note in view.get("candidate_omissions") or []:
+                    body.append(f"补充｜{note}")
         else:
+            candidate_heading = "策略候选"
+            omissions_by_family: dict[str, list[str]] = {family: [] for family in _STRATEGY_LABELS}
+            other_omissions: list[str] = []
+            for note in view.get("candidate_omissions") or []:
+                matched = False
+                for family, label in _STRATEGY_LABELS.items():
+                    if str(note).startswith(f"{label} "):
+                        omissions_by_family.setdefault(family, []).append(str(note))
+                        matched = True
+                        break
+                if not matched:
+                    other_omissions.append(str(note))
+            wheel_omissions = omissions_by_family.get("wheel") or []
             for family in ("sell_put", "covered_call"):
                 family_rows = [item for item in candidates if item.get("family") == family]
-                if not family_rows:
+                if family not in visible_families and not omissions_by_family.get(family):
                     continue
-                lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
-                lines.extend([_VISIBLE_BLANK_LINE, f"{subsection_mark} 新增策略候选"])
-                for item in family_rows:
-                    lines.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
-                    for leg in item.get("legs") or []:
-                        lines.append(_flat_field_line(leg))
-                    for detail in item.get("details") or []:
-                        lines.append(f"{_candidate_detail_label(detail)}｜{detail}")
-                    lines.extend(item.get("macro_notes") or [])
-            for note in view.get("candidate_omissions") or []:
-                lines.append(f"补充｜{note}")
-    else:
-        candidate_heading = "策略候选"
-        omissions_by_family: dict[str, list[str]] = {family: [] for family in _STRATEGY_LABELS}
-        other_omissions: list[str] = []
-        for note in view.get("candidate_omissions") or []:
-            matched = False
-            for family, label in _STRATEGY_LABELS.items():
-                if str(note).startswith(f"{label} "):
-                    omissions_by_family.setdefault(family, []).append(str(note))
-                    matched = True
-                    break
-            if not matched:
-                other_omissions.append(str(note))
-        wheel_omissions = omissions_by_family.get("wheel") or []
-        for family in ("sell_put", "covered_call"):
-            family_rows = [item for item in candidates if item.get("family") == family]
-            if family not in visible_families and not omissions_by_family.get(family):
-                continue
-            lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
-            if family_rows:
-                if projection != "fixed_report":
-                    lines.append(f"{subsection_mark} 策略候选")
-                for item in family_rows:
-                    lines.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
-                    for leg in item.get("legs") or []:
-                        lines.append(_flat_field_line(leg))
-                    for detail in item.get("details") or []:
-                        lines.append(f"{_candidate_detail_label(detail)}｜{detail}")
-                    lines.extend(item.get("macro_notes") or [])
-            else:
-                lines.append(view["candidate_empty_by_family"][family])
-            for note in omissions_by_family.get(family) or []:
-                lines.append(f"展示范围｜{note}")
-        for note in other_omissions:
-            lines.append(f"补充｜{note}")
-        if not candidates and not visible_families and not view.get("wheel_batches") \
-                and not any(omissions_by_family.values()):
-            lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {candidate_heading}"])
-            lines.append(str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
-        if projection == "fixed_report" and not candidates:
-            summary = str(view.get("candidate_empty_summary") or "")
-            if summary and summary != "本轮暂无符合条件的候选。":
-                lines.extend([_VISIBLE_BLANK_LINE, summary])
+                if (
+                    include_sizing_explanations
+                    and account_sizing_notice is not None
+                    and not notice_emitted
+                    and any((row.get("metric_fields") or {}).get("sizing_gap") for row in family_rows)
+                ):
+                    body.extend([_VISIBLE_BLANK_LINE, *account_sizing_notice.splitlines()])
+                    notice_emitted = True
+                body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {_STRATEGY_LABELS[family]}"])
+                if family_rows:
+                    if projection != "fixed_report":
+                        body.append(f"{subsection_mark} 策略候选")
+                    for item in family_rows:
+                        body.extend([_VISIBLE_BLANK_LINE, f"**{_flat_title(item['title'])}**"])
+                        for leg in item.get("legs") or []:
+                            body.append(_flat_field_line(leg))
+                        for detail in item.get("details") or []:
+                            body.append(f"{_candidate_detail_label(detail)}｜{detail}")
+                        if include_sizing_explanations:
+                            note = per_candidate_sizing_notes.get(candidate_index_by_id[id(item)])
+                            if note:
+                                body.append(_flat_field_line(note))
+                        body.extend(item.get("macro_notes") or [])
+                else:
+                    body.append(view["candidate_empty_by_family"][family])
+                for note in omissions_by_family.get(family) or []:
+                    body.append(f"展示范围｜{note}")
+            for note in other_omissions:
+                body.append(f"补充｜{note}")
+            if not candidates and not visible_families and not view.get("wheel_batches") \
+                    and not any(omissions_by_family.values()):
+                body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} {candidate_heading}"])
+                body.append(str(view.get("candidate_empty_summary") or "本轮暂无符合条件的候选。"))
+            if projection == "fixed_report" and not candidates:
+                summary = str(view.get("candidate_empty_summary") or "")
+                if summary and summary != "本轮暂无符合条件的候选。":
+                    body.extend([_VISIBLE_BLANK_LINE, summary])
 
-    wheel_batches = [
-        item for item in view.get("wheel_batches") or [] if isinstance(item, Mapping)
-    ]
-    if wheel_batches:
-        lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} Wheel"])
-        section = None
-        for item in wheel_batches:
-            if item["coverage_section"] != section:
-                section = item["coverage_section"]
-                lines.extend([_VISIBLE_BLANK_LINE, f"**{section}**"])
-            lines.extend([_VISIBLE_BLANK_LINE, _flat_title(item["title"]) if item.get("compact_line") else f"**{_flat_title(item['title'])}**"])
-            for detail in item.get("details") or []:
-                lines.append(_flat_field_line(detail))
-        lines.extend(f"展示范围｜{note}" for note in wheel_omissions)
-    else:
-        lines.extend(f"展示范围｜{note}" for note in wheel_omissions)
-
-    lines.extend(f"展示范围｜{note}" for note in view.get("budget_notes") or [])
-    position_rows = [
-        item
-        for item in view.get("positions") or []
-        if isinstance(item, Mapping)
-    ]
-    positions, fact_reviews = _partition_position_views(position_rows)
-    if projection != "candidate_alert" or position_rows:
-        lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 持仓"])
-        lines.append(
-            _position_summary(
-                view,
-                visible_actionable_count=len(position_rows),
-            )
-        )
-        for section, label in (("close", "平仓"), ("roll_up", "上移"), ("roll_down", "下移")):
-            section_rows = [item for item in positions if item.get("section") == section]
-            if section_rows:
-                lines.extend([_VISIBLE_BLANK_LINE, f"**持仓 · {label}**"])
-            for item in section_rows:
-                lines.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else item.get('compact_close') or _flat_title(item['title']) + '｜' + item['status'] + item.get('macro_tag', '')}**"])
+        wheel_batches = [
+            item for item in view.get("wheel_batches") or [] if isinstance(item, Mapping)
+        ]
+        if wheel_batches:
+            body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} Wheel"])
+            section = None
+            for item in wheel_batches:
+                if item["coverage_section"] != section:
+                    section = item["coverage_section"]
+                    body.extend([_VISIBLE_BLANK_LINE, f"**{section}**"])
+                body.extend([_VISIBLE_BLANK_LINE, _flat_title(item["title"]) if item.get("compact_line") else f"**{_flat_title(item['title'])}**"])
                 for detail in item.get("details") or []:
-                    lines.append(str(detail) if item.get("is_roll") or item.get("compact_close") else f"参考｜{detail}")
-        macro_reviews = view.get("macro_fact_reviews") or []
-        if fact_reviews or macro_reviews:
-            lines.extend(
-                [
-                    _VISIBLE_BLANK_LINE,
-                    f"{section_mark} 持仓提醒（非交易建议）",
-                ]
+                    body.append(_flat_field_line(detail))
+            body.extend(f"展示范围｜{note}" for note in wheel_omissions)
+        else:
+            body.extend(f"展示范围｜{note}" for note in wheel_omissions)
+
+        body.extend(f"展示范围｜{note}" for note in view.get("budget_notes") or [])
+        position_rows = [
+            item
+            for item in view.get("positions") or []
+            if isinstance(item, Mapping)
+        ]
+        positions, fact_reviews = _partition_position_views(position_rows)
+        if projection != "candidate_alert" or position_rows:
+            body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 持仓"])
+            body.append(
+                _position_summary(
+                    view,
+                    visible_actionable_count=len(position_rows),
+                )
             )
-            for item in fact_reviews:
-                lines.extend(
+            for section, label in (("close", "平仓"), ("roll_up", "上移"), ("roll_down", "下移")):
+                section_rows = [item for item in positions if item.get("section") == section]
+                if section_rows:
+                    body.extend([_VISIBLE_BLANK_LINE, f"**持仓 · {label}**"])
+                for item in section_rows:
+                    body.extend([_VISIBLE_BLANK_LINE, f"**{_position_roll_header(item) if item.get('is_roll') else item.get('compact_close') or _flat_title(item['title']) + '｜' + item['status'] + item.get('macro_tag', '')}**"])
+                    for detail in item.get("details") or []:
+                        body.append(str(detail) if item.get("is_roll") or item.get("compact_close") else f"参考｜{detail}")
+            macro_reviews = view.get("macro_fact_reviews") or []
+            if fact_reviews or macro_reviews:
+                body.extend(
                     [
                         _VISIBLE_BLANK_LINE,
-                        f"**{_flat_title(item['title'])}｜{item['status']}**",
+                        f"{section_mark} 持仓提醒（非交易建议）",
                     ]
                 )
-                for detail in item.get("details") or []:
-                    lines.append(f"说明｜{detail}")
-            lines.extend(_macro_review_line(item) for item in macro_reviews)
+                for item in fact_reviews:
+                    body.extend(
+                        [
+                            _VISIBLE_BLANK_LINE,
+                            f"**{_flat_title(item['title'])}｜{item['status']}**",
+                        ]
+                    )
+                    for detail in item.get("details") or []:
+                        body.append(f"说明｜{detail}")
+                body.extend(_macro_review_line(item) for item in macro_reviews)
 
-    funds = [str(item) for item in view.get("funds") or [] if str(item).strip()]
-    capacity = [str(item) for item in view.get("capacity") or [] if str(item).strip()]
-    lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 资金"])
-    lines.extend(_flat_field_line(item) for item in [*funds, *capacity, *(view.get("macro_funds_notes") or [])])
+        funds = [str(item) for item in view.get("funds") or [] if str(item).strip()]
+        capacity = [str(item) for item in view.get("capacity") or [] if str(item).strip()]
+        body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 资金"])
+        body.extend(_flat_field_line(item) for item in [*funds, *capacity, *(view.get("macro_funds_notes") or [])])
 
-    reminder_key = "fixed_report_reminders" if projection == "fixed_report" else "reminders"
-    reminders = [str(item) for item in view.get(reminder_key) or [] if str(item).strip()]
-    if reminders:
-        lines.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 提醒"])
-        lines.extend(_flat_field_line(item) for item in reminders)
+        reminder_key = "fixed_report_reminders" if projection == "fixed_report" else "reminders"
+        reminders = [str(item) for item in view.get(reminder_key) or [] if str(item).strip()]
+        if reminders:
+            body.extend([_VISIBLE_BLANK_LINE, f"{section_mark} 提醒"])
+            body.extend(_flat_field_line(item) for item in reminders)
+        return body
 
-    if len("\n".join(lines).strip()) > _MAX_MESSAGE_CHARS:
+    baseline_lines = [*lines, *_build_body_lines(include_sizing_explanations=False)]
+    if len("\n".join(baseline_lines).strip()) > _MAX_MESSAGE_CHARS:
         return "\n\n".join(_render_user_view_blocks(view, projection=projection))
-    return _bounded_markdown(lines)
+    if account_sizing_notice is not None or per_candidate_sizing_notes:
+        augmented_lines = [*lines, *_build_body_lines(include_sizing_explanations=True)]
+        if len("\n".join(augmented_lines).strip()) <= _MAX_MESSAGE_CHARS:
+            return _bounded_markdown(augmented_lines)
+    return _bounded_markdown(baseline_lines)
 
 
 def _render_user_view_blocks(
@@ -1170,12 +1608,15 @@ def _render_user_view_blocks(
 
     class Blocks(list[_Block]):
         def append(self, text: str, tier: str = "status", rank: int = 0, *,
-                   identities: Iterable[str] = (), summary_family: str = "") -> None:
+                   identities: Iterable[str] = (), summary_family: str = "",
+                   sizing_gap: Mapping[str, Any] | None = None,
+                   sizing_family: str = "") -> None:
             if text.strip():
                 super().append(_Block(
                     text.strip(), tier, rank,
                     tier in {"action", "candidate", "info", "aux"},
                     identities=identities, summary_family=summary_family,
+                    sizing_gap=sizing_gap, sizing_family=sizing_family,
                 ))
 
         def extend(self, texts: Iterable[str]) -> None:
@@ -1286,8 +1727,14 @@ def _render_user_view_blocks(
                 lines.append(str(fields["vol_status"]))
             lines.extend(item.get("macro_notes") or [])
             identity = (view.get("notification_identities") or {}).get((item["symbol"], family))
-            blocks.append("\n".join(lines), "info" if item.get("selection_tier") == "C" else "candidate",
-                          -int(item.get("selection_rank", item.get("rank") or 0)), identities=(identity,))
+            blocks.append(
+                "\n".join(lines),
+                "info" if item.get("selection_tier") == "C" else "candidate",
+                -int(item.get("selection_rank", item.get("rank") or 0)),
+                identities=(identity,),
+                sizing_gap=fields.get("sizing_gap"),
+                sizing_family=family,
+            )
         for note in family_omissions:
             blocks.append(f"展示范围｜{note}", "omission", summary_family=family)
     if projection == "fixed_report" and not candidates:
@@ -1364,7 +1811,10 @@ def _render_user_view_blocks(
         if projection != "fixed_report":
             blocks.append(heading("提醒"))
         blocks.append("\n".join(f"提醒｜{item}" for item in reminders), "gap")
-    return _require_fitted_blocks(blocks) if fit else blocks
+    if not fit:
+        return blocks
+    kept = _require_fitted_blocks(blocks)
+    return _attach_optional_sizing_explanations(kept, max_chars=_MAX_MESSAGE_CHARS)
 
 
 @daily_brief_phase("render", operation="select_daily_brief_notification")
@@ -1433,6 +1883,7 @@ def select_daily_brief_notification(
     kept, _removed, hard = _fit_blocks(blocks, _MAX_MESSAGE_CHARS, fits=within_budget)
     if hard:
         raise ValueError("render_unavailable: required Daily Brief blocks exceed notification budgets")
+    kept = _attach_optional_sizing_explanations(kept, max_chars=_MAX_MESSAGE_CHARS, fits=within_budget)
     if not identities:
         identities = [str(row["identity"]) for row in brief.get("candidate_index") or []
                       if isinstance(row, Mapping) and row.get("identity")]
@@ -2505,6 +2956,13 @@ def _candidate_metric_fields(
             value = _number(values.get(key))
             sizing.append(f"{label} {_percent(value) if value is not None else '暂不可用'}")
         fields["sizing"] = sizing
+        sizing_gap = _classify_candidate_sizing_gap(
+            values,
+            is_current_basis=is_current_basis,
+            has_valid_capacity=_has_valid_raw_capacity(candidate),
+        )
+        if sizing_gap is not None:
+            fields["sizing_gap"] = sizing_gap
         vol_status = _candidate_vol_status_line(values)
         if vol_status:
             fields["vol_status"] = vol_status

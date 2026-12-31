@@ -1,0 +1,72 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.126",
+  "base": {
+    "tag": "v4.6.125",
+    "commit": "09b3c842a569be338a1b21f87245af6d64fe8162"
+  },
+  "reviewed_head": "371740193782b39d865e9e222df1904d92390647",
+  "commits": [
+    {
+      "sha": "0c1a2dc00f61238b5885c7efa1786bd4ba04e8cf",
+      "subject": "fix(trades): simplify option close batch receipt copy"
+    },
+    {
+      "sha": "fe42654cf4aa3d7ffd45f80a5d729410532ad6af",
+      "subject": "Merge pull request #1654 from liuxie066/cindy/calm-jang"
+    },
+    {
+      "sha": "fd55b227299f096c01aadee68d00ce06a8f34466",
+      "subject": "fix(acceptance): preserve verified timer activation state during drift checks (#1636)"
+    },
+    {
+      "sha": "371740193782b39d865e9e222df1904d92390647",
+      "subject": "Merge pull request #1656 from liuxie066/cindy/tender-colden"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "精简期权平仓批量回执，默认隐藏批次和个案编号，合并相同状态，逐项保留部分处理、待结算和异常等差异。单笔回执和原始记录不变（#1654）。",
+      "commits": [
+        "0c1a2dc00f61238b5885c7efa1786bd4ba04e8cf",
+        "fe42654cf4aa3d7ffd45f80a5d729410532ad6af"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复升级验收误报已暂停定时器漂移的问题。验收可沿用本次升级已核实的启停保留策略，并逐项比对升级前基线，仍会拦截新增受管定时器意外停用（#1636、#1656）。",
+      "commits": [
+        "fd55b227299f096c01aadee68d00ce06a8f34466",
+        "371740193782b39d865e9e222df1904d92390647"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "0c1a2dc00f61238b5885c7efa1786bd4ba04e8cf",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1654"
+      ]
+    },
+    {
+      "commit": "fe42654cf4aa3d7ffd45f80a5d729410532ad6af",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1654"
+      ]
+    },
+    {
+      "commit": "fd55b227299f096c01aadee68d00ce06a8f34466",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1656"
+      ]
+    },
+    {
+      "commit": "371740193782b39d865e9e222df1904d92390647",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1656"
+      ]
+    }
+  ]
+}

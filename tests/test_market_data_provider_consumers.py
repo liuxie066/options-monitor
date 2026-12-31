@@ -115,7 +115,15 @@ def test_scenario_actual_price_reads_use_provider_and_keep_freshness(
     assert observation_args["market"] == "US" and observation_args["base_dir"] == tmp_path
     assert observation_args["snapshot_batch_size"] > 0 and observation_args["snapshot_limit"].max_calls > 0
     if price is None or stale:
-        assert quotes == [] and any("quote unavailable" in warning for warning in warnings)
+        if entry == "quote_reader":
+            assert quotes == [] and any("quote unavailable" in warning for warning in warnings)
+        else:
+            # Confirmed-unheld watchlist symbol rejection is isolated from account warnings into rejected_quotes (B2).
+            assert quotes == [] and warnings == []
+            assert any(
+                r.get("code") == "NVDA" and r.get("scope") == "supplemental_unheld" and r.get("reject_reason")
+                for r in (evidence.get("rejected_quotes") or [])
+            )
         return
     quote = quotes[0]
     assert quote["source"] == "fixture_market_snapshot"
