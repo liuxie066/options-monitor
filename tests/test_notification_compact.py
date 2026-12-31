@@ -60,13 +60,8 @@ def test_fmt_date_compact_same_year() -> None:
     result = _fmt_date_compact(f"{current_year}-04-29 460")
     assert result == "@ 04-29"
 
-
-def test_fmt_date_compact_other_year() -> None:
-    from src.application.notify_symbols import _fmt_date_compact
-
     next_year = datetime.now().year + 1
-    result = _fmt_date_compact(f"{next_year}-04-29 460")
-    assert result == f"@ {next_year}-04-29"
+    assert _fmt_date_compact(f"{next_year}-04-29 460") == f"@ {next_year}-04-29"
 
 
 def test_fmt_pct_compact() -> None:
