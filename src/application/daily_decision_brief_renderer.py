@@ -2389,6 +2389,19 @@ def _wheel_assignment_group_key(row: Mapping[str, Any]) -> tuple[Any, ...] | Non
     return (identity[0].lower(), identity[1].upper(), identity[2], identity[3].upper(), price, assigned_at_ms)
 
 
+def _wheel_annualized_return(row: Mapping[str, Any], *, direction: str) -> float | None:
+    key = {
+        "call": "annualized_net_premium_return",
+        "put": "annualized_net_return_on_cash_basis",
+    }.get(direction)
+    if not key:
+        return None
+    value = _number(row.get(key))
+    if value is None:
+        return None
+    return 0.0 if value == 0 else value
+
+
 def _wheel_recommendation_group_key(row: Mapping[str, Any]) -> tuple[Any, ...] | None:
     if (_lower(row.get("direction")) != "call" or row.get("has_final_candidate") is not True
             or type(row.get("recommended_contracts")) is not int or row["recommended_contracts"] <= 0
@@ -2397,16 +2410,18 @@ def _wheel_recommendation_group_key(row: Mapping[str, Any]) -> tuple[Any, ...] |
     identity = tuple(str(row.get(field) or "").strip()
                      for field in ("account", "symbol", "broker", "currency", "expiration", "quote_observed_at_utc"))
     numbers = tuple(_decimal(row.get(field)) for field in ("strike", "sell_limit", "multiplier"))
+    annualized = _wheel_annualized_return(row, direction="call")
     if (not all(identity) or not _expiration_label(identity[4])
             or any(value is None or value <= 0 for value in numbers)
             or numbers[2] != numbers[2].to_integral_value()
+            or annualized is None
             or any(_decimal(row.get(field)) is None for field in
                    ("candidate_call_net_premium", "projected_lifecycle_net_pnl_if_called"))
             or row.get("projected_lifecycle_pnl_scope") not in
                    {"final_total_if_called", "cumulative_after_this_call"}):
         return None
     return (identity[0].lower(), identity[1].upper(), identity[2], identity[3].upper(),
-            *identity[4:], *numbers, row.get("quote_update_time"), row["projected_lifecycle_pnl_scope"],
+            *identity[4:], *numbers, annualized, row.get("quote_update_time"), row["projected_lifecycle_pnl_scope"],
             tuple(_candidate_required_data_details(row)))
 
 
@@ -2528,6 +2543,7 @@ def _group_wheel_batches(
             grouped["granted_contracts"] = grouped["recommended_contracts"]
             for field in ("candidate_call_net_premium", "projected_lifecycle_net_pnl_if_called"):
                 grouped[field] = sum((_decimal(row[field]) for row in members), Decimal(0))
+            grouped["annualized_net_premium_return"] = key[9]
         elif not summaries:
             grouped["display_assignment_price"] = key[4]
         grouped["display_branch_ids"] = branch_ids
@@ -2652,7 +2668,9 @@ def _wheel_batch_views(
                 )
             )
             if premium is not None:
-                details.append(f"本轮预计净权利金：{_money(premium, market=market)}")
+                annualized = _wheel_annualized_return(row, direction=direction)
+                suffix = f"（折算年化 {_percent(annualized)}）" if annualized is not None else ""
+                details.append(f"本轮预计净权利金：{_money(premium, market=market)}{suffix}")
             lifecycle_pnl = _number(
                 row.get("projected_lifecycle_net_pnl_if_called")
             )

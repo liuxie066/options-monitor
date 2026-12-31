@@ -508,6 +508,7 @@ def _same_wheel_call_recommendations() -> dict:
             "expiration": "2027-02-19", "strike": 110, "multiplier": 100,
             "sell_limit": 3.2, "quote_observed_at_utc": "2026-11-24T15:02:15.188698+00:00",
             "candidate_call_net_premium": 317.18,
+            "annualized_net_premium_return": 0.184,
             "projected_lifecycle_net_pnl_if_called": 1747.12 + index,
             "projected_lifecycle_pnl_scope": "final_total_if_called",
         })
@@ -529,8 +530,9 @@ def test_same_wheel_call_recommendations_share_one_item(render) -> None:
     assert "FUTU｜未覆盖 300 股" in message
     assert "建议｜卖出 3 张 02-19 $110 Call" in message
     assert "建议限价｜USD 3.2" in message
-    assert "本轮预计净权利金｜$951.54" in message
+    assert "本轮预计净权利金｜$951.54（折算年化 18.4%）" in message
     assert "最终全部叫走后预计总收益｜$5,244.36" in message
+    assert "最终全部叫走后预计总收益｜$5,244.36（" not in message
     assert "未展开" not in message
     assert brief == original
 
@@ -541,6 +543,10 @@ def test_same_wheel_call_recommendations_share_one_item(render) -> None:
     ("quote_observed_at_utc", "2026-11-24T15:03:15+00:00"), ("quote_update_time", "different"),
     ("projected_lifecycle_pnl_scope", "cumulative_after_this_call"),
     ("reason_codes", ["partial_data"]), ("candidate_call_net_premium", None),
+    ("annualized_net_premium_return", 0.195),
+    ("annualized_net_premium_return", None),
+    ("annualized_net_premium_return", float("nan")),
+    ("annualized_net_premium_return", True),
     ("projected_lifecycle_net_pnl_if_called", None), ("position_lot_id", "stock-0"),
 ])
 def test_wheel_recommendation_group_preserves_distinctions(field, value) -> None:
@@ -626,7 +632,7 @@ def test_wheel_recommendation_alert_groups_only_selected_branches() -> None:
         assert message.count("FUTU｜未覆盖") == 1
         assert "FUTU｜未覆盖 200 股" in message
         assert "建议｜卖出 2 张" in message
-        assert "本轮预计净权利金｜$634.36" in message
+        assert "本轮预计净权利金｜$634.36（折算年化 18.4%）" in message
         assert "最终全部叫走后预计总收益｜$3,495.24" in message
 
 
@@ -3552,3 +3558,236 @@ def test_csp_loss_legacy_and_other_families_and_hkd():
     row["metrics"].update(currency="HKD", max_loss_per_contract=49873.25)
     for render in (render_full_brief, render_fixed_report_card_markdown):
         assert "最大亏损 HK$49,873.25/张（占组合暂不可用）" in render(brief)
+
+
+@pytest.mark.parametrize(
+    "market,direction,premium,annualized,expected_line",
+    [
+        ("HK", "call", 5301.0, 0.184, "本轮预计净权利金｜HK$5,301.00（折算年化 18.4%）"),
+        ("HK", "put", 5301.0, 0.225, "本轮预计净权利金｜HK$5,301.00（折算年化 22.5%）"),
+        ("US", "call", 185.0, 0.1526, "本轮预计净权利金｜$185.00（折算年化 15.3%）"),
+        ("US", "put", 185.0, 0.204, "本轮预计净权利金｜$185.00（折算年化 20.4%）"),
+        ("HK", "call", 0.0, 0.0, "本轮预计净权利金｜HK$0.00（折算年化 0.0%）"),
+        ("US", "put", 0.0, -0.0, "本轮预计净权利金｜$0.00（折算年化 0.0%）"),
+        ("HK", "call", -50.0, -0.052, "本轮预计净权利金｜-HK$50.00（折算年化 -5.2%）"),
+        ("US", "put", -12.5, -0.052, "本轮预计净权利金｜-$12.50（折算年化 -5.2%）"),
+    ],
+)
+def test_wheel_premium_annualized_renders_consistently_across_channels(
+    market: str,
+    direction: str,
+    premium: float,
+    annualized: float,
+    expected_line: str,
+) -> None:
+    from src.application.channels.feishu_notification_renderer import (
+        feishu_notification_visible_markdown,
+        render_feishu_notification_card,
+    )
+    from src.application.daily_decision_brief_renderer import select_daily_brief_notification
+
+    brief = _brief()
+    brief["market"] = market
+    brief["candidates"] = {}
+    brief["positions"] = []
+    symbol = "0700.HK" if market == "HK" else "NVDA"
+    currency = "HKD" if market == "HK" else "USD"
+    branch_id = f"wheel-{direction}-1"
+    row: dict[str, object] = {
+        "account": "lx",
+        "wheel_branch_id": branch_id,
+        "position_lot_id": "lot-1" if direction == "call" else "",
+        "direction": direction,
+        "symbol": symbol,
+        "currency": currency,
+        "status": "ready",
+        "recommended_contracts": 1,
+        "sell_limit": 5.3,
+        "quote_observed_at_utc": "2026-07-31T14:00:00Z",
+        "expiration": "2026-08-21",
+        "strike": 100,
+    }
+    if direction == "call":
+        row.update(
+            shares_remaining=100,
+            candidate_call_net_premium=premium,
+            annualized_net_premium_return=annualized,
+            projected_lifecycle_net_pnl_if_called=1320.0,
+            projected_lifecycle_pnl_scope="cumulative_after_this_call",
+        )
+    else:
+        row.update(
+            remaining_contracts=1,
+            principal_anchor=10_500.0,
+            candidate_put_net_premium=premium,
+            annualized_net_return_on_cash_basis=annualized,
+            replenishment_cash_remainder=684.0,
+        )
+    brief["wheel_batches"] = [row]
+    identity = build_daily_brief_candidate_identity(
+        account="lx", market=market, symbol=symbol, strategy_family="wheel", wheel_branch_id=branch_id,
+    )
+    brief["candidate_index"] = [{
+        "identity": identity, "symbol": symbol, "strategy_family": "wheel",
+        "representative": row, "contract_count": 1,
+    }]
+
+    for render in (
+        render_fixed_report,
+        render_fixed_report_card_markdown,
+        render_fixed_report_text,
+        render_query_brief,
+        render_full_brief,
+    ):
+        output = render(brief, context=_scheduled_context())
+        assert expected_line in output
+        # §5.3: lifecycle / cumulative P&L and replenishment remainder must not be annualized.
+        if direction == "call":
+            assert f"本轮行权后预计累计净收益｜{'HK$' if market == 'HK' else '$'}1,320.00" in output
+            assert "本轮行权后预计累计净收益｜" + ("HK$" if market == "HK" else "$") + "1,320.00（" not in output
+        else:
+            assert f"预计补仓后剩余现金｜{'HK$' if market == 'HK' else '$'}684.00" in output
+            assert "预计补仓后剩余现金｜" + ("HK$" if market == "HK" else "$") + "684.00（" not in output
+
+    for render in (
+        render_candidate_alert,
+        render_candidate_alert_card_markdown,
+        render_candidate_alert_text,
+    ):
+        assert expected_line in render(brief, [identity], context=_scheduled_context())
+
+    selection = select_daily_brief_notification(
+        brief, delivery_kind="fixed_report", context=_scheduled_context(),
+    )
+    assert expected_line in selection["text"]  # WeChat plain text path
+    card_envelope = render_feishu_notification_card(
+        markdown="\n\n".join(selection["markdown_blocks"]),
+        markdown_blocks=selection["markdown_blocks"],
+        fallback_text=selection["text"],
+        fallback_open_id="ou_test_receiver",
+        preserve_blocks=True,
+    )
+    visible = feishu_notification_visible_markdown(card_envelope)
+    assert visible
+    assert all(expected_line in body for body in visible)
+    assert expected_line in card_envelope["fallback"]["markdown"]
+
+
+@pytest.mark.parametrize("bad_annualized", [None, float("nan"), float("inf"), float("-inf"), "bad", True, False])
+@pytest.mark.parametrize("direction", ["call", "put"])
+def test_wheel_premium_omits_annualized_when_missing_or_invalid_and_never_fabricates_zero(
+    direction: str,
+    bad_annualized: object,
+) -> None:
+    brief = _brief()
+    brief["market"] = "HK"
+    brief["candidates"] = {}
+    brief["positions"] = []
+    field = "annualized_net_premium_return" if direction == "call" else "annualized_net_return_on_cash_basis"
+    other_field = "annualized_net_return_on_cash_basis" if direction == "call" else "annualized_net_premium_return"
+    row: dict[str, object] = {
+        "account": "lx",
+        "wheel_branch_id": f"wheel-{direction}-bad",
+        "direction": direction,
+        "symbol": "0700.HK",
+        "currency": "HKD",
+        "status": "ready",
+        "recommended_contracts": 1,
+        "sell_limit": 5.3,
+        "quote_observed_at_utc": "2026-07-31T14:00:00Z",
+        "expiration": "2026-08-21",
+        "strike": 100,
+        "candidate_call_net_premium" if direction == "call" else "candidate_put_net_premium": 5301.0,
+        other_field: 0.33,  # Opposite-direction field must be ignored.
+    }
+    if bad_annualized is not None:
+        row[field] = bad_annualized
+    brief["wheel_batches"] = [row]
+
+    for render in (render_fixed_report, render_fixed_report_card_markdown, render_fixed_report_text, render_query_brief):
+        output = render(brief, context=_scheduled_context())
+        assert "本轮预计净权利金｜HK$5,301.00" in output
+        assert "折算年化" not in output
+        assert "0.0%" not in output
+
+
+@pytest.mark.parametrize("direction", ["call", "put"])
+def test_wheel_omits_premium_and_annualized_when_premium_missing(direction: str) -> None:
+    brief = _brief()
+    brief["market"] = "HK"
+    brief["candidates"] = {}
+    brief["positions"] = []
+    brief["wheel_batches"] = [{
+        "account": "lx",
+        "wheel_branch_id": f"wheel-{direction}-no-premium",
+        "direction": direction,
+        "symbol": "0700.HK",
+        "currency": "HKD",
+        "status": "ready",
+        "recommended_contracts": 1,
+        "sell_limit": 5.3,
+        "quote_observed_at_utc": "2026-07-31T14:00:00Z",
+        "expiration": "2026-08-21",
+        "strike": 100,
+        "candidate_call_net_premium" if direction == "call" else "candidate_put_net_premium": None,
+        "annualized_net_premium_return" if direction == "call" else "annualized_net_return_on_cash_basis": 0.184,
+    }]
+
+    for render in (render_fixed_report, render_fixed_report_card_markdown, render_fixed_report_text, render_query_brief):
+        output = render(brief, context=_scheduled_context())
+        assert "本轮预计净权利金" not in output
+        assert "折算年化" not in output
+
+
+@pytest.mark.parametrize(
+    "first_ann,second_ann,expect_merged",
+    [
+        (0.184, 0.184, True),
+        (0.184, "0.1840", True),
+        (0.0, -0.0, True),
+        (-0.052, -0.052, True),
+        (0.184, 0.250, False),
+        (0.18401, 0.18402, False),  # Same rounded display text, distinct exact values -> fail closed.
+        (0.184, None, False),
+        (None, 0.184, False),
+        (None, None, False),
+        (float("nan"), float("nan"), False),
+        ("1e500", "1e500", False),
+    ],
+)
+def test_wheel_recommendation_group_annualized_fail_closed_no_blind_copy(
+    first_ann: object,
+    second_ann: object,
+    expect_merged: bool,
+) -> None:
+    from src.application.daily_decision_brief_renderer import _group_wheel_batches
+
+    brief = _same_wheel_call_recommendations()
+    brief["wheel_batches"] = brief["wheel_batches"][:2]
+    brief["candidates"] = {}
+    brief["wheel_batches"][0]["annualized_net_premium_return"] = first_ann
+    brief["wheel_batches"][1]["annualized_net_premium_return"] = second_ann
+
+    grouped_rows = _group_wheel_batches([dict(row) for row in brief["wheel_batches"]], recommendations=True)
+    view = build_daily_brief_user_view(
+        brief, delivery_kind="fixed_report", limits={"max_items_per_account": 0}, context=_scheduled_context(),
+    )
+    output = render_fixed_report(brief, context=_scheduled_context())
+    if expect_merged:
+        assert len(grouped_rows) == 1
+        assert type(grouped_rows[0]["annualized_net_premium_return"]) is float
+        assert len(view["wheel_batches"]) == 1
+        assert "本轮预计净权利金｜$634.36（折算年化 " in output
+    else:
+        assert len(grouped_rows) == 2
+        assert len(view["wheel_batches"]) == 2
+        assert "本轮预计净权利金｜$634.36" not in output
+        if first_ann == 0.184 and second_ann == 0.250:
+            assert "本轮预计净权利金｜$317.18（折算年化 18.4%）" in output
+            assert "本轮预计净权利金｜$317.18（折算年化 25.0%）" in output
+        elif first_ann is None and second_ann is None:
+            assert output.count("本轮预计净权利金｜$317.18") == 2
+            assert "折算年化" not in output
+        elif first_ann == 0.184 and second_ann is None:
+            assert output.count("折算年化 18.4%") == 1
+            assert "本轮预计净权利金｜$317.18\n" in output or output.endswith("本轮预计净权利金｜$317.18")
