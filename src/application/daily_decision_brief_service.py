@@ -1085,6 +1085,16 @@ def _load_wheel_snapshot_family(
             "candidate_put_net_premium": (final or {}).get(
                 "candidate_put_net_premium"
             ),
+            "annualized_net_premium_return": (
+                _number(final.get("annualized_net_premium_return"))
+                if final is not None and direction == "call"
+                else None
+            ),
+            "annualized_net_return_on_cash_basis": (
+                _number(final.get("annualized_net_return_on_cash_basis"))
+                if final is not None and direction == "put"
+                else None
+            ),
             "replenishment_cash_remainder": (final or {}).get(
                 "replenishment_cash_remainder"
             ),

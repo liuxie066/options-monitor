@@ -3458,3 +3458,135 @@ def test_brief_rechecks_ledger_failure_keeps_cash_only(tmp_path, monkeypatch, fa
     assert funds["cash_secured_pending_by_symbol_by_ccy"] == {}
     expected_reason = "cash_position_snapshot_mismatch" if failure == "mismatch" else "option_cash_secured_unavailable"
     assert funds["reason"] == expected_reason
+
+
+@pytest.mark.parametrize(
+    "direction,field,other_field,raw_value,expected",
+    [
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", 0.184, 0.184),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", 0.0, 0.0),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", -0.052, -0.052),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", "0.215", 0.215),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", None, None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", True, None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", False, None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", "bad", None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", float("nan"), None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", float("inf"), None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", float("-inf"), None),
+        ("call", "annualized_net_premium_return", "annualized_net_return_on_cash_basis", "inf", None),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", 0.225, 0.225),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", 0.0, 0.0),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", -0.031, -0.031),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", None, None),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", True, None),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", "nan", None),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", float("nan"), None),
+        ("put", "annualized_net_return_on_cash_basis", "annualized_net_premium_return", float("inf"), None),
+    ],
+)
+def test_load_wheel_snapshot_forwards_direction_annualized_return_fail_closed(
+    monkeypatch,
+    direction: str,
+    field: str,
+    other_field: str,
+    raw_value: Any,
+    expected: float | None,
+) -> None:
+    from src.application import daily_decision_brief_service as service
+
+    monkeypatch.setattr(
+        service,
+        "validate_wheel_candidate_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+    final_candidate: dict[str, Any] = {
+        "candidate_id": f"{direction}-1",
+        "sell_limit": 5.3,
+        "quote_observed_at_utc": "2026-07-31T14:00:00Z",
+        "expiration": "2026-08-21",
+        "strike": 100,
+        "currency": "HKD",
+        other_field: 0.99,  # Opposite-direction field must never leak across directions.
+    }
+    if raw_value is not None:
+        final_candidate[field] = raw_value
+    if direction == "call":
+        final_candidate["candidate_call_net_premium"] = 5301.0
+    else:
+        final_candidate["candidate_put_net_premium"] = 5301.0
+
+    batches, candidates, available = service._load_wheel_snapshot_family(
+        run_id="run-1",
+        account="lx",
+        market="HK",
+        source_artifacts=[],
+        data_gaps=[],
+        snapshot={
+            "schema_version": "wheel_candidate_snapshot.v3",
+            "market": "HK",
+            "snapshot_hash": "a" * 64,
+            "content_sha256": "b" * 64,
+            "batches": [
+                {
+                    "wheel_branch_id": f"{direction}-branch-1",
+                    "stock_lot_id": "lot-1" if direction == "call" else None,
+                    "direction": direction,
+                    "symbol": "0700.HK",
+                    "shares_remaining": 1000 if direction == "call" else None,
+                    "remaining_contracts": 10 if direction == "put" else 0,
+                    "currency": "HKD",
+                    "phase": "ready",
+                    "granted_contracts": 10,
+                    "final_candidate": final_candidate,
+                }
+            ],
+        },
+    )
+
+    assert available is True
+    assert len(batches) == 1
+    assert len(candidates) == 1
+    assert batches[0][field] == expected
+    assert batches[0][other_field] is None
+
+
+def test_load_wheel_snapshot_without_final_candidate_sets_annualized_none(monkeypatch) -> None:
+    from src.application import daily_decision_brief_service as service
+
+    monkeypatch.setattr(
+        service,
+        "validate_wheel_candidate_snapshot",
+        lambda *_args, **_kwargs: None,
+    )
+    batches, candidates, available = service._load_wheel_snapshot_family(
+        run_id="run-1",
+        account="lx",
+        market="US",
+        source_artifacts=[],
+        data_gaps=[],
+        snapshot={
+            "schema_version": "wheel_candidate_snapshot.v3",
+            "market": "US",
+            "snapshot_hash": "a" * 64,
+            "content_sha256": "b" * 64,
+            "batches": [
+                {
+                    "wheel_branch_id": "call-branch-none",
+                    "stock_lot_id": "lot-none",
+                    "direction": "call",
+                    "symbol": "NVDA",
+                    "shares_remaining": 100,
+                    "currency": "USD",
+                    "phase": "ready",
+                    "granted_contracts": 0,
+                    "final_candidate": None,
+                }
+            ],
+        },
+    )
+
+    assert available is True
+    assert candidates == []
+    assert batches[0]["annualized_net_premium_return"] is None
+    assert batches[0]["annualized_net_return_on_cash_basis"] is None

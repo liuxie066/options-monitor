@@ -374,3 +374,73 @@ def test_default_brief_scope_keeps_existing_runtime_only_layout(tmp_path):
     assert len(data["sections"]) == 1
     assert data["sections"][0]["query"]["market"] == "HK"
     assert data["reason"] == "not_found"
+
+
+def test_read_view_and_paged_query_render_wheel_annualized_return(monkeypatch, tmp_path: Path) -> None:
+    import src.application.agent_tools.daily_brief as mod
+    from src.application.daily_decision_brief_repository import persist_daily_decision_brief_success
+
+    hk_brief = {
+        **_brief(valid_until="2026-07-20T20:00:00+00:00"),
+        "market": "HK",
+        "wheel_batches": [
+            {
+                "account": "lx",
+                "wheel_branch_id": "hk-call-1",
+                "position_lot_id": "lot-hk-1",
+                "direction": "call",
+                "symbol": "0700.HK",
+                "shares_remaining": 1000,
+                "currency": "HKD",
+                "status": "ready",
+                "recommended_contracts": 10,
+                "sell_limit": 5.3,
+                "quote_observed_at_utc": "2026-07-19T06:00:00+00:00",
+                "expiration": "2026-08-21",
+                "strike": 420,
+                "candidate_call_net_premium": 5301.0,
+                "annualized_net_premium_return": 0.184,
+                "projected_lifecycle_net_pnl_if_called": 12000.0,
+                "projected_lifecycle_pnl_scope": "final_total_if_called",
+            },
+            {
+                "account": "lx",
+                "wheel_branch_id": "hk-put-missing",
+                "direction": "put",
+                "symbol": "3690.HK",
+                "remaining_contracts": 2,
+                "principal_anchor": 80_000.0,
+                "currency": "HKD",
+                "status": "ready",
+                "recommended_contracts": 2,
+                "sell_limit": 2.5,
+                "quote_observed_at_utc": "2026-07-19T06:00:00+00:00",
+                "expiration": "2026-08-21",
+                "strike": 80,
+                "candidate_put_net_premium": 2450.0,
+                "annualized_net_return_on_cash_basis": None,
+            },
+        ],
+    }
+    persist_daily_decision_brief_success(base=tmp_path, brief=hk_brief)
+    monkeypatch.setattr(mod, "repo_base", lambda: tmp_path)
+    monkeypatch.delenv("OM_RUNTIME_ROOT", raising=False)
+    monkeypatch.delenv("OM_ENV_FILE", raising=False)
+
+    view = mod.read_daily_brief_view(
+        base=tmp_path, account="lx", market="HK", now_utc=_AFTER_PLANNING_WINDOW,
+    )
+    assert view["available"] is True
+    assert view["brief"]["wheel_batches"][0]["annualized_net_premium_return"] == 0.184
+    assert view["brief"]["wheel_batches"][1]["annualized_net_return_on_cash_basis"] is None
+    assert "本轮预计净权利金｜HK$5,301.00（折算年化 18.4%）" in view["rendered_markdown"]
+    assert "最终全部叫走后预计总收益｜HK$12,000.00" in view["rendered_markdown"]
+    assert "最终全部叫走后预计总收益｜HK$12,000.00（" not in view["rendered_markdown"]
+    assert "本轮预计净权利金｜HK$2,450.00" in view["rendered_markdown"]
+    assert "本轮预计净权利金｜HK$2,450.00（" not in view["rendered_markdown"]
+
+    paged_md, _warnings, _meta = mod.query_daily_brief_tool_view(
+        {"account": "lx", "market": "HK", "section": "rendered_markdown"}
+    )
+    assert "本轮预计净权利金｜HK$5,301.00（折算年化 18.4%）" in paged_md["text"]
+    assert "本轮预计净权利金｜HK$2,450.00（" not in paged_md["text"]
