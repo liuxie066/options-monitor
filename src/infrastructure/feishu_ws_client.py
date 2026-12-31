@@ -7,7 +7,7 @@ from src.application.channels.plugins import channel_plugin_installed, load_chan
 
 
 FeishuWsEventCallback = Callable[[dict[str, Any]], None]
-LOG = logging.getLogger("om_feishu_channel.ws_client")
+LOG = logging.getLogger("src.application.plugins.feishu.ws_client")
 
 
 def is_feishu_ws_sdk_available() -> bool:

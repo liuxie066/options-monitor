@@ -14,25 +14,25 @@ import sys
 import sysconfig
 import tempfile
 import time
-import tomllib
 from contextlib import ExitStack
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
-from src.application import plugin_distribution, runtime_bundle
+from src.application import runtime_bundle
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.file_locks import single_instance_lock
+from src.application.optional_sdk_selection import (
+    OptionalSdkSelectionError,
+    bot_snapshot_counter_evidence as _bot_snapshot_counter_evidence,
+    resolve_optional_sdk_selection,
+)
 from src.application.plugin_runtime import (
+    OFFICIAL_BUILTIN_PLUGIN_IDS,
     PLUGINS,
-    external_plugin_ids,
-    is_builtin_plugin,
+    classify_release_generation,
     parse_release_plugin_catalog,
-    plugin_store,
-    read_managed_plugin,
-    read_source_plugin,
     release_plugin_catalog,
-    source_plugin_store,
 )
 
 from src.application.release_target import compare_versions, parse_version, resolve_upgrade_target
@@ -52,8 +52,6 @@ from src.infrastructure.io_utils import parse_last_json_obj
 from src.infrastructure.opend_watchdog import (
     is_non_retryable_opend_watchdog_payload,
 )
-
-PROVIDER_PLUGINS = ("market-opend", "broker-futu", "broker-longbridge")
 
 _CHILD_ENV_PASSTHROUGH_NAMES = {
     "ANTHROPIC_API_KEY",
@@ -2151,149 +2149,221 @@ def _command_error(result: dict[str, Any]) -> str:
     return f"{command}: {detail}" if command else detail
 
 
-def _selected_source_plugins(
-    *, include_pm: bool = False, include_position_advice: bool = False,
-    include_feishu: bool = False, include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
-) -> tuple[str, ...]:
-    return tuple(key for key, selected in (
-        ("pm", include_pm), ("position-advice", include_position_advice),
-        ("feishu", include_feishu), ("wechat", include_wechat),
-        *((key, True) for key in provider_plugins),
-    ) if selected)
-
-
-def _plugin_dependencies(*, target_dir: Path, **selection: Any) -> list[str]:
-    dependencies = []
-    for plugin_id in _selected_source_plugins(**selection):
-        project = tomllib.loads((target_dir / "plugins" / PLUGINS[plugin_id]["source"] / "pyproject.toml").read_text())
-        metadata = project.get("project", {})
-        if "dependencies" in metadata.get("dynamic", []):
-            raise RuntimeError(f"{plugin_id}: source-dependent dynamic dependencies cannot use a specification-only venv cache")
-        dependencies.extend(metadata.get("dependencies", []))
-    return sorted(set(dependencies))
-
-
 def _offline_pip(python: Path) -> list[str]:
     return [str(python), "-m", "pip", "--isolated", "--disable-pip-version-check"]
 
 
-def _install_source_plugin_wheel(
-    *, python: Path, source: str, staged: Path, target_dir: Path, env: dict[str, str],
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
+def _legacy_plugin_store_path(release_dir: Path) -> Path:
+    root = Path(release_dir).resolve()
+    identity = hashlib.sha256(str(root).encode("utf-8")).hexdigest()[:24]
+    return root.parent / ".om-plugins" / identity
+
+
+def _legacy_source_plugin_store_path(release_dir: Path) -> Path:
+    return Path(release_dir).resolve() / ".om-source-plugins"
+
+
+def _release_catalog_schema(release_dir: Path) -> int | None:
+    path = Path(release_dir) / "src/application/plugin_runtime.py"
+    if not path.is_file():
+        return None
+    try:
+        schema_version, _catalog = parse_release_plugin_catalog(path)
+    except (OSError, UnicodeError, SyntaxError, ValueError, TypeError):
+        return None
+    return schema_version
+
+
+def _validate_upgrade_target_dir(
+    *,
+    target_dir: Path,
+    releases_root: Path,
+    expected_version: str,
+    previous_dir: Path,
+    require_exists: bool = False,
 ) -> None:
-    wheel_dir = staged.parent / "wheels"
-    wheel_dir.mkdir()
-    _run_required(
-        [str(python), "-m", "pip", "--disable-pip-version-check",
-         "wheel", "--no-deps", "--wheel-dir", str(wheel_dir), source],
-        cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=600, env=env,
-    )
-    wheels = list(wheel_dir.glob("*.whl"))
-    if len(wheels) != 1:
-        raise RuntimeError(f"{source}: expected one prepared wheel, found {len(wheels)}")
-    _run_required(
-        [*_offline_pip(python), "install", "--no-index", "--no-deps", "--no-compile", "--upgrade",
-         "--target", str(staged / "site"), str(wheels[0])],
-        cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=600,
-        env={**env, "PIP_CONFIG_FILE": os.devnull},
-    )
+    """Validate unresolved upgrade target directory BEFORE any read/cleanup/runtime mutation."""
+    if target_dir.is_symlink():
+        raise ServiceTransitionError(
+            f"refusing symlinked upgrade target directory: {target_dir}",
+            status="invalid_target_release",
+            remediation=["Remove the symlinked target directory under releases and re-run om update apply."],
+        )
+    resolved_releases = releases_root.resolve()
+    if target_dir.parent.resolve() != resolved_releases:
+        raise ServiceTransitionError(
+            f"upgrade target directory escapes releases_root: {target_dir}",
+            status="invalid_target_release",
+        )
+    if not target_dir.exists():
+        if require_exists:
+            raise ServiceTransitionError(
+                f"upgrade target directory is missing: {target_dir}",
+                status="invalid_target_release",
+            )
+        return
+    if not target_dir.is_dir():
+        raise ServiceTransitionError(
+            f"upgrade target path is not a directory: {target_dir}",
+            status="invalid_target_release",
+        )
+    resolved_target = target_dir.resolve()
+    if resolved_target.parent != resolved_releases:
+        raise ServiceTransitionError(
+            f"upgrade target directory resolves outside releases_root: {target_dir} -> {resolved_target}",
+            status="invalid_target_release",
+        )
+    if resolved_target == previous_dir.resolve():
+        raise ServiceTransitionError(
+            f"upgrade target directory resolves to current release: {target_dir}",
+            status="invalid_target_release",
+        )
+    version_file = target_dir / "VERSION"
+    if version_file.is_symlink() or not version_file.is_file():
+        raise ServiceTransitionError(
+            f"upgrade target directory missing valid VERSION file: {version_file}",
+            status="invalid_target_release",
+        )
+    try:
+        raw_lines = version_file.read_text(encoding="utf-8").splitlines()
+    except (OSError, UnicodeError) as exc:
+        raise ServiceTransitionError(
+            f"cannot read upgrade target VERSION file ({version_file}): {exc}",
+            status="invalid_target_release",
+        ) from exc
+    observed_version = _version_text(raw_lines[0]) if raw_lines else ""
+    expected_norm = _version_text(expected_version)
+    if not observed_version or observed_version != expected_norm:
+        raise ServiceTransitionError(
+            f"upgrade target VERSION mismatch in {target_dir}: expected={expected_norm}; observed={observed_version or 'missing'}",
+            status="invalid_target_release",
+        )
 
 
-def _source_plugin_fingerprint(package: Path) -> str:
-    digest = hashlib.sha256()
-    for path in sorted(package.rglob("*")):
-        relative = path.relative_to(package)
-        if (not path.is_file() or any(part in {"build", "dist", "__pycache__", ".git"}
-                or part.endswith(".egg-info") for part in relative.parts) or path.suffix == ".pyc"):
-            continue
-        digest.update(relative.as_posix().encode() + b"\0" + path.read_bytes() + b"\0")
-    return digest.hexdigest()
+def _validate_v3_upgrade_target_generation(target_dir: Path) -> None:
+    """Require a materialized upgrade target to declare a complete schema-3 all-builtin catalog."""
+    try:
+        generation, _schema, _catalog = classify_release_generation(target_dir)
+    except (OSError, UnicodeError, SyntaxError, ValueError, TypeError) as exc:
+        raise ServiceTransitionError(
+            f"upgrade target {target_dir} has an unsupported or corrupt plugin catalog: {exc}",
+            status="unsupported_target_release",
+            remediation=["Ensure the upgrade target is a valid schema-3 all-builtin OM release."],
+        ) from exc
+    if generation != "v3_builtin":
+        raise ServiceTransitionError(
+            f"v3 upgrade controller refuses non-v3 upgrade target {target_dir} (detected generation={generation}); "
+            "use om update rollback to switch to a retained historical release",
+            status="unsupported_target_release",
+            remediation=[
+                "Upgrade only to a valid schema-3 all-builtin release, or use om update rollback for retained pre-v3 releases."
+            ],
+        )
 
 
-def _prepare_source_plugins(
-    *, target_dir: Path, previous_dir: Path | None, selected: tuple[str, ...],
-    venv_python: Path, installer: str, env: dict[str, str],
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
+def _resolve_upgrade_optional_sdks(
+    *,
+    runtime_root: Path,
+    previous_dir: Path | None = None,
+    profile: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    effective_profile = profile if isinstance(profile, dict) else _load_service_profile(runtime_root)
+    try:
+        return resolve_optional_sdk_selection(
+            runtime_root=runtime_root,
+            profile=effective_profile or None,
+            previous_dir=previous_dir,
+        )
+    except OptionalSdkSelectionError as exc:
+        raise ServiceTransitionError(
+            f"cannot resolve optional SDK selection from effective configuration: {exc}",
+            status="optional_sdk_selection_blocked",
+            remediation=[
+                "Inspect service.profile.json, config.yaml, and runtime JSON configs under runtime_root; "
+                "fix unreadable or conflicting files before retrying."
+            ],
+        ) from exc
+
+
+def _cleanup_target_legacy_plugin_stores(
+    *,
+    target_dir: Path,
+    releases_root: Path | None = None,
+    previous_dir: Path | None = None,
+    expected_version: str | None = None,
+    operations: list[dict[str, Any]],
 ) -> list[dict[str, Any]]:
-    results = []
-    store = source_plugin_store(target_dir)
-    target_external = external_plugin_ids(repo_root=target_dir) or tuple(PLUGINS)
-    for plugin_id in target_external:
-        obsolete = store / plugin_id
-        if plugin_id not in selected and obsolete.exists():
-            # Preserve previous staged files while removing this release's selection.
-            obsolete.rename(store / f".disabled-{plugin_id}-{time.time_ns()}")
-    if not selected:
-        return results
-    store.mkdir(parents=True, exist_ok=True)
-    target_catalog = release_plugin_catalog(target_dir) or PLUGINS
-    for plugin_id in selected:
-        item = target_catalog.get(plugin_id) or PLUGINS[plugin_id]
-        package = target_dir / "plugins" / item["source"]
-        fingerprint = _source_plugin_fingerprint(package)
-        version = tomllib.loads((package / "pyproject.toml").read_text())["project"]["version"]
-        destination = store / plugin_id
-        reusable = None
-        for release in (target_dir, previous_dir):
-            if release is None:
-                continue
-            try:
-                receipt = read_source_plugin(release, plugin_id)
-            except (OSError, ValueError, KeyError):
-                continue
-            if receipt and receipt["source_sha256"] == fingerprint and receipt["version"] == version:
-                reusable = source_plugin_store(release) / plugin_id
-                break
-        result = {"operation": "prepare_source_plugin", "plugin": plugin_id,
-                  "version": version, "source_sha256": fingerprint, "directory": str(destination)}
-        if reusable == destination:
-            result.update(status="unchanged", installed=False, ok=True)
-        else:
-            with tempfile.TemporaryDirectory(prefix=f".{plugin_id}-", dir=store) as temporary:
-                staged = Path(temporary) / "package"
-                if reusable is not None:
-                    shutil.copytree(reusable, staged)
-                    result.update(status="reused", installed=False, reused_from=str(reusable))
-                else:
-                    staged.mkdir()
-                    source = "./plugins/" + item["source"]
-                    if installer == "uv":
-                        command = ["uv", "pip", "install", "-p", str(venv_python), "--no-deps",
-                                   "--target", str(staged / "site"), source]
-                        try:
-                            _run_required(command, cwd=target_dir, run_cmd=run_cmd, operations=operations,
-                                          timeout=600, env=env)
-                        except RuntimeError:
-                            if _upgrade_installer_mode() != "auto":
-                                raise
-                            # uv-created environments need not contain pip.
-                            _run_required([str(venv_python), "-m", "ensurepip", "--upgrade"],
-                                          cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=300, env=env)
-                            result["fallback"] = "pip"
-                    if installer == "pip" or result.get("fallback") == "pip":
-                        _install_source_plugin_wheel(
-                            python=venv_python, source=source, staged=staged, target_dir=target_dir,
-                            env=env, run_cmd=run_cmd, operations=operations,
-                        )
-                    files = {p.relative_to(staged / "site").as_posix(): hashlib.sha256(p.read_bytes()).hexdigest()
-                             for p in (staged / "site").rglob("*") if p.is_file()}
-                    _write_json_atomic_file(staged / "receipt.json", {
-                        "schema_version": 1, "plugin_id": plugin_id, "distribution": item["distribution"],
-                        "version": version, "source_sha256": fingerprint, "files": files,
-                    })
-                    result.update(status="installed", installed=True)
-                if destination.exists():
-                    shutil.rmtree(destination)
-                staged.replace(destination)
-            try:
-                read_source_plugin(target_dir, plugin_id)
-            except (OSError, ValueError, KeyError) as exc:
-                raise RuntimeError(f"{plugin_id}: installed source plugin validation failed: {exc}") from exc
-            result["ok"] = True
-        operations.append(result)
-        results.append(result)
-    return results
+    """Safely remove legacy external plugin stores belonging ONLY to a verified v3 target_dir.
+
+    Never resolves symlinked target_dir and never touches previous_dir or any other retained release.
+    """
+    if target_dir.is_symlink() or not target_dir.is_dir():
+        raise ServiceTransitionError(
+            f"refusing to clean legacy plugin stores for symlinked or invalid target: {target_dir}",
+            status="invalid_target_release",
+        )
+    resolved_releases = (releases_root if releases_root is not None else target_dir.parent).resolve()
+    if target_dir.parent.resolve() != resolved_releases:
+        raise ServiceTransitionError(
+            f"refusing to clean legacy plugin stores outside releases_root: {target_dir}",
+            status="invalid_target_release",
+        )
+    resolved_target = target_dir.resolve()
+    if resolved_target.parent != resolved_releases:
+        raise ServiceTransitionError(
+            f"refusing to clean legacy plugin stores for aliased target: {target_dir} -> {resolved_target}",
+            status="invalid_target_release",
+        )
+    if previous_dir is not None and resolved_target == previous_dir.resolve():
+        raise ServiceTransitionError(
+            f"refusing to clean legacy plugin stores for current release: {target_dir}",
+            status="invalid_target_release",
+        )
+    if expected_version is not None:
+        _validate_upgrade_target_dir(
+            target_dir=target_dir,
+            releases_root=resolved_releases,
+            expected_version=expected_version,
+            previous_dir=previous_dir if previous_dir is not None else resolved_releases / "__none__",
+            require_exists=True,
+        )
+    if _has_legacy_group_query_plugin_install(resolved_target):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
+    _validate_v3_upgrade_target_generation(target_dir)
+
+    cleaned: list[dict[str, Any]] = []
+    targets: list[tuple[str, Path, Path]] = [
+        (
+            "target_legacy_managed_plugin_store",
+            resolved_releases / ".om-plugins",
+            _legacy_plugin_store_path(resolved_target),
+        ),
+        (
+            "target_legacy_source_plugin_store",
+            resolved_target,
+            _legacy_source_plugin_store_path(resolved_target),
+        ),
+    ]
+    for kind, expected_parent, store_path in targets:
+        if not store_path.exists() and not store_path.is_symlink():
+            continue
+        if expected_parent.is_symlink() or store_path.is_symlink():
+            raise ServiceTransitionError(
+                f"refusing to clean symlinked legacy plugin store: {store_path}",
+                status="legacy_plugin_store_invalid",
+            )
+        if not store_path.is_dir() or store_path.parent.resolve() != expected_parent.resolve():
+            raise ServiceTransitionError(
+                f"refusing to clean non-directory or out-of-scope legacy plugin store: {store_path}",
+                status="legacy_plugin_store_invalid",
+            )
+        staged = store_path.with_name(f".removing-{store_path.name}-{time.time_ns()}")
+        store_path.rename(staged)
+        shutil.rmtree(staged)
+        entry = {"operation": "cleanup_target_legacy_plugin_store", "kind": kind, "path": str(store_path), "ok": True}
+        operations.append(entry)
+        cleaned.append(entry)
+    return cleaned
 
 
 def _uv_install_commands(
@@ -2303,13 +2373,10 @@ def _uv_install_commands(
     target_dir: Path,
     include_server: bool,
     bootstrap_python: str,
-    include_pm: bool = False,
-    include_longbridge: bool = False,
-    include_position_advice: bool = False,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> list[tuple[list[str], int]]:
+    del target_dir
     commands: list[tuple[list[str], int]] = [
         (["uv", "venv", "--python", bootstrap_python, str(venv_dir)], 300),
         (["uv", "pip", "install", "-p", str(venv_python), "-r", "requirements.txt", "-c", "constraints.txt"], 1200),
@@ -2331,16 +2398,30 @@ def _uv_install_commands(
                 1200,
             )
         )
-    dependencies = _plugin_dependencies(
-        target_dir=target_dir, include_pm=include_pm, include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
-    )
-    if dependencies:
-        commands.append((["uv", "pip", "install", "-p", str(venv_python), "-c", "constraints.txt", *dependencies], 1200))
+    if include_feishu:
+        commands.append(
+            (
+                [
+                    "uv",
+                    "pip",
+                    "install",
+                    "-p",
+                    str(venv_python),
+                    "-r",
+                    "requirements/feishu.txt",
+                    "-c",
+                    "constraints/server.txt",
+                ],
+                1200,
+            )
+        )
     if include_longbridge:
-        commands.append(([
-            "uv", "pip", "install", "-p", str(venv_python), "-r", "requirements/longbridge.txt",
-        ], 600))
+        commands.append(
+            (
+                ["uv", "pip", "install", "-p", str(venv_python), "-r", "requirements/longbridge.txt"],
+                600,
+            )
+        )
     return commands
 
 
@@ -2372,12 +2453,8 @@ def _run_pip_runtime_prepare(
     commands: list[list[str]],
     env: dict[str, str],
     bootstrap_python: str,
-    include_pm: bool = False,
-    include_longbridge: bool = False,
-    include_position_advice: bool = False,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> None:
     if not venv_python.exists():
         command = [bootstrap_python, "-m", "venv", str(venv_dir)]
@@ -2387,16 +2464,15 @@ def _run_pip_runtime_prepare(
     requirements = ["-r", "requirements.txt", "-c", "constraints.txt"]
     if include_server:
         requirements.extend(["-r", "requirements/server.txt", "-c", "constraints/server.txt"])
+    if include_feishu:
+        requirements.extend(["-r", "requirements/feishu.txt", "-c", "constraints/server.txt"])
     if include_longbridge:
         requirements.extend(["-r", "requirements/longbridge.txt"])
-    requirements.extend(_plugin_dependencies(
-        target_dir=target_dir, include_pm=include_pm,
-        include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
-    ))
     with tempfile.TemporaryDirectory(prefix="om-upgrade-wheels-", dir=venv_dir.parent) as temporary:
-        prepare = [str(venv_python), "-m", "pip", "--disable-pip-version-check",
-                   "wheel", "--wheel-dir", temporary, *requirements]
+        prepare = [
+            str(venv_python), "-m", "pip", "--disable-pip-version-check",
+            "wheel", "--wheel-dir", temporary, *requirements,
+        ]
         commands.append(prepare)
         _run_runtime_install_commands(
             commands=[(prepare, 2400)], cwd=target_dir, run_cmd=run_cmd,
@@ -2469,21 +2545,17 @@ def _ensure_bot_runtime(
 
 
 def _dependency_context(
-    *, include_server: bool, python_spec: str, installer_mode: str,
-    include_pm: bool = False, include_longbridge: bool = False,
-    include_position_advice: bool = False,
+    *,
+    include_server: bool,
+    python_spec: str,
+    installer_mode: str,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> dict[str, Any]:
     return {
         "include_server": bool(include_server),
-        **({"include_pm": True} if include_pm else {}),
-        **({"include_position_advice": True} if include_position_advice else {}),
-        **({"include_longbridge": True} if include_longbridge else {}),
         **({"include_feishu": True} if include_feishu else {}),
-        **({"include_wechat": True} if include_wechat else {}),
-        **({"provider_plugins": sorted(provider_plugins)} if provider_plugins else {}),
+        **({"include_longbridge": True} if include_longbridge else {}),
         "installer_mode": installer_mode,
         "python_implementation": sys.implementation.name,
         "python_spec": python_spec,
@@ -2500,31 +2572,27 @@ def _dependency_hash(
     include_server: bool,
     python_spec: str | None = None,
     installer_mode: str = "auto",
-    include_pm: bool = False,
-    include_longbridge: bool = False,
-    include_position_advice: bool = False,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> str:
-    # v2 caches contain dependencies only; never reuse a v1 cache with plugin code.
-    digest = hashlib.sha256(b"om-dependency-venv-v2\0")
+    # v3 caches contain core + config-selected optional SDKs only; never reuse
+    # v1/v2 caches that may contain retired om-*-plugin distributions.
+    digest = hashlib.sha256(b"om-dependency-venv-v3\0")
     selected_python_spec = python_spec or f"{sys.version_info.major}.{sys.version_info.minor}"
     context = _dependency_context(
         include_server=include_server,
         python_spec=selected_python_spec,
         installer_mode=installer_mode,
-        include_pm=include_pm,
+        include_feishu=include_feishu,
         include_longbridge=include_longbridge,
-        include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
     )
     digest.update(json.dumps(context, sort_keys=True).encode("utf-8"))
     digest.update(b"\n")
     for path in _dependency_files(
-        target_dir, include_server=include_server, include_pm=include_pm, include_longbridge=include_longbridge,
-        include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
+        target_dir,
+        include_server=include_server,
+        include_feishu=include_feishu,
+        include_longbridge=include_longbridge,
     ):
         try:
             rel = path.relative_to(target_dir)
@@ -2541,11 +2609,11 @@ def _dependency_hash(
 
 
 def _dependency_files(
-    target_dir: Path, *, include_server: bool, include_pm: bool = False, include_longbridge: bool = False,
-    include_position_advice: bool = False,
+    target_dir: Path,
+    *,
+    include_server: bool,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> list[Path]:
     roots = [target_dir / "requirements.txt", target_dir / "constraints.txt"]
     if include_server:
@@ -2555,8 +2623,15 @@ def _dependency_files(
                 target_dir / "constraints" / "server.txt",
             ]
         )
+    if include_feishu:
+        roots.extend(
+            [
+                target_dir / "requirements" / "feishu.txt",
+                target_dir / "constraints" / "server.txt",
+            ]
+        )
     if include_longbridge:
-        roots.append(target_dir / "requirements/longbridge.txt")
+        roots.append(target_dir / "requirements" / "longbridge.txt")
     seen: set[Path] = set()
     ordered: list[Path] = []
 
@@ -2575,15 +2650,6 @@ def _dependency_files(
 
     for root in roots:
         visit(root)
-    for selected, name in (
-        (include_pm, "portfolio-management"), (include_position_advice, "position-advice"),
-        (include_feishu, "feishu-channel"), (include_wechat, "wechat-channel"),
-        *((True, PLUGINS[key]["source"]) for key in provider_plugins),
-    ):
-        if selected:
-            package = target_dir / "plugins" / name
-            ordered.append(package / "pyproject.toml")
-            ordered.extend(package / name for name in ("setup.py", "setup.cfg") if (package / name).is_file())
     return ordered
 
 
@@ -2663,334 +2729,252 @@ def _link_release_venv(*, target_dir: Path, shared_venv: Path) -> None:
     release_venv.symlink_to(shared_venv, target_is_directory=True)
 
 
-def _installed_optional_packages(
-    *, previous_dir: Path, run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> tuple[bool, bool, bool]:
-    python = _release_python(previous_dir)
-    if not python.exists():
-        return False, False, False
-    # Query this instance, without importing the plugin or inheriting PYTHONPATH.
-    code = (
-        "import importlib.metadata as m, json\n"
-        "installed = []\n"
-        "for name in ('om-pm-plugin', 'longbridge', 'om-position-advice-plugin'):\n"
-        "    try: m.distribution(name)\n"
-        "    except m.PackageNotFoundError: installed.append(False)\n"
-        "    else: installed.append(True)\n"
-        "print(json.dumps(installed))\n"
-    )
-    result = _run_required(
-        [str(python), "-I", "-c", code], cwd=previous_dir,
-        run_cmd=run_cmd, operations=operations, timeout=30,
-    )
-    try:
-        installed = json.loads(result["stdout"])
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("could not determine installed optional packages in current runtime") from exc
-    if not isinstance(installed, list) or len(installed) != 3 or any(type(item) is not bool for item in installed):
-        raise RuntimeError("current runtime optional package probe did not return three booleans")
-    return (installed[0] or read_source_plugin(previous_dir, "pm") is not None,
-            installed[1],
-            installed[2] or read_source_plugin(previous_dir, "position-advice") is not None)
-
-
-def _message_package_selection(
-    *, previous_dir: Path, runtime_root: Path, run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> tuple[bool, bool]:
-    del runtime_root
-    plugin_aware = (previous_dir / "src/application/channels/plugins.py").is_file()
-    if not plugin_aware and not any(
-        (previous_dir / f"plugins/{package}/pyproject.toml").is_file()
-        for package in ("feishu-channel", "wechat-channel")
-    ):
-        return False, False
-    python = _release_python(previous_dir)
-    if not python.exists():
-        raise RuntimeError("could not determine installed message packages: current Python is missing")
-    code = (
-        "import importlib.metadata as m, json\n"
-        "installed = []\n"
-        "for name in ('om-feishu-channel-plugin', 'om-wechat-channel-plugin'):\n"
-        "    try: m.distribution(name)\n"
-        "    except m.PackageNotFoundError: installed.append(False)\n"
-        "    else: installed.append(True)\n"
-        "print(json.dumps(installed))\n"
-    )
-    result = _run_required(
-        [str(python), "-I", "-c", code], cwd=previous_dir,
-        run_cmd=run_cmd, operations=operations, timeout=30,
-    )
-    try:
-        installed = json.loads(result["stdout"])
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("could not determine installed message packages in current runtime") from exc
-    if not isinstance(installed, list) or len(installed) != 2 or any(type(item) is not bool for item in installed):
-        raise RuntimeError("current runtime message package probe did not return two booleans")
-    return (installed[0] or read_source_plugin(previous_dir, "feishu") is not None,
-            installed[1] or read_source_plugin(previous_dir, "wechat") is not None)
-
-
-def _validate_message_runtime(
-    *, target_dir: Path, include_feishu: bool, include_wechat: bool,
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> None:
-    if not any((include_feishu, include_wechat)) and not (
-        target_dir / "src/application/channels/plugins.py"
-    ).is_file():
-        return
-    code = (
-        "import importlib.metadata as m, json, sys, tomllib\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "from src.application.channels.plugins import load_channel_plugin\n"
-        "for channel, package, name, selected in (\n"
-        "    ('feishu', 'feishu-channel', 'om-feishu-channel-plugin', json.loads(sys.argv[2])),\n"
-        "    ('wechat_clawbot', 'wechat-channel', 'om-wechat-channel-plugin', json.loads(sys.argv[3]))):\n"
-        "    try: dist = m.distribution(name)\n"
-        "    except m.PackageNotFoundError: dist = None\n"
-        "    if selected:\n"
-        "        assert dist is not None, name + ' lost during upgrade'\n"
-        "        spec = tomllib.loads((Path(sys.argv[1]) / 'plugins' / package / 'pyproject.toml').read_text())\n"
-        "        assert dist.version == spec['project']['version'], name + ' version differs from target release'\n"
-        "        load_channel_plugin(channel)\n"
-        "        if channel == 'feishu':\n"
-        "            load_channel_plugin(channel, module='bot')\n"
-        "            load_channel_plugin(channel, module='ws_client')\n"
-        "            import lark_oapi\n"
-        "        else: load_channel_plugin(channel, module='ilink_client')\n"
-        "    else:\n"
-        "        assert dist is None, name + ' unexpectedly installed in cached runtime'\n"
-    )
-    _run_required(
-        [str(_release_python(target_dir)), "-I", "-c", code, str(target_dir),
-         json.dumps(include_feishu), json.dumps(include_wechat)],
-        cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30,
-    )
-
-
-def _provider_catalog_supported(release_dir: Path) -> bool:
-    path = release_dir / "src/application/plugin_runtime.py"
-    if not path.is_file():
-        return False
-    try:
-        _schema_version, catalog = parse_release_plugin_catalog(path)
-        present = set(PROVIDER_PLUGINS) & set(catalog)
-        if not present:
-            # A release predating the provider packages only carries the plugins
-            # that existed then, so today's catalog may be a strict superset.
-            legacy = set(PLUGINS) - set(PROVIDER_PLUGINS)
-            if not catalog or not set(catalog) <= legacy or any(
-                any(
-                    catalog[key].get(field) not in {PLUGINS[key][field], PLUGINS[key].get(f"legacy_{field}")}
-                    for field in ("distribution", "module")
-                )
-                for key in catalog
-            ):
-                raise ValueError("unrecognized legacy plugin catalog")
-            return False
-        if present != set(PROVIDER_PLUGINS) or any(
-            any(catalog[key].get(field) != PLUGINS[key][field] for field in ("distribution", "module"))
-            for key in PROVIDER_PLUGINS
-        ):
-            raise ValueError("incomplete provider catalog")
-        return True
-    except (OSError, ValueError, SyntaxError, StopIteration, TypeError, AttributeError) as exc:
-        raise RuntimeError(f"could not determine provider package support from {path}") from exc
-def _provider_upgrade_selection(
-    *, previous_dir: Path, target_dir: Path, runtime_root: Path, managed: list[str],
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> tuple[list[str], tuple[str, ...]]:
-    del runtime_root
-    if not (target_dir / "src/application/plugin_runtime.py").is_file():
-        return managed, ()
-    code = (
-        "import importlib.metadata as m,json\n"
-        "selected=[]\n"
-        f"for key,name in {[(key, PLUGINS[key]['distribution']) for key in PROVIDER_PLUGINS]!r}:\n"
-        "    try: m.distribution(name)\n"
-        "    except m.PackageNotFoundError: pass\n"
-        "    else: selected.append(key)\n"
-        "print(json.dumps(selected))\n"
-    )
-    result = _run_required([str(_release_python(previous_dir)), "-I", "-c", code],
-                           cwd=previous_dir, run_cmd=run_cmd, operations=operations, timeout=30)
-    try:
-        selected = json.loads(result["stdout"])
-        if (not isinstance(selected, list) or any(key not in PROVIDER_PLUGINS for key in selected)
-                or len(set(selected)) != len(selected)):
-            raise ValueError("invalid provider selection")
-    except (ValueError, TypeError) as exc:
-        raise RuntimeError("could not determine installed provider packages in current runtime") from exc
-    selected.extend(key for key in PROVIDER_PLUGINS
-                    if key not in selected and read_source_plugin(previous_dir, key) is not None)
-    pip_selected = tuple(key for key in selected if key not in managed)
-    if "market-opend" not in {*managed, *pip_selected}:
-        raise RuntimeError("current runtime has no market package; use om plugins install market-opend --confirm")
-    return managed, pip_selected
-
-
-def _validate_provider_runtime(
-    *, target_dir: Path, selected: tuple[str, ...], run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> None:
-    if not (target_dir / "src/application/plugin_runtime.py").is_file():
-        return
-    code = (
-        "import importlib.metadata as m,json,sys,tomllib\n"
-        "from pathlib import Path\n"
-        "sys.dont_write_bytecode=True\n"
-        "sys.path.insert(0,sys.argv[1])\n"
-        "from src.application.plugin_runtime import PLUGINS,validate_plugin_import\n"
-        f"for key in {PROVIDER_PLUGINS!r}:\n"
-        "    item=PLUGINS[key]\n"
-        "    try: dist=m.distribution(item['distribution'])\n"
-        "    except m.PackageNotFoundError: dist=None\n"
-        "    if key in json.loads(sys.argv[2]):\n"
-        "        assert dist is not None, key+' lost during upgrade'\n"
-        "        project=Path(sys.argv[1])/'plugins'/item['source']/'pyproject.toml'\n"
-        "        assert dist.version == tomllib.loads(project.read_text())['project']['version'], key+' version mismatch'\n"
-        "        validate_plugin_import(key)\n"
-        "    else: assert dist is None, key+' unexpectedly installed in cached runtime'\n"
-    )
-    _run_required([str(_release_python(target_dir)), "-I", "-c", code, str(target_dir), json.dumps(selected)],
-                  cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30)
-
-
-def _validate_rollback_pip_providers(
-    *, target_dir: Path, managed: list[str], run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> None:
-    if not (target_dir / "src/application/plugin_runtime.py").is_file():
-        return
-    # Inspect the target environment itself; rollback never reconstructs or installs a selection.
-    code = (
-        "import importlib.metadata as m,json,sys\n"
-        "sys.dont_write_bytecode=True\n"
-        "sys.path.insert(0,sys.argv[1])\n"
-        "from src.application.plugin_runtime import PLUGINS,plugin_installed,validate_plugin_import\n"
-        "managed=json.loads(sys.argv[2])\n"
-        "market=any(PLUGINS[key].get('kind')=='market' for key in managed)\n"
-        f"for key in {PROVIDER_PLUGINS!r}:\n"
-        "    if key in managed: continue\n"
-        "    try: m.distribution(PLUGINS[key]['distribution'])\n"
-        "    except m.PackageNotFoundError: continue\n"
-        "    assert plugin_installed(key), key+' unavailable or incompatible in rollback target'\n"
-        "    validate_plugin_import(key)\n"
-        "    market=market or PLUGINS[key].get('kind')=='market'\n"
-        "assert market, 'rollback target has no valid market package; use om plugins install market-opend --confirm'\n"
-    )
-    _run_required([str(_release_python(target_dir)), "-I", "-c", code, str(target_dir), json.dumps(managed)],
-                  cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30)
-
-
 def _has_legacy_group_query_plugin_install(release_dir: Path) -> bool:
-    for root in (plugin_store(release_dir), source_plugin_store(release_dir)):
+    for root in (_legacy_plugin_store_path(release_dir), _legacy_source_plugin_store_path(release_dir)):
         candidate = root / "group-query-bot"
         if candidate.exists() or candidate.is_symlink():
             return True
     return False
 
 
-def _managed_plugin_selection(release_dir: Path) -> list[str]:
-    if _has_legacy_group_query_plugin_install(release_dir):
-        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
-    selected = []
-    catalog_ids = external_plugin_ids(repo_root=release_dir) or tuple(
-        key for key in PLUGINS if not is_builtin_plugin(key)
-    )
-    for plugin_id in catalog_ids:
-        if plugin_id == "group-query-bot":
-            continue
-        try:
-            if read_managed_plugin(release_dir, plugin_id) is not None:
-                selected.append(plugin_id)
-        except ValueError as exc:
-            raise ServiceTransitionError(
-                f"invalid managed plugin {plugin_id} in {release_dir}: {exc}",
-                status="managed_plugin_invalid",
-            ) from exc
-    return selected
-
-
-def _preserve_managed_plugins(
-    *, target_dir: Path, previous_dir: Path, selected: list[str],
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-    asset_dir: Path | None = None,
+def _validate_builtin_and_sdk_runtime(
+    *,
+    target_dir: Path,
+    include_feishu: bool,
+    include_longbridge: bool,
+    run_cmd: Callable[..., Any],
+    operations: list[dict[str, Any]],
+    allow_extra_optional_sdks: bool = False,
 ) -> None:
-    # A failed earlier attempt must not resurrect a subsequently removed plugin.
-    unexpected = set(_managed_plugin_selection(target_dir)) - set(selected)
-    if unexpected:
-        raise ServiceTransitionError(
-            "target release has unselected managed plugins: " + ", ".join(sorted(unexpected))
-            + "; remove them explicitly from the target release before retrying",
-            status="managed_plugin_selection_mismatch",
-        )
-    options = {"asset_dir": asset_dir} if asset_dir is not None else {}
-    for plugin_id in selected:
-        result = plugin_distribution.install_plugin(
-            plugin_id, repo_root=target_dir, confirm=True, python_executable=_release_python(target_dir), **options,
-            **({"previous_repo_root": previous_dir} if plugin_id == "feishu" else {}),
-        )
-        operations.append({"operation": "preserve_managed_plugin", **result})
-    _validate_target_managed_plugins(
-        target_dir=target_dir, selected=selected, run_cmd=run_cmd, operations=operations,
-    )
+    """Validate v3 target: zero retired om-*-plugin distributions, all 7 built-ins, and optional SDKs.
 
-
-def _validate_target_managed_plugins(
-    *, target_dir: Path, selected: list[str], run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> None:
-    if not selected:
-        return
-    # Exercise the target's ordinary finder/loaders, not the previous store or staged import path.
+    When ``allow_extra_optional_sdks=False`` (newly prepared upgrade venv), unused optional SDKs
+    must be absent. When ``allow_extra_optional_sdks=True`` (rollback to an existing v3 release),
+    legally pre-installed optional SDKs (e.g. ``--with-feishu``) are permitted while required SDKs,
+    all 7 built-in capabilities, and zero retired ``om-*-plugin`` distributions remain mandatory.
+    """
+    expected_ids = sorted(OFFICIAL_BUILTIN_PLUGIN_IDS)
     code = (
-        "import importlib, json, sys\n"
-        "sys.dont_write_bytecode = True\n"
+        "import importlib.metadata as m, json, sys\n"
         "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import src\n"
-        "from src.application import plugin_runtime\n"
-        "from src.application.plugin_runtime import PLUGINS, plugin_store, read_managed_plugin\n"
+        "sys.dont_write_bytecode = True\n"
         "root = Path(sys.argv[1]).resolve()\n"
-        "version = (root / 'VERSION').read_text().strip()\n"
-        "for plugin_id in json.loads(sys.argv[2]):\n"
-        "    receipt = read_managed_plugin(root, plugin_id)\n"
-        "    assert receipt is not None, 'managed plugin missing from target release'\n"
-        "    assert receipt['version'] == version, 'managed wheel version differs from target OM release'\n"
-        "    module = PLUGINS[plugin_id]['module']\n"
+        "sys.path.insert(0, str(root))\n"
+        "from src.application.plugin_runtime import (\n"
+        "    PLUGINS,\n"
+        "    builtin_plugin_available,\n"
+        "    detect_retired_plugin_distributions,\n"
+        "    validate_feishu_sdk,\n"
+        "    validate_longbridge_sdk,\n"
+        "    validate_plugin_import,\n"
+        ")\n"
+        "retired = detect_retired_plugin_distributions()\n"
+        "if retired:\n"
+        "    names = ', '.join(f\"{r['distribution']}=={r['version']}\" for r in retired)\n"
+        "    raise RuntimeError(f'retired_plugin_distribution_residual: {names}')\n"
+        "expected_ids = json.loads(sys.argv[5])\n"
+        "actual_ids = sorted(PLUGINS.keys())\n"
+        "assert actual_ids == expected_ids, f'incomplete schema-3 built-in catalog: expected={expected_ids} actual={actual_ids}'\n"
+        "for plugin_id in expected_ids:\n"
+        "    assert PLUGINS[plugin_id].get('delivery') == 'builtin', f'non-builtin capability in schema-3 catalog: {plugin_id}'\n"
+        "    assert builtin_plugin_available(plugin_id, repo_root=root), f'built-in capability unavailable: {plugin_id}'\n"
+        "    validate_plugin_import(plugin_id, require_optional_sdk=False)\n"
+        "include_feishu = json.loads(sys.argv[2])\n"
+        "include_longbridge = json.loads(sys.argv[3])\n"
+        "allow_extra = json.loads(sys.argv[4])\n"
+        "try:\n"
+        "    lark_dist = m.distribution('lark-oapi')\n"
+        "except m.PackageNotFoundError:\n"
+        "    lark_dist = None\n"
+        "if include_feishu:\n"
+        "    assert lark_dist is not None, 'Feishu SDK (lark-oapi) missing; install requirements/feishu.txt -c constraints/server.txt'\n"
+        "    validate_feishu_sdk()\n"
+        "elif not allow_extra:\n"
+        "    assert lark_dist is None, 'lark-oapi unexpectedly installed when Feishu WS is disabled'\n"
+        "try:\n"
+        "    lb_dist = m.distribution('longbridge')\n"
+        "except m.PackageNotFoundError:\n"
+        "    lb_dist = None\n"
+        "if include_longbridge:\n"
+        "    assert lb_dist is not None, 'Longbridge SDK missing; install requirements/longbridge.txt'\n"
+        "    validate_longbridge_sdk(repo_root=root)\n"
+        "elif not allow_extra:\n"
+        "    assert lb_dist is None, 'longbridge unexpectedly installed when no active Longbridge account is configured'\n"
+    )
+    _run_required(
+        [
+            str(_release_python(target_dir)),
+            "-I",
+            "-B",
+            "-c",
+            code,
+            str(target_dir),
+            json.dumps(bool(include_feishu)),
+            json.dumps(bool(include_longbridge)),
+            json.dumps(bool(allow_extra_optional_sdks)),
+            json.dumps(expected_ids),
+        ],
+        cwd=target_dir,
+        run_cmd=run_cmd,
+        operations=operations,
+        timeout=60,
+    )
+
+
+def _validate_historical_rollback_target(
+    *,
+    target_dir: Path,
+    confirm: bool,
+    run_cmd: Callable[..., Any],
+    operations: list[dict[str, Any]],
+) -> None:
+    """Delegate read-only validation of a pre-v3 rollback target to its own interpreter (-I -B).
+
+    Strictly rejects unknown, corrupt, empty/incomplete v2/v1 targets and modern releases missing
+    ``plugin_runtime.py`` even when shared markers remain. Preview (confirm=False) validates
+    catalog integrity & receipts without importing plugin code; confirmed rollback validates
+    receipts, managed plugin imports, and pip/source providers (unconditionally enforcing market
+    provider availability for schema-2 and market-bearing historical catalogs).
+    """
+    if _has_legacy_group_query_plugin_install(target_dir):
+        raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
+    try:
+        generation, schema_version, _static_catalog = classify_release_generation(target_dir)
+    except (OSError, UnicodeError, SyntaxError, ValueError, TypeError) as exc:
+        raise ServiceTransitionError(
+            f"rollback target {target_dir} is not a recognized valid historical release: {exc}",
+            status="unsupported_target_release",
+        ) from exc
+    if generation == "legacy_builtin":
+        return
+    if generation not in {"v1_external", "v2_mixed"}:
+        raise ServiceTransitionError(
+            f"rollback target {target_dir} has unsupported historical generation: {generation}",
+            status="unsupported_target_release",
+        )
+    if not (target_dir / "src/application/plugin_runtime.py").is_file():
+        raise ServiceTransitionError(
+            f"historical rollback target missing src/application/plugin_runtime.py: {target_dir}",
+            status="unsupported_target_release",
+        )
+    python = _release_python(target_dir)
+    if not python.exists():
+        raise ServiceTransitionError(
+            f"rollback target Python is missing: {python}",
+            status="rollback_target_runtime_invalid",
+        )
+    code = (
+        "import importlib, importlib.metadata as m, json, sys\n"
+        "from pathlib import Path\n"
+        "sys.dont_write_bytecode = True\n"
+        "root = Path(sys.argv[1]).resolve()\n"
+        "do_import = sys.argv[2] == 'confirm'\n"
+        "expected_schema = int(sys.argv[3])\n"
+        "sys.path.insert(0, str(root))\n"
+        "from src.application import plugin_runtime as pr\n"
+        "catalog = dict(getattr(pr, 'PLUGINS', {}))\n"
+        "assert catalog, 'rollback target PLUGINS catalog is empty'\n"
+        "if expected_schema == 2:\n"
+        "    assert isinstance(catalog.get('position-advice'), dict) and catalog['position-advice'].get('delivery') == 'builtin', "
+        "'schema-2 rollback target missing built-in position-advice'\n"
+        "    assert any(isinstance(v, dict) and v.get('kind') == 'market' for v in catalog.values()), "
+        "'schema-2 rollback target missing market provider in PLUGINS'\n"
+        "version = (root / 'VERSION').read_text(encoding='utf-8').strip()\n"
+        "managed = []\n"
+        "for plugin_id, item in catalog.items():\n"
+        "    if plugin_id == 'group-query-bot' or item.get('delivery') == 'builtin':\n"
+        "        continue\n"
+        "    if hasattr(pr, 'read_managed_plugin'):\n"
+        "        receipt = pr.read_managed_plugin(root, plugin_id)\n"
+        "        if receipt is not None:\n"
+        "            assert receipt.get('version') == version, f'managed plugin {plugin_id} version mismatch'\n"
+        "            managed.append(plugin_id)\n"
+        "    if hasattr(pr, 'read_source_plugin'):\n"
+        "        pr.read_source_plugin(root, plugin_id)\n"
+        "if not do_import:\n"
+        "    print(json.dumps({'ok': True, 'managed': managed, 'imported': False}))\n"
+        "    sys.exit(0)\n"
+        "import src\n"
+        "for plugin_id in managed:\n"
+        "    module = catalog[plugin_id]['module']\n"
         "    plugin = importlib.import_module(module)\n"
-        "    expected = plugin_store(root) / plugin_id / 'site' / module / '__init__.py'\n"
-        "    assert Path(plugin.__file__).resolve() == expected.resolve(), 'plugin did not load from target store'\n"
-        "    if hasattr(plugin_runtime, 'validate_plugin_import'):\n"
-        "        plugin_runtime.validate_plugin_import(plugin_id)\n"
-        # Historical rollback targets predate the shared four-plugin validator.
+        "    expected = pr.plugin_store(root) / plugin_id / 'site' / module / '__init__.py'\n"
+        "    assert Path(plugin.__file__).resolve() == expected.resolve(), f'{plugin_id} did not load from target store'\n"
+        "    if hasattr(pr, 'validate_plugin_import'):\n"
+        "        pr.validate_plugin_import(plugin_id)\n"
         "    elif plugin_id == 'pm':\n"
         "        from src.application.portfolio_management import load_portfolio_management_client_class\n"
         "        assert callable(load_portfolio_management_client_class())\n"
         "    elif plugin_id == 'position-advice':\n"
         "        from domain.domain.close_advice import require_position_advice_plugin\n"
         "        require_position_advice_plugin()\n"
-        "    else:\n"
-        "        raise ImportError('target release lacks channel plugin validation')\n"
+        "market_keys = tuple(k for k, v in catalog.items() if isinstance(v, dict) and v.get('kind') == 'market')\n"
+        "provider_ids = tuple(k for k in ('market-opend', 'broker-futu', 'broker-longbridge') if k in catalog)\n"
+        "for k in market_keys:\n"
+        "    if k not in provider_ids:\n"
+        "        provider_ids = (*provider_ids, k)\n"
+        "if provider_ids or expected_schema == 2:\n"
+        "    market = any(catalog[k].get('kind') == 'market' for k in managed)\n"
+        "    for key in provider_ids:\n"
+        "        if key in managed:\n"
+        "            continue\n"
+        "        has_source = hasattr(pr, 'read_source_plugin') and pr.read_source_plugin(root, key) is not None\n"
+        "        has_dist = False\n"
+        "        try:\n"
+        "            m.distribution(catalog[key]['distribution'])\n"
+        "            has_dist = True\n"
+        "        except m.PackageNotFoundError:\n"
+        "            pass\n"
+        "        if not (has_source or has_dist):\n"
+        "            continue\n"
+        "        assert pr.plugin_installed(key), f'{key} unavailable or incompatible in rollback target'\n"
+        "        if hasattr(pr, 'validate_plugin_import'):\n"
+        "            pr.validate_plugin_import(key)\n"
+        "        market = market or catalog[key].get('kind') == 'market'\n"
+        "    assert market, 'rollback target has no valid market package'\n"
+        "print(json.dumps({'ok': True, 'managed': managed, 'imported': True}))\n"
     )
-    _run_required(
-        [str(_release_python(target_dir)), "-I", "-c", code, str(target_dir), json.dumps(selected)],
-        cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=180,
+    timeout = 180 if confirm else 30
+    result = _run_command(
+        [
+            str(python),
+            "-I",
+            "-B",
+            "-c",
+            code,
+            str(target_dir),
+            "confirm" if confirm else "preview",
+            str(schema_version or 1),
+        ],
+        cwd=target_dir,
+        run_cmd=run_cmd,
+        timeout=timeout,
     )
+    if confirm:
+        operations.append(result)
+    if not result.get("ok"):
+        raise ServiceTransitionError(
+            f"historical rollback target plugin validation failed in {target_dir}: {_command_error(result)}",
+            status="managed_plugin_invalid",
+        )
 
 
 def _position_advice_release_kind(release_dir: Path) -> str:
-    """Classify a release's Position Advice delivery model without executing it."""
-    if (release_dir / "src/application/plugin_runtime.py").is_file():
-        catalog = release_plugin_catalog(release_dir)
-        entry = catalog.get("position-advice")
-        if isinstance(entry, dict):
-            if entry.get("delivery") == "builtin":
-                return "builtin_v2"
-            return "external_plugin"
-    if (release_dir / "plugins/position-advice/pyproject.toml").is_file():
-        return "external_plugin"
-    if (release_dir / "domain/domain/close_advice.py").is_file():
-        return "legacy_builtin"
-    return "none"
+    """Strictly classify a release's Position Advice delivery model without swallowing corrupt/unknown schemas."""
+    try:
+        generation, _schema, _catalog = classify_release_generation(release_dir, allow_bare_previous=True)
+    except (OSError, UnicodeError, SyntaxError, ValueError, TypeError) as exc:
+        raise ServiceTransitionError(
+            f"cannot determine release generation for {release_dir}: {exc}",
+            status="position_advice_migration_blocked",
+        ) from exc
+    return {
+        "v3_builtin": "builtin_v3",
+        "v2_mixed": "builtin_v2",
+        "v1_external": "external_plugin",
+        "legacy_builtin": "legacy_builtin",
+        "none": "none",
+    }[generation]
 
 
 def _probe_previous_position_advice_availability(
@@ -3000,21 +2984,7 @@ def _probe_previous_position_advice_availability(
     operations: list[dict[str, Any]],
     record_operations: bool = True,
 ) -> dict[str, Any]:
-    """Check managed/source receipts and real loadability in previous_dir's interpreter."""
-    try:
-        managed_receipt = read_managed_plugin(previous_dir, "position-advice")
-    except (ValueError, OSError) as exc:
-        raise ServiceTransitionError(
-            f"cannot determine previous Position Advice state: invalid managed plugin in {previous_dir}: {exc}",
-            status="position_advice_migration_blocked",
-        ) from exc
-    try:
-        source_receipt = read_source_plugin(previous_dir, "position-advice")
-    except (ValueError, OSError) as exc:
-        raise ServiceTransitionError(
-            f"cannot determine previous Position Advice state: invalid source plugin in {previous_dir}: {exc}",
-            status="position_advice_migration_blocked",
-        ) from exc
+    """Check managed/source receipts and real loadability strictly in previous_dir's interpreter (-I -B)."""
     python = _release_python(previous_dir)
     if not python.exists():
         raise ServiceTransitionError(
@@ -3027,14 +2997,28 @@ def _probe_previous_position_advice_availability(
         "sys.dont_write_bytecode = True\n"
         "root = Path(sys.argv[1]).resolve()\n"
         "sys.path.insert(0, str(root))\n"
+        "managed = False\n"
+        "release_source = False\n"
         "installed = False\n"
         "if (root / 'src/application/plugin_runtime.py').is_file():\n"
-        "    import src\n"
         "    from src.application import plugin_runtime as pr\n"
+        "    if hasattr(pr, 'read_managed_plugin'):\n"
+        "        try:\n"
+        "            managed = pr.read_managed_plugin(root, 'position-advice') is not None\n"
+        "        except (ValueError, OSError) as exc:\n"
+        "            print(json.dumps({'error_kind': 'corrupt_managed', 'error': str(exc)}))\n"
+        "            sys.exit(0)\n"
+        "    if hasattr(pr, 'read_source_plugin'):\n"
+        "        try:\n"
+        "            release_source = pr.read_source_plugin(root, 'position-advice') is not None\n"
+        "        except (ValueError, OSError) as exc:\n"
+        "            print(json.dumps({'error_kind': 'corrupt_source', 'error': str(exc)}))\n"
+        "            sys.exit(0)\n"
+        "    import src\n"
         "    if hasattr(pr, 'plugin_installed'):\n"
         "        installed = bool(pr.plugin_installed('position-advice'))\n"
         "    else:\n"
-        "        installed = pr.read_managed_plugin(root, 'position-advice') is not None\n"
+        "        installed = managed or release_source\n"
         "        if not installed:\n"
         "            try:\n"
         "                m.distribution('om-position-advice-plugin')\n"
@@ -3072,10 +3056,10 @@ def _probe_previous_position_advice_availability(
         "    except Exception as exc:\n"
         "        loadable = False\n"
         "        load_error = f'{type(exc).__name__}: {exc}'\n"
-        "print(json.dumps({'installed': installed, 'loadable': loadable, 'dist_version': dist_version, 'load_error': load_error}))\n"
+        "print(json.dumps({'installed': installed, 'loadable': loadable, 'managed': managed, 'release_source': release_source, 'dist_version': dist_version, 'load_error': load_error}))\n"
     )
     result = _run_command(
-        [str(python), "-I", "-c", probe_code, str(previous_dir)],
+        [str(python), "-I", "-B", "-c", probe_code, str(previous_dir)],
         cwd=previous_dir,
         run_cmd=run_cmd,
         timeout=30,
@@ -3094,6 +3078,12 @@ def _probe_previous_position_advice_availability(
             "cannot determine previous Position Advice state: interpreter probe returned invalid JSON",
             status="position_advice_migration_blocked",
         ) from exc
+    if isinstance(probe, dict) and probe.get("error_kind") in {"corrupt_managed", "corrupt_source"}:
+        kind_label = "managed" if probe["error_kind"] == "corrupt_managed" else "source"
+        raise ServiceTransitionError(
+            f"cannot determine previous Position Advice state: invalid {kind_label} plugin in {previous_dir}: {probe.get('error')}",
+            status="position_advice_migration_blocked",
+        )
     if (
         not isinstance(probe, dict)
         or type(probe.get("installed")) is not bool
@@ -3103,11 +3093,13 @@ def _probe_previous_position_advice_availability(
             "cannot determine previous Position Advice state: interpreter probe payload is incomplete",
             status="position_advice_migration_blocked",
         )
+    managed_found = bool(probe.get("managed"))
+    source_found = bool(probe.get("release_source"))
     install_source = (
         "managed"
-        if managed_receipt is not None
+        if managed_found
         else "release_source"
-        if source_receipt is not None
+        if source_found
         else "python_environment"
         if probe.get("dist_version") is not None
         else "not_installed"
@@ -3115,8 +3107,8 @@ def _probe_previous_position_advice_availability(
     return {
         "usable": bool(probe["installed"] and probe["loadable"]),
         "install_source": install_source,
-        "managed": managed_receipt is not None,
-        "release_source": source_receipt is not None,
+        "managed": managed_found,
+        "release_source": source_found,
         "probe": probe,
     }
 
@@ -3288,27 +3280,6 @@ def _snapshot_declared_yaml_path(
         ordered = ", ".join(str(p) for p in sorted(resolved_paths))
         raise ValueError(f"conflicting YAML source paths within snapshot metadata: {ordered}")
     return True, next(iter(resolved_paths))
-
-
-def _bot_snapshot_counter_evidence(cfg: dict[str, Any]) -> bool:
-    """Return True when _resolved/_generated carries explicit non-Bot, non-YAML, or market-identity counter-evidence."""
-    resolved = cfg.get("_resolved") if isinstance(cfg.get("_resolved"), dict) else {}
-    generated = cfg.get(GENERATED_KEY) if isinstance(cfg.get(GENERATED_KEY), dict) else {}
-    for meta in (resolved, generated):
-        fmt = str(meta.get("source_format") or "").strip().lower()
-        if fmt and fmt != "yaml":
-            return True
-        if str(meta.get("market") or "").strip():
-            return True
-        schema = str(meta.get("runtime_schema") or "").strip().lower()
-        if schema and not schema.startswith("bot-config-"):
-            return True
-    sources = generated.get("sources")
-    if isinstance(sources, list):
-        for entry in sources:
-            if isinstance(entry, dict) and str(entry.get("role") or "").strip() == "market_user":
-                return True
-    return False
 
 
 def _discover_no_profile_authoring_targets(
@@ -3552,8 +3523,8 @@ def _plan_position_advice_migration(
     plugin receipts, or interpreter probe state.
     """
     previous_kind = _position_advice_release_kind(previous_dir)
-    target_kind = _position_advice_release_kind(target_dir) if target_dir.exists() else "builtin_v2"
-    if target_kind != "builtin_v2" or previous_kind in {"builtin_v2", "none"}:
+    target_kind = _position_advice_release_kind(target_dir) if target_dir.exists() else "builtin_v3"
+    if target_kind not in {"builtin_v2", "builtin_v3"} or previous_kind in {"builtin_v2", "builtin_v3", "none"}:
         return {
             "needed": False,
             "previous_kind": previous_kind,
@@ -3855,67 +3826,6 @@ def _public_position_advice_migration_summary(migration: dict[str, Any] | None) 
     return {key: value for key, value in migration.items() if not key.startswith("_")}
 
 
-def _validate_optional_runtime(
-    *, target_dir: Path, include_pm: bool, include_longbridge: bool, include_position_advice: bool = False,
-    position_advice_builtin: bool | None = None,
-    run_cmd: Callable[..., Any], operations: list[dict[str, Any]],
-) -> None:
-    if position_advice_builtin is None:
-        position_advice_builtin = _position_advice_release_kind(target_dir) == "builtin_v2"
-    code = (
-        "import importlib.metadata as m, sys, tomllib\n"
-        "from pathlib import Path\n"
-        "sys.path.insert(0, sys.argv[1])\n"
-        "import src\n"
-        "try: dist = m.distribution('om-pm-plugin')\n"
-        "except m.PackageNotFoundError: dist = None\n"
-        "if sys.argv[2] == 'true':\n"
-        "    assert dist is not None, 'installed PM package lost during upgrade'\n"
-        "    spec = tomllib.loads((Path(sys.argv[1]) / 'plugins/portfolio-management/pyproject.toml').read_text())\n"
-        "    assert dist.version == spec['project']['version'], 'PM package version differs from target release'\n"
-        "    from src.application.portfolio_management import load_portfolio_management_client_class\n"
-        "    load_portfolio_management_client_class()\n"
-        "else:\n"
-        "    assert dist is None, 'PM package unexpectedly installed in cached runtime'\n"
-        "try: lb = m.distribution('longbridge')\n"
-        "except m.PackageNotFoundError: lb = None\n"
-        "if sys.argv[3] == 'true':\n"
-        "    assert lb is not None, 'installed Longbridge SDK lost during upgrade'\n"
-        "    from longbridge.openapi import Config, TradeContext\n"
-        "else:\n"
-        "    assert lb is None, 'Longbridge SDK unexpectedly installed in cached runtime'\n"
-        "if sys.argv[4] == 'builtin':\n"
-        "    from src.application.position_advice_plugin import require_position_advice_plugin\n"
-        "    release_root = Path(sys.argv[1]).resolve()\n"
-        "    cur = release_root\n"
-        "    for part in ('domain', 'domain', 'position_advice'):\n"
-        "        cur = cur / part\n"
-        "        assert not cur.is_symlink() and cur.is_dir(), 'built-in position-advice directory escapes release tree'\n"
-        "    expected_root = cur.resolve()\n"
-        "    assert expected_root.is_relative_to(release_root), 'built-in position-advice root escapes release tree'\n"
-        "    mod = require_position_advice_plugin()\n"
-        "    mod_file = Path(mod.__file__)\n"
-        "    assert not mod_file.is_symlink() and mod_file.resolve().is_relative_to(expected_root), 'built-in position-advice hijacked by external package'\n"
-        "else:\n"
-        "    try: advice = m.distribution('om-position-advice-plugin')\n"
-        "    except m.PackageNotFoundError: advice = None\n"
-        "    if sys.argv[4] == 'true':\n"
-        "        assert advice is not None, 'installed Position Advice package lost during upgrade'\n"
-        "        spec = tomllib.loads((Path(sys.argv[1]) / 'plugins/position-advice/pyproject.toml').read_text())\n"
-        "        assert advice.version == spec['project']['version'], 'Position Advice package version differs from target release'\n"
-        "        from src.application.position_advice_plugin import require_position_advice_plugin\n"
-        "        require_position_advice_plugin()\n"
-        "    else:\n"
-        "        assert advice is None, 'Position Advice package unexpectedly installed in cached runtime'\n"
-    )
-    advice_mode = "builtin" if position_advice_builtin else json.dumps(include_position_advice)
-    _run_required(
-        [str(_release_python(target_dir)), "-I", "-c", code, str(target_dir),
-         json.dumps(include_pm), json.dumps(include_longbridge), advice_mode],
-        cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=30,
-    )
-
-
 def _ensure_release_runtime(
     *,
     target_dir: Path,
@@ -3923,27 +3833,23 @@ def _ensure_release_runtime(
     previous_dir: Path | None = None,
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
-    include_pm: bool = False,
-    include_longbridge: bool = False,
-    include_position_advice: bool = False,
     include_feishu: bool = False,
-    include_wechat: bool = False,
-    provider_plugins: tuple[str, ...] = (),
+    include_longbridge: bool = False,
 ) -> dict[str, Any]:
+    del previous_dir
     _runtime_readiness(release_dir=target_dir)
     if _is_runtime_bundle(target_dir):
         runtime_bundle.load_manifest(target_dir, verify_files=True)
-        selected = [name for name, enabled in (
-            ("om-pm-plugin", include_pm), ("longbridge", include_longbridge),
-            ("om-position-advice-plugin", include_position_advice),
-            ("om-feishu-channel-plugin", include_feishu), ("om-wechat-channel-plugin", include_wechat),
-        ) if enabled]
-        selected.extend(PLUGINS[key]["distribution"] for key in provider_plugins)
+        selected = [
+            name
+            for name, enabled in (("lark-oapi", include_feishu), ("longbridge", include_longbridge))
+            if enabled
+        ]
         if selected:
-            # Installing source extras would invalidate the bundle's pinned inventory.
+            # Immutable bundles cannot have optional SDKs installed into their pinned inventory.
             raise RuntimePrepareError(
-                "runtime bundle cannot preserve optional packages: " + ", ".join(selected)
-                + "; optional package installation is supported only by source releases; current remains unchanged",
+                "runtime bundle cannot install optional SDKs: " + ", ".join(selected)
+                + "; optional SDK installation is supported only by source/uv releases; current remains unchanged",
                 runtime_prepare={
                     "installer": "runtime_bundle", "unsupported_optional_packages": selected,
                 },
@@ -3966,16 +3872,15 @@ def _ensure_release_runtime(
         include_server=include_server,
         python_spec=python_spec,
         installer_mode=mode,
-        include_pm=include_pm,
+        include_feishu=include_feishu,
         include_longbridge=include_longbridge,
-        include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
     )
     dependency_context = _dependency_context(
-        include_server=include_server, python_spec=python_spec, installer_mode=mode,
-        include_pm=include_pm, include_longbridge=include_longbridge,
-        include_position_advice=include_position_advice,
-        include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
+        include_server=include_server,
+        python_spec=python_spec,
+        installer_mode=mode,
+        include_feishu=include_feishu,
+        include_longbridge=include_longbridge,
     )
     shared_venv = _shared_venv_path(cache, dependency_hash)
     build_venv = _shared_venv_build_path(shared_venv)
@@ -3993,7 +3898,7 @@ def _ensure_release_runtime(
         "venv_path": str(release_venv),
         "python": str(release_python),
         "dependency_hash": dependency_hash,
-        "dependency_hash_schema": 2,
+        "dependency_hash_schema": 3,
         "legacy_cache_policy": "rebuild_once_then_normal_retention",
         "dependency_context": dependency_context,
         "shared_venv_path": str(shared_venv),
@@ -4034,10 +3939,8 @@ def _ensure_release_runtime(
                 target_dir=target_dir,
                 include_server=include_server,
                 bootstrap_python=bootstrap_python,
-                include_pm=include_pm,
+                include_feishu=include_feishu,
                 include_longbridge=include_longbridge,
-                include_position_advice=include_position_advice,
-                include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
             )
             commands.extend(command for command, _timeout in uv_commands)
             try:
@@ -4069,10 +3972,8 @@ def _ensure_release_runtime(
                     commands=commands,
                     env=install_env,
                     bootstrap_python=bootstrap_python,
-                    include_pm=include_pm,
+                    include_feishu=include_feishu,
                     include_longbridge=include_longbridge,
-                    include_position_advice=include_position_advice,
-                    include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
                 )
         else:
             if mode == "uv":
@@ -4089,10 +3990,8 @@ def _ensure_release_runtime(
                 commands=commands,
                 env=install_env,
                 bootstrap_python=bootstrap_python,
-                include_pm=include_pm,
+                include_feishu=include_feishu,
                 include_longbridge=include_longbridge,
-                include_position_advice=include_position_advice,
-                include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
             )
 
         if not runtime_prepare["venv_reused"]:
@@ -4103,20 +4002,6 @@ def _ensure_release_runtime(
             _relocate_venv_scripts(venv_dir=shared_venv, built_at=build_venv)
             _link_release_venv(target_dir=target_dir, shared_venv=shared_venv)
 
-        plugin_installer = runtime_prepare["installer"]
-        if plugin_installer == "cache":
-            plugin_installer = "uv" if mode in {"auto", "uv"} and _check_uv_available(
-                target_dir=target_dir, run_cmd=run_cmd, operations=operations,
-            ) else "pip"
-        runtime_prepare["source_plugins"] = _prepare_source_plugins(
-            target_dir=target_dir, previous_dir=previous_dir,
-            selected=_selected_source_plugins(
-                include_pm=include_pm, include_position_advice=include_position_advice,
-                include_feishu=include_feishu, include_wechat=include_wechat, provider_plugins=provider_plugins,
-            ),
-            venv_python=_venv_python(shared_venv), installer=plugin_installer, env=install_env,
-            run_cmd=run_cmd, operations=operations,
-        )
         if not release_python.exists() or not os.access(release_python, os.X_OK):
             raise RuntimeError(f"release virtualenv python is missing after setup: {release_python}")
         _run_required(
@@ -4138,16 +4023,13 @@ def _ensure_release_runtime(
             ]
         )
         runtime_prepare["bot_runtime"] = _ensure_bot_runtime(target_dir, run_cmd, operations)
-        _validate_optional_runtime(
-            target_dir=target_dir, include_pm=include_pm, include_longbridge=include_longbridge,
-            include_position_advice=include_position_advice,
-            run_cmd=run_cmd, operations=operations,
+        _validate_builtin_and_sdk_runtime(
+            target_dir=target_dir,
+            include_feishu=include_feishu,
+            include_longbridge=include_longbridge,
+            run_cmd=run_cmd,
+            operations=operations,
         )
-        _validate_message_runtime(
-            target_dir=target_dir, include_feishu=include_feishu, include_wechat=include_wechat,
-            run_cmd=run_cmd, operations=operations,
-        )
-        _validate_provider_runtime(target_dir=target_dir, selected=provider_plugins, run_cmd=run_cmd, operations=operations)
         shared_venv.touch()
         runtime_prepare["ended_at"] = utc_now_iso()
         runtime_prepare["duration_seconds"] = round(time.monotonic() - started, 3)
@@ -4752,7 +4634,6 @@ def service_upgrade(
     preserve_activation_state: bool = False,
     cleanup_after_upgrade: bool = True,
     cleanup_keep_releases: int = 2,
-    plugin_asset_dir: str | Path | None = None,
     run_cmd: Callable[..., Any] = subprocess.run,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:
@@ -4892,7 +4773,6 @@ def service_upgrade(
 
         target_dir = releases / target
         previous_dir = repo
-        asset_dir = Path(plugin_asset_dir).expanduser().resolve() if plugin_asset_dir is not None else None
         pre_upgrade_profile = _load_service_profile(runtime)
         if has_group_query_deployment(pre_upgrade_profile):
             return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "upgrade",
@@ -4907,11 +4787,7 @@ def service_upgrade(
             else f"reuse existing release dir {target_dir}",
             f"verify bundled interpreter and dependencies at {target_dir}" if bundled else
             f"prepare release runtime at {target_dir / '.venv'} (pip: prepare wheels, install offline, run pip check)",
-            (
-                f"preserve validated managed plugins using official assets from {asset_dir} and verify target loading"
-                if asset_dir is not None
-                else "preserve validated managed plugin selection using exact target release wheels and verify target loading"
-            ),
+            "verify all seven built-in capabilities, zero retired om-*-plugin distributions, and config-selected optional SDKs",
             f"validate {target_dir}",
             "verify the target contains the supported Python Bot runtime",
             f"switch {repo_link} -> {target_dir}",
@@ -4928,8 +4804,24 @@ def service_upgrade(
             planned.append(f"cleanup old releases after successful upgrade, keep {status_base['cleanup_keep_releases']} releases")
         if not confirm:
             position_advice_migration: dict[str, Any] | None = None
+            optional_sdk_selection: dict[str, Any] | None = None
             try:
-                _managed_plugin_selection(previous_dir)
+                if target_dir.exists() or target_dir.is_symlink():
+                    _validate_upgrade_target_dir(
+                        target_dir=target_dir,
+                        releases_root=releases,
+                        expected_version=target,
+                        previous_dir=previous_dir,
+                        require_exists=True,
+                    )
+                    runtime_readiness = _runtime_readiness(release_dir=target_dir)
+                    _validate_v3_upgrade_target_generation(target_dir)
+                else:
+                    runtime_readiness = {"ok": True, "status": "pending_materialization"}
+                if _has_legacy_group_query_plugin_install(previous_dir) or (
+                    target_dir.exists() and _has_legacy_group_query_plugin_install(target_dir)
+                ):
+                    raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
                 position_advice_migration = _plan_position_advice_migration(
                     previous_dir=previous_dir,
                     target_dir=target_dir,
@@ -4937,6 +4829,11 @@ def service_upgrade(
                     run_cmd=run_cmd,
                     operations=operations,
                     record_operations=False,
+                )
+                optional_sdk_selection = _resolve_upgrade_optional_sdks(
+                    runtime_root=runtime,
+                    previous_dir=previous_dir,
+                    profile=pre_upgrade_profile or None,
                 )
                 if position_advice_migration.get("needed"):
                     for market, plan in sorted((position_advice_migration.get("markets") or {}).items()):
@@ -4956,11 +4853,6 @@ def service_upgrade(
                     status_base["preserved_activation_units"] = sorted(
                         preserved_activation_states
                     )
-                runtime_readiness = (
-                    _runtime_readiness(release_dir=target_dir)
-                    if target_dir.exists()
-                    else {"ok": True, "status": "pending_materialization"}
-                )
             except ServiceTransitionError as exc:
                 return {
                     **status_base,
@@ -4987,6 +4879,7 @@ def service_upgrade(
                 "planned_operations": planned,
                 "version_check": check,
                 "runtime_readiness": runtime_readiness,
+                "optional_sdk_selection": optional_sdk_selection,
                 "position_advice_migration": _public_position_advice_migration_summary(position_advice_migration),
                 "operations": operations,
             }
@@ -5023,7 +4916,10 @@ def service_upgrade(
         try:
             if lock_error is not None:
                 raise lock_error
-            managed_plugins = _managed_plugin_selection(previous_dir)
+            if _has_legacy_group_query_plugin_install(previous_dir) or (
+                target_dir.exists() and _has_legacy_group_query_plugin_install(target_dir)
+            ):
+                raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
             if (preserve_activation_state or pre_upgrade_profile.get("service_provider") == "launchd") and pre_upgrade_profile:
                 preserved_activation_states = (
                     capture_preserved_timer_activation_states(
@@ -5046,6 +4942,16 @@ def service_upgrade(
                         "ok": True,
                     }
                 )
+            if target_dir.exists() or target_dir.is_symlink():
+                _validate_upgrade_target_dir(
+                    target_dir=target_dir,
+                    releases_root=releases,
+                    expected_version=target,
+                    previous_dir=previous_dir,
+                    require_exists=True,
+                )
+                runtime_readiness = _runtime_readiness(release_dir=target_dir)
+                _validate_v3_upgrade_target_generation(target_dir)
             releases.mkdir(parents=True, exist_ok=True)
             if target_dir.exists() and bundled != _is_runtime_bundle(target_dir):
                 raise ServiceTransitionError("target installation kind differs from current", status="installation_kind_mismatch", remediation=[])
@@ -5070,6 +4976,15 @@ def service_upgrade(
                     run_cmd=run_cmd,
                     operations=operations,
                 )
+            _validate_upgrade_target_dir(
+                target_dir=target_dir,
+                releases_root=releases,
+                expected_version=target,
+                previous_dir=previous_dir,
+                require_exists=True,
+            )
+            runtime_readiness = _runtime_readiness(release_dir=target_dir)
+            _validate_v3_upgrade_target_generation(target_dir)
             write_upgrade_status(
                 runtime_root=runtime,
                 payload={
@@ -5092,24 +5007,17 @@ def service_upgrade(
                 operations=operations,
                 record_operations=True,
             )
-            target_is_builtin_pa = _position_advice_release_kind(target_dir) == "builtin_v2"
-            include_pm, include_longbridge, include_position_advice = _installed_optional_packages(
-                previous_dir=previous_dir, run_cmd=run_cmd, operations=operations,
+            optional_sdk_selection = _resolve_upgrade_optional_sdks(
+                runtime_root=runtime,
+                previous_dir=previous_dir,
+                profile=pre_upgrade_profile or None,
             )
-            include_pm = "pm" not in managed_plugins and include_pm
-            if target_is_builtin_pa:
-                managed_plugins = [key for key in managed_plugins if key != "position-advice"]
-                include_position_advice = False
-            else:
-                include_position_advice = "position-advice" not in managed_plugins and include_position_advice
-            include_feishu, include_wechat = _message_package_selection(
-                previous_dir=previous_dir, runtime_root=runtime, run_cmd=run_cmd, operations=operations,
-            )
-            include_feishu = include_feishu and "feishu" not in managed_plugins
-            include_wechat = include_wechat and "wechat" not in managed_plugins
-            managed_plugins, provider_plugins = _provider_upgrade_selection(
-                previous_dir=previous_dir, target_dir=target_dir, runtime_root=runtime, managed=managed_plugins,
-                run_cmd=run_cmd, operations=operations,
+            _cleanup_target_legacy_plugin_stores(
+                target_dir=target_dir,
+                releases_root=releases,
+                previous_dir=previous_dir,
+                expected_version=target,
+                operations=operations,
             )
             runtime_prepare = _ensure_release_runtime(
                 target_dir=target_dir,
@@ -5117,17 +5025,10 @@ def service_upgrade(
                 cache_root=cache,
                 run_cmd=run_cmd,
                 operations=operations,
-                include_pm=include_pm,
-                include_longbridge=include_longbridge,
-                include_position_advice=include_position_advice,
-                include_feishu=include_feishu, include_wechat=include_wechat,
-                provider_plugins=provider_plugins,
+                include_feishu=bool(optional_sdk_selection.get("include_feishu")),
+                include_longbridge=bool(optional_sdk_selection.get("include_longbridge")),
             )
-            _preserve_managed_plugins(
-                target_dir=target_dir, previous_dir=previous_dir, selected=managed_plugins,
-                run_cmd=run_cmd, operations=operations,
-                asset_dir=asset_dir,
-            )
+            runtime_prepare["optional_sdk_selection"] = optional_sdk_selection
             write_upgrade_status(
                 runtime_root=runtime,
                 payload={
@@ -5595,12 +5496,42 @@ def service_rollback(
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
         previous_profile = _load_service_profile(runtime)
-        if has_group_query_deployment(previous_profile) or _has_legacy_group_query_plugin_install(repo):
+        if has_group_query_deployment(previous_profile) or _has_legacy_group_query_plugin_install(repo) or _has_legacy_group_query_plugin_install(target_dir):
             return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "rollback",
                     "confirmed": bool(confirm), "changed": False, "operations": []}
+        target_generation, target_catalog_schema = "none", None
+        repo_generation = "none"
+        if lock_error is None:
+            try:
+                runtime_readiness = _runtime_readiness(release_dir=target_dir)
+            except ServiceTransitionError as exc:
+                return {
+                    **status_base,
+                    "ok": False,
+                    "status": exc.status,
+                    "changed": False,
+                    "target_dir": str(target_dir),
+                    "remediation": exc.remediation,
+                    "error": str(exc),
+                    "operations": operations,
+                }
+            try:
+                target_generation, target_catalog_schema, _ = classify_release_generation(target_dir)
+                repo_generation, _repo_schema, _ = classify_release_generation(repo)
+            except (OSError, UnicodeError, SyntaxError, ValueError, TypeError) as exc:
+                return {
+                    **status_base,
+                    "ok": False,
+                    "status": "unsupported_target_release",
+                    "changed": False,
+                    "target_dir": str(target_dir),
+                    "error": f"cannot determine rollback release generation: {exc}",
+                    "remediation": ["Verify target_dir and current release contain a valid OM capability catalog."],
+                    "operations": operations,
+                }
         if (
-            _position_advice_release_kind(target_dir) == "builtin_v2"
-            and _position_advice_release_kind(repo) != "builtin_v2"
+            target_generation in {"v2_mixed", "v3_builtin"}
+            and repo_generation not in {"v2_mixed", "v3_builtin"}
         ):
             return {
                 **status_base,
@@ -5630,8 +5561,19 @@ def service_rollback(
                     status_base["preserved_activation_units"] = sorted(
                         preserved_activation_states
                     )
-                _managed_plugin_selection(target_dir)
-                runtime_readiness = _runtime_readiness(release_dir=target_dir)
+                if target_generation == "v3_builtin":
+                    _resolve_upgrade_optional_sdks(
+                        runtime_root=runtime,
+                        previous_dir=repo,
+                        profile=previous_profile or None,
+                    )
+                else:
+                    _validate_historical_rollback_target(
+                        target_dir=target_dir,
+                        confirm=False,
+                        run_cmd=run_cmd,
+                        operations=operations,
+                    )
             except ServiceTransitionError as exc:
                 return {
                     **status_base,
@@ -5652,7 +5594,11 @@ def service_rollback(
                 "target_dir": str(target_dir),
                 "warnings": [] if repo_root_is_symlink else ["confirmed rollback requires repo_root to be a current symlink"],
                 "planned_operations": [
-                    "validate the rollback target's managed plugins and pip-owned providers using its interpreter",
+                    (
+                        "validate the rollback target's built-in capabilities, zero retired om-*-plugin distributions, and optional SDKs"
+                        if target_catalog_schema == 3
+                        else "validate the historical rollback target's plugins using its own interpreter (read-only)"
+                    ),
                     f"stage and validate runtime configs with {target_dir}",
                     "verify the rollback target contains the supported Python Bot runtime",
                     f"switch {repo_link} -> {target_dir}",
@@ -5704,15 +5650,27 @@ def service_rollback(
                     }
                 )
             runtime_readiness = _runtime_readiness(release_dir=target_dir)
-            managed_plugins = _managed_plugin_selection(target_dir)
-            _validate_target_managed_plugins(
-                target_dir=target_dir, selected=managed_plugins,
-                run_cmd=run_cmd, operations=operations,
-            )
-            _validate_rollback_pip_providers(
-                target_dir=target_dir, managed=managed_plugins,
-                run_cmd=run_cmd, operations=operations,
-            )
+            if target_generation == "v3_builtin":
+                rollback_sdks = _resolve_upgrade_optional_sdks(
+                    runtime_root=runtime,
+                    previous_dir=repo,
+                    profile=previous_profile or None,
+                )
+                _validate_builtin_and_sdk_runtime(
+                    target_dir=target_dir,
+                    include_feishu=bool(rollback_sdks.get("include_feishu")),
+                    include_longbridge=bool(rollback_sdks.get("include_longbridge")),
+                    run_cmd=run_cmd,
+                    operations=operations,
+                    allow_extra_optional_sdks=True,
+                )
+            else:
+                _validate_historical_rollback_target(
+                    target_dir=target_dir,
+                    confirm=True,
+                    run_cmd=run_cmd,
+                    operations=operations,
+                )
             runtime_config_prepare = _prepare_runtime_configs_for_release(
                 previous_dir=repo,
                 target_dir=target_dir,

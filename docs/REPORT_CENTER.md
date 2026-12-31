@@ -139,7 +139,7 @@ om report schedule [--format text|json]
 
 - 复用现有飞书应用通道：`src/application/channels/feishu_notification.py` 的 `send_feishu_app_message`（与 daily brief 同一个发送实现），不新增 HTTP 客户端，也不新增凭证。
 - 目标与凭证来自现有 Bot 设置：`OM_FEISHU_BOT_APP_ID`、`OM_FEISHU_BOT_APP_SECRET`、`OM_FEISHU_BOT_USER_OPEN_ID`。launchd 不读 shell profile，因此 plist 通过 `OM_ENV_FILE` 指向实例 env 文件（本机为 `.env/options-monitor.env`）。
-- 飞书 SDK 来自可选插件；未执行 `om plugins install feishu --confirm`（或源码环境的 pip 安装）时，投递记录为 skipped，报告照常生成。
+- 飞书 REST 发送由内置 `src/application/plugins/feishu/bot.py` 实现（标准库，无需 `lark-oapi`）；未配置通道或通道不可用时，投递记录为 skipped，报告照常生成。
 - 幂等键由 `report_id + run_id` 派生，同一 run 重试不会重复发消息。
 
 `run.json` 的 `delivery` 有三种终态：

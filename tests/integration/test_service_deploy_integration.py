@@ -3322,6 +3322,12 @@ def test_service_rollback_preserves_paused_timer_snapshot(
     }
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
+        if (
+            len(command) >= 5
+            and list(command[1:4]) == ["-I", "-B", "-c"]
+            and "detect_retired_plugin_distributions" in str(command[4])
+        ):
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         child_calls.append(list(command))
         if child_error:
             return subprocess.CompletedProcess(command, 2, stdout=json.dumps({
@@ -3590,9 +3596,13 @@ def test_service_rollback_switches_current_symlink(tmp_path: Path) -> None:
     (v100 / "VERSION").write_text("1.0.0\n", encoding="utf-8")
     (v100 / "src/application/bot").mkdir(parents=True, exist_ok=True)
     (v100 / "src/application/bot/runtime.py").write_text("# Python Bot fixture\n", encoding="utf-8")
+    (v100 / "domain/domain").mkdir(parents=True, exist_ok=True)
+    (v100 / "domain/domain/close_advice.py").write_text("def evaluate_close_advice(inp): return {}\n", encoding="utf-8")
     (v101 / "VERSION").write_text("1.0.1\n", encoding="utf-8")
     (v101 / "src/application/bot").mkdir(parents=True, exist_ok=True)
     (v101 / "src/application/bot/runtime.py").write_text("# Python Bot fixture\n", encoding="utf-8")
+    (v101 / "domain/domain").mkdir(parents=True, exist_ok=True)
+    (v101 / "domain/domain/close_advice.py").write_text("def evaluate_close_advice(inp): return {}\n", encoding="utf-8")
     current = install / "current"
     current.symlink_to(v101, target_is_directory=True)
     runtime = tmp_path / "runtime"
@@ -4716,12 +4726,13 @@ def transition_case(monkeypatch, tmp_path):
                 assert Path(kwargs["cwd"]) == current.resolve()
                 assert "m.distribution(name)" in command[3]
                 return result(stdout="[false, false, false]\n")
-            if len(command) == 8 and command[1:3] == ["-I", "-c"]:
-                target = Path(command[4])
+            if len(command) == 10 and command[1:4] == ["-I", "-B", "-c"]:
+                target = Path(command[5])
                 assert Path(command[0]) == target / ".venv/bin/python"
                 assert Path(kwargs["cwd"]) == target
-                assert command[5:] == ["false", "false", "false"]
-                assert "load_portfolio_management_client_class" in command[3]
+                assert command[6:8] == ["false", "false"]
+                assert command[8] in {"false", "true"}
+                assert "detect_retired_plugin_distributions" in command[4]
                 assert current.resolve() != target
                 return result()
             if command[:3] == [CURRENT_PYTHON, "-m", "venv"]:

@@ -10,7 +10,6 @@ from pathlib import Path
 
 import pytest
 
-from plugin_release_helpers import publication
 from scripts import release_check
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -125,11 +124,8 @@ class ReleaseAPI:
         self.writes.append(command)
 
 
-def _upload_core_assets(api: ReleaseAPI, base_dir: Path) -> tuple[dict, Path, Path, Path, Path]:
-    plugins_dir = base_dir / "plugins"
-    catalog = publication(plugins_dir)
-    for name in ["om-plugins.json", "om-plugins.md"] + [p["asset"] for p in catalog["plugins"]]:
-        api.upload(name, (plugins_dir / name).read_bytes())
+def _upload_core_assets(api: ReleaseAPI, base_dir: Path) -> tuple[Path, Path, Path]:
+    base_dir.mkdir(parents=True, exist_ok=True)
     archive_path = base_dir / f"options-monitor-{TAG}.tar.gz"
     schema_path = base_dir / "om-schema.json"
     version_path = base_dir / "VERSION"
@@ -142,7 +138,7 @@ def _upload_core_assets(api: ReleaseAPI, base_dir: Path) -> tuple[dict, Path, Pa
         ("VERSION", version_path),
     ):
         api.upload(name, path.read_bytes())
-    return catalog, plugins_dir, archive_path, schema_path, version_path
+    return archive_path, schema_path, version_path
 
 
 def test_local_rehearsal_universal_core_assets_readback_and_ready(tmp_path, publisher):
@@ -156,8 +152,8 @@ def test_local_rehearsal_universal_core_assets_readback_and_ready(tmp_path, publ
         return io.BytesIO(json.dumps(api.get(request.full_url.removeprefix(origin))).encode())
 
     http = publisher.checks.GitHubReads("synthetic", open_url=open_url)
-    _, plugins, archive_path, schema_path, version_path = _upload_core_assets(api, tmp_path)
-    expected_core_count = 5 + len(publisher.checks.OFFICIAL_PLUGINS)
+    archive_path, schema_path, version_path = _upload_core_assets(api, tmp_path)
+    expected_core_count = 3
     assert len(api.assets) == expected_core_count
     required, hashed = publisher.checks.core_publication_assets(TAG)
     assert len(required) == expected_core_count and hashed == required
@@ -167,7 +163,6 @@ def test_local_rehearsal_universal_core_assets_readback_and_ready(tmp_path, publ
         http,
         TAG,
         SHA,
-        plugin_dir=plugins,
         archive_path=archive_path,
         schema_path=schema_path,
         version_path=version_path,
@@ -186,14 +181,14 @@ def test_local_rehearsal_universal_core_assets_readback_and_ready(tmp_path, publ
 
 
 @pytest.mark.parametrize("damage", [
-    "missing_tarball", "missing_schema", "missing_version", "missing_catalog", "missing_wheel",
+    "missing_tarball", "missing_schema", "missing_version",
     "tarball_digest_missing", "tarball_digest_mismatch", "tarball_size_mismatch",
-    "schema_digest_missing", "version_digest_missing", "plugin_digest_missing",
+    "schema_digest_missing", "version_digest_missing",
     "zero_size", "uploading", "duplicate", "tag",
 ])
 def test_ready_and_readback_reject_incomplete_or_tampered_core_assets(tmp_path, publisher, damage):
     api = ReleaseAPI(publisher)
-    _, plugins, archive_path, schema_path, version_path = _upload_core_assets(api, tmp_path)
+    archive_path, schema_path, version_path = _upload_core_assets(api, tmp_path)
     tarball_name = f"options-monitor-{TAG}.tar.gz"
     if damage == "missing_tarball":
         api.assets = [a for a in api.assets if a["name"] != tarball_name]
@@ -201,11 +196,6 @@ def test_ready_and_readback_reject_incomplete_or_tampered_core_assets(tmp_path, 
         api.assets = [a for a in api.assets if a["name"] != "om-schema.json"]
     elif damage == "missing_version":
         api.assets = [a for a in api.assets if a["name"] != "VERSION"]
-    elif damage == "missing_catalog":
-        api.assets = [a for a in api.assets if a["name"] != "om-plugins.json"]
-    elif damage == "missing_wheel":
-        wheel = next(a for a in api.assets if a["name"].endswith(".whl"))
-        api.assets.remove(wheel)
     elif damage == "tarball_digest_missing":
         del next(a for a in api.assets if a["name"] == tarball_name)["digest"]
     elif damage == "tarball_digest_mismatch":
@@ -216,9 +206,6 @@ def test_ready_and_readback_reject_incomplete_or_tampered_core_assets(tmp_path, 
         del next(a for a in api.assets if a["name"] == "om-schema.json")["digest"]
     elif damage == "version_digest_missing":
         del next(a for a in api.assets if a["name"] == "VERSION")["digest"]
-    elif damage == "plugin_digest_missing":
-        wheel = next(a for a in api.assets if a["name"].endswith(".whl"))
-        del wheel["digest"]
     elif damage == "zero_size":
         api.assets[0]["size"] = 0
     elif damage == "uploading":
@@ -233,7 +220,6 @@ def test_ready_and_readback_reject_incomplete_or_tampered_core_assets(tmp_path, 
             api,
             TAG,
             SHA,
-            plugin_dir=plugins,
             archive_path=archive_path,
             schema_path=schema_path,
             version_path=version_path,

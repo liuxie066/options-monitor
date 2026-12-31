@@ -2947,19 +2947,19 @@ def test_r2_p2_4_real_broker_futu_plugin_and_futu_gateway_preserve_original_and_
     monkeypatch, caplog
 ) -> None:
     """Real broker-futu plugin and FutuGateway.close() must never mask original/control errors or swallow close errors."""
-    import om_broker_futu
+    from src.application.plugins import broker_futu
     from src.infrastructure.fetch_control import _FetchControlTimeout
 
-    loaded_plugin_path = Path(str(om_broker_futu.__file__))
+    loaded_plugin_path = Path(str(broker_futu.__file__))
     repo_plugin_path = (
         Path(__file__).resolve().parents[1]
-        / "plugins"
-        / "broker-futu"
         / "src"
-        / "om_broker_futu"
+        / "application"
+        / "plugins"
+        / "broker_futu"
         / "__init__.py"
     )
-    assert loaded_plugin_path.as_posix().endswith("om_broker_futu/__init__.py")
+    assert loaded_plugin_path.as_posix().endswith("broker_futu/__init__.py")
     assert loaded_plugin_path.read_text(encoding="utf-8") == repo_plugin_path.read_text(encoding="utf-8")
     monkeypatch.setattr(opend_watchdog, "port_open", lambda *_a, **_k: True)
 

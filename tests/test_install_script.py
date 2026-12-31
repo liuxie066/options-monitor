@@ -73,7 +73,10 @@ for arg in "$@"; do
   previous_arg="$arg"
   dest="$arg"
 done
-mkdir -p "$dest/requirements" "$dest/constraints" "$dest/src/application/bot" "$dest/scripts" "$dest/plugins/portfolio-management"
+mkdir -p "$dest/requirements" "$dest/constraints" "$dest/src/application/bot" "$dest/scripts"
+mkdir -p "$dest/src/application/plugins/pm" "$dest/src/application/plugins/feishu" "$dest/src/application/plugins/wechat"
+mkdir -p "$dest/src/application/plugins/market_opend" "$dest/src/application/plugins/broker_futu" "$dest/src/application/plugins/broker_longbridge"
+mkdir -p "$dest/domain/domain/position_advice"
 mkdir -p "$dest/.agents/skills/private" "$dest/src/nested" "$dest/.git"
 printf 'Private developer instructions\n' > "$dest/AGENTS.md"
 printf 'Private developer instructions\n' > "$dest/CLAUDE.md"
@@ -83,6 +86,46 @@ printf 'Git metadata required by update\n' > "$dest/.git/config"
 : > "$dest/src/__init__.py"
 : > "$dest/src/application/__init__.py"
 : > "$dest/src/application/bot/__init__.py"
+: > "$dest/src/application/plugins/__init__.py"
+: > "$dest/domain/__init__.py"
+: > "$dest/domain/domain/__init__.py"
+for p in pm feishu wechat market_opend broker_futu broker_longbridge; do
+  : > "$dest/src/application/plugins/$p/__init__.py"
+done
+: > "$dest/src/application/plugins/pm/client.py"
+: > "$dest/src/application/plugins/feishu/bot.py"
+: > "$dest/src/application/plugins/feishu/ws_client.py"
+: > "$dest/src/application/plugins/wechat/ilink_client.py"
+: > "$dest/src/application/plugins/market_opend/upgrade.py"
+: > "$dest/domain/domain/position_advice/__init__.py"
+: > "$dest/domain/domain/position_advice/policy.py"
+cat > "$dest/src/application/plugin_runtime.py" <<'PYRT'
+PLUGIN_CATALOG_SCHEMA_VERSION = 3
+PLUGIN_CATALOG = {
+    "schema_version": 3,
+    "plugins": {
+        "pm": {"delivery": "builtin", "distribution": "om-pm-plugin", "module": "src.application.plugins.pm", "submodules": ("client",)},
+        "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "domain.domain.position_advice", "submodules": ("policy",)},
+        "feishu": {"delivery": "builtin", "distribution": "om-feishu-channel-plugin", "module": "src.application.plugins.feishu", "submodules": ("bot", "ws_client")},
+        "wechat": {"delivery": "builtin", "distribution": "om-wechat-channel-plugin", "module": "src.application.plugins.wechat", "submodules": ("ilink_client",)},
+        "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend", "kind": "market", "submodules": ("upgrade",)},
+        "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu", "kind": "broker"},
+        "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge", "kind": "broker"},
+    },
+}
+PLUGINS = PLUGIN_CATALOG["plugins"]
+def builtin_plugin_available(plugin_id, *, repo_root=None): return plugin_id in PLUGINS
+def detect_retired_plugin_distributions(): return []
+def validate_plugin_import(plugin_id, *, require_optional_sdk=True): return None
+def validate_feishu_sdk(): return None
+def validate_longbridge_sdk(*, repo_root=None): return None
+PYRT
+cat > "$dest/src/application/optional_sdk_selection.py" <<'PYSDKMOD'
+class OptionalSdkSelectionError(ValueError):
+    pass
+def resolve_install_effective_sdk_selection(**kwargs):
+    return {"include_feishu": False, "include_longbridge": False}
+PYSDKMOD
 : > "$dest/VERSION"
 if [[ -n "${FAKE_RELEASE_PATCH:-}" ]]; then
   printf '9.9.%s\\n' "$FAKE_RELEASE_PATCH" > "$dest/VERSION"
@@ -92,10 +135,11 @@ fi
 : > "$dest/requirements.txt"
 : > "$dest/constraints.txt"
 : > "$dest/requirements/server.txt"
+: > "$dest/requirements/feishu.txt"
+: > "$dest/requirements/longbridge.txt"
 : > "$dest/constraints/server.txt"
-printf './plugins/portfolio-management\n' > "$dest/requirements/dev.txt"
+printf 'target release\n' > "$dest/requirements/dev.txt"
 : > "$dest/constraints/dev.txt"
-printf 'target release\n' > "$dest/plugins/portfolio-management/package-fixture"
 cat > "$dest/om" <<'SH'
 #!/usr/bin/env bash
 printf 'fake om %s\\n' "$*"
@@ -127,6 +171,9 @@ printf '{"tag_name":"v9.9.10"}\\n'
     )
     fake_python = """#!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "-I" || "${1:-}" == "-" ]]; then
+  exec "${FAKE_REAL_PYTHON:?}" "$@"
+fi
 if [[ "${1:-}" == "-c" ]]; then
   if [[ "$2" == *"sys.version_info"* ]]; then
     printf '3.12.0\n'
@@ -152,14 +199,16 @@ if [[ "${1:-}" == "-m" && "${2:-}" == "venv" ]]; then
   cat > "$venv/bin/pip" <<'SH'
 #!/usr/bin/env bash
 if [[ "$*" == *"/requirements/dev.txt"* ]]; then
-  cat ./plugins/portfolio-management/package-fixture > "${FAKE_DEV_INSTALL_LOG:?}" || exit 34
+  cat ./requirements/dev.txt > "${FAKE_DEV_INSTALL_LOG:?}" || exit 34
 fi
 exit 0
 SH
   cat > "$venv/bin/python" <<'SH'
 #!/usr/bin/env bash
-printf 'python import smoke\n' >> "${FAKE_SMOKE_LOG:?}"
-[[ "${FAKE_SMOKE_FAIL:-0}" != "1" ]] || exit 32
+if [[ "$*" == *"host_store"* ]]; then
+  printf 'python import smoke\n' >> "${FAKE_SMOKE_LOG:?}"
+  [[ "${FAKE_SMOKE_FAIL:-0}" != "1" ]] || exit 32
+fi
 exec "${FAKE_REAL_PYTHON:?}" "$@"
 SH
   chmod +x "$venv/bin/pip" "$venv/bin/python"
@@ -383,7 +432,7 @@ def _transaction_fixture(tmp_path: Path, layout: str) -> tuple[dict[str, str], l
                 marker = f"# options-monitor managed wrapper\n# target-prefix: {old.parent}\n" if layout == "managed" else ""
                 _write_executable(wrapper, f'#!/usr/bin/env bash\n{marker}exec "{target}" "$@"\n')
                 wrapper.chmod(mode)
-        if layout in {"unmanaged", "symlink"}:
+        if layout in {"managed", "unmanaged", "symlink"}:
             extra.append("--force-cli-wrapper")
     _transaction_fault_tools(tmp_path, env)
     env["FAKE_RELEASE_PATCH"] = "10"
@@ -845,6 +894,9 @@ def test_install_script_rejects_incompatible_explicit_python(tmp_path: Path) -> 
         tmp_path / "python3.11",
         """#!/usr/bin/env bash
 set -euo pipefail
+if [[ "${1:-}" == "-I" || "${1:-}" == "-" ]]; then
+  exec "${FAKE_REAL_PYTHON:?}" "$@"
+fi
 if [[ "${1:-}" == "-c" ]]; then
   printf '3.11.9\n'
   exit 42

@@ -7,14 +7,11 @@ account access or changes freshness, retry, cancellation or resource budgets.
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import Any, TYPE_CHECKING
-
-if TYPE_CHECKING:
-    from om_market_opend import OpenDMarketDataProvider
+from typing import Any
 
 
 __all__ = [
-    "OpenDMarketDataProvider",
+    "OpenDMarketDataProvider",  # noqa: F822
     "resolve_market_data_provider",
     "require_market_data_provider",
     "provider_by_name",

@@ -21,8 +21,8 @@
   无可靠费用表时费用未知，不能套富途规则或默认零，因此含该费用的终值可为 partial。
 - PM 补充仍请求 scoped `non_futu` 证据；直接读取的长桥与 PM 同账户、规范化券商
   相同的镜像行排除，防止重复。其他账户或其他券商不跨域去重。
-- PM HTTP transport 从核心移到独立安装包 `om-pm-plugin`。PM 与 Holdings 开关关闭时
-  不载入插件、不请求服务；开启缺包明确不可用，保留已核验的直接券商基线并标记缺口。
+- PM HTTP transport 内置于 `src/application/plugins/pm`，按需懒加载。PM 与 Holdings 开关关闭时
+  不载入模块、不请求服务；开启但不可用时明确报错，保留已核验的直接券商基线并标记缺口。
 
 归属：`broker_provider.py` 选择、`portfolio_context_service.py` 资格、
 `risk_capacity.broker_capacity_binding` 身份、现有领域情景函数计算。没有第二套容量或估值引擎。

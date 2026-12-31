@@ -135,12 +135,12 @@ def test_workflows_wire_real_uv_verify_without_breaking_guardrails_topology():
     assert '--python "$(command -v python3.12)"' in check_steps[verify_idx]["run"]
 
     rel_steps = reusable["jobs"]["release"]["steps"]
-    plugin_verify_idx = next(i for i, s in enumerate(rel_steps) if s.get("name") == "Verify official plugin publication set")
+    archive_verify_idx = next(i for i, s in enumerate(rel_steps) if s.get("name") == "Verify source archive Python Bot")
     rel_uv_idx = next(i for i, s in enumerate(rel_steps) if s.get("name") == "Set up uv")
     rel_verify_idx = next(i for i, s in enumerate(rel_steps) if s.get("name") == "Verify real uv isolated install")
     before_pub_idx = next(i for i, s in enumerate(rel_steps) if s.get("name") == "Require current CodeQL and tag evidence")
     publish_idx = next(i for i, s in enumerate(rel_steps) if s.get("id") == "publish")
-    assert plugin_verify_idx < rel_uv_idx < rel_verify_idx < before_pub_idx < publish_idx
+    assert archive_verify_idx < rel_uv_idx < rel_verify_idx < before_pub_idx < publish_idx
     assert rel_steps[rel_uv_idx]["uses"] == PINNED_SETUP_UV
     assert rel_steps[rel_uv_idx]["with"]["version"] == EXPECTED_UV_VERSION
     assert rel_steps[rel_uv_idx]["with"]["checksum"] == EXPECTED_LINUX_UV_SHA256

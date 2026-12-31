@@ -376,20 +376,34 @@ def run_verification(
         version_err = artifacts / "version-verbose.stderr"
         probe_out = artifacts / "probe.json"
         probe_code = (
-            "import json, os, sys; "
-            "from pathlib import Path; "
-            "import src.interfaces.cli.main as cli_main; "
-            "import src.application.plugin_runtime as pr; "
-            "payload = {"
-            "'cwd': str(Path.cwd().resolve()), "
-            "'runtime_root': os.environ.get('OM_RUNTIME_ROOT'), "
-            "'sys_prefix': str(Path(sys.prefix).resolve()), "
-            "'sys_executable': sys.executable, "
-            "'cli_main_file': str(Path(cli_main.__file__).resolve()), "
-            "'plugin_runtime_file': str(Path(pr.__file__).resolve()), "
-            "'market_opend_installed': pr.plugin_installed('market-opend')"
-            "}; "
-            "print(json.dumps(payload))"
+            "import importlib.metadata as m, json, os, sys\n"
+            "from pathlib import Path\n"
+            "import src.interfaces.cli.main as cli_main\n"
+            "import src.application.plugin_runtime as pr\n"
+            "def _has_dist(name):\n"
+            "    try:\n"
+            "        m.distribution(name)\n"
+            "        return True\n"
+            "    except m.PackageNotFoundError:\n"
+            "        return False\n"
+            "payload = {\n"
+            "    'cwd': str(Path.cwd().resolve()),\n"
+            "    'runtime_root': os.environ.get('OM_RUNTIME_ROOT'),\n"
+            "    'sys_prefix': str(Path(sys.prefix).resolve()),\n"
+            "    'sys_executable': sys.executable,\n"
+            "    'cli_main_file': str(Path(cli_main.__file__).resolve()),\n"
+            "    'plugin_runtime_file': str(Path(pr.__file__).resolve()),\n"
+            "    'catalog_schema': pr.PLUGIN_CATALOG_SCHEMA_VERSION,\n"
+            "    'builtin_plugins': {k: pr.builtin_plugin_available(k) for k in pr.PLUGINS},\n"
+            "    'retired_distributions': pr.detect_retired_plugin_distributions(),\n"
+            "    'lark_oapi_installed': _has_dist('lark-oapi'),\n"
+            "    'longbridge_installed': _has_dist('longbridge'),\n"
+            "    'lark_oapi_imported': 'lark_oapi' in sys.modules,\n"
+            "    'longbridge_imported': 'longbridge' in sys.modules,\n"
+            "    'custom_meta_path_finders': [type(f).__name__ for f in sys.meta_path if 'OfficialPlugin' in type(f).__name__ or 'BuiltinLegacyAlias' in type(f).__name__],\n"
+            "    'market_opend_installed': pr.plugin_installed('market-opend'),\n"
+            "}\n"
+            "print(json.dumps(payload))\n"
         )
         shell_script = " && ".join([
             printed_run_cmd,
@@ -442,7 +456,20 @@ def run_verification(
         if Path(probe_data["plugin_runtime_file"]).resolve() != expected_pr:
             raise RuntimeError(f"plugin_runtime origin mismatch: {probe_data['plugin_runtime_file']} != {expected_pr}")
         if probe_data.get("market_opend_installed") is not True:
-            raise RuntimeError("default market-opend plugin was not installed in isolated uv release")
+            raise RuntimeError("default market-opend capability was not available in isolated uv release")
+        if probe_data.get("catalog_schema") != 3:
+            raise RuntimeError(f"unexpected plugin catalog schema: {probe_data.get('catalog_schema')!r}")
+        builtin_map = probe_data.get("builtin_plugins") or {}
+        if len(builtin_map) != 7 or not all(builtin_map.values()):
+            raise RuntimeError(f"not all built-in capabilities are available: {builtin_map!r}")
+        if probe_data.get("retired_distributions"):
+            raise RuntimeError(f"retired plugin distributions present in isolated venv: {probe_data['retired_distributions']!r}")
+        if probe_data.get("lark_oapi_installed") or probe_data.get("longbridge_installed"):
+            raise RuntimeError("optional SDKs (lark-oapi/longbridge) must not be installed in default uv install")
+        if probe_data.get("lark_oapi_imported") or probe_data.get("longbridge_imported"):
+            raise RuntimeError("optional SDKs (lark_oapi/longbridge) must not be imported on cold start")
+        if probe_data.get("custom_meta_path_finders"):
+            raise RuntimeError(f"unexpected custom sys.meta_path finders: {probe_data['custom_meta_path_finders']!r}")
 
         accepted_main_markers = {
             str(expected_main),
@@ -486,6 +513,9 @@ def run_verification(
             "printed_help_cmds": printed_help_cmds,
             "verified_cli_main_origin": probe_data["cli_main_file"],
             "verified_plugin_runtime_origin": probe_data["plugin_runtime_file"],
+            "verified_builtin_capabilities": sorted(builtin_map),
+            "verified_zero_retired_distributions": True,
+            "verified_zero_optional_sdk_install": True,
             "verified_venv_prefix": probe_data["sys_prefix"],
             "verified_runtime_root": probe_data["runtime_root"],
             "old_wrapper_untouched": True,

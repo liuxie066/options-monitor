@@ -21,10 +21,9 @@ PRODUCT_FILES = {
     "configs/system.json", "configs/examples/config.yaml.example",
     "contracts/portfolio-management/v1.openapi.json",
     "deploy/logrotate/options-monitor.conf.in", "services/systemd/example.service",
-    "requirements/runtime.txt", "requirements/server.txt", "requirements/longbridge.txt",
-    "constraints/runtime.txt", "constraints/server.txt", "constraints/runtime-bundle.txt",
-    "plugins/feishu-channel/pyproject.toml", "plugins/feishu-channel/README.md",
-    "plugins/feishu-channel/src/om_feishu_channel/__init__.py",
+    "requirements/runtime.txt", "requirements/server.txt", "requirements/feishu.txt", "requirements/longbridge.txt",
+    "constraints/runtime.txt", "constraints/server.txt",
+    "src/application/plugins/feishu/__init__.py",
     "docs/INSTALL.md", "docs/TOOL_REFERENCE.md", "docs/future_user_guide.md",
     "docs/DECISION_HISTORY.md", "docs/DECISION_HISTORY_PRD.md",
     "docs/architecture/data-storage-runtime-source-inventory.v1.json",
@@ -38,7 +37,7 @@ DEVELOPER_FILES = {
     "Makefile", "LESSONS.md", "future_developer_tool.py", "future_tools/example.py",
     "reports/example.json", "agent-runtime/example.py", ".tick-tools/example.py",
     "memory/decisions/example.md", "codex/example.md", "release/coverage/example.json",
-    "tests/test_example.py", "plugins/feishu-channel/tests/test_example.py",
+    "tests/test_example.py",
     "src/nested/AGENTS.md", "src/CLAUDE.md", "src/.agents/skills/example.md",
     "src/__pycache__/example.pyc", "requirements/dev.txt", "constraints/dev.txt",
     "scripts/release_acceptance.py", "scripts/release_environment.py", "scripts/release_preflight.sh",
@@ -156,15 +155,13 @@ def test_extracted_product_dependency_inputs_are_complete(extracted_product):
         for row in manifest.read_text().splitlines():
             if row.startswith(("-r ", "-c ")):
                 assert (manifest.parent / row[3:].strip()).is_file(), (manifest, row)
-    from src.application.plugin_runtime import PLUGINS, external_plugin_ids
+    from src.application.plugin_runtime import PLUGINS, builtin_plugin_available, external_plugin_ids
 
-    projects = list(root.glob("plugins/*/pyproject.toml"))
-    expected_sources = {PLUGINS[key]["source"] for key in external_plugin_ids()}
-    assert len(projects) == len(expected_sources)
-    assert {project.parent.name for project in projects} == expected_sources
-    for project in projects:
-        assert (project.parent / "README.md").is_file()
-        assert list((project.parent / "src").rglob("*.py"))
+    assert external_plugin_ids() == ()
+    assert not (root / "plugins").exists()
+    for plugin_id in PLUGINS:
+        assert builtin_plugin_available(plugin_id, repo_root=root), plugin_id
+    assert (root / "requirements/feishu.txt").is_file()
     assert (root / "docs/architecture/data-storage-runtime-source-inventory.v1.json").is_file()
     assert not any(name in file_inventory(root) for name in DEVELOPER_FILES)
     for directory in ("reports", "agent-runtime", ".tick-tools", ".devflow",

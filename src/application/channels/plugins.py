@@ -30,12 +30,15 @@ def channel_plugin_installed(channel: str) -> bool:
 
 def load_channel_plugin(channel: str, module: str | None = None) -> ModuleType:
     channel = canonical_channel(channel)
-    distribution, root = CHANNEL_PACKAGES[channel]
+    plugin_id = CHANNEL_PLUGIN_IDS[channel]
+    _distribution, root = CHANNEL_PACKAGES[channel]
     if not channel_plugin_installed(channel):
-        raise AgentToolError(code="CHANNEL_PLUGIN_NOT_INSTALLED",
-            message=f"{channel} channel requires optional package {distribution}",
-            hint=f"运行 om plugins install {'feishu' if channel == 'feishu' else 'wechat'} 预览安装；确认后加 --confirm，安装不启用")
-    # An installed package's broken dependencies are genuine failures, not absence.
+        raise AgentToolError(
+            code="CHANNEL_PLUGIN_NOT_INSTALLED",
+            message=f"{channel} built-in channel capability ({plugin_id}) is unavailable in this OM release",
+            hint="运行 om plugins list 检查内置能力与可选依赖状态",
+        )
+    # An available capability's broken dependencies are genuine failures, not absence.
     return importlib.import_module(root + (f".{module}" if module else ""))
 
 

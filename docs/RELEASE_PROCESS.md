@@ -41,11 +41,11 @@
 `.gitattributes` 持有源码交付清单。正式通用源码归档和自动升级的 Git 缓存取包均使用
 `git archive`，因此应用同一组 `export-ignore` 规则；新增仓库顶层目录不会自动进入产品包。
 
-保留业务源码、根目录 `SKILL.md`、外置官方插件的源码项目（`plugins/*`；`position-advice` 已内置于 `domain/domain/position_advice/`）、运行及服务端依赖清单、约束、配置示例、服务和部署
+保留业务源码（含内置能力 `src/application/plugins/*` 与 `domain/domain/position_advice/`）、根目录 `SKILL.md`、运行及可选 SDK/服务端依赖清单、约束、配置示例、服务和部署
 资源、许可、版本记录及用户文档。`docs/architecture/` 下供程序读取的资源一并保留。
 源码包的 `scripts/` 只保留 `install.sh`、`python_runtime.sh`、
 `auto_close_schedule.sh`、`release_check.py` 和 `om_root_upgrade.py`（已移除 `install_agent_plugin.sh` 与根 `om-agent`）；`release_check.py` 是源码自动升级切换前的实际校验依赖。
-官方可选插件仍通过独立 wheel 提供。
+全部官方能力均已内置于源码归档，不再构建或发布独立插件 wheel。
 
 测试、CI、Git hooks、开发依赖、代码巡检、审查和计划材料，以及纯开发发布工具不进入安装包。
 `release_acceptance.py`、`release_environment.py` 和 `release_preflight.sh` 留在维护仓库；
@@ -250,14 +250,14 @@ make release-preflight ARGS="--full"
 
 - 当前 Python 解释器和 git 工作区状态
 - 即将运行 full 或 focused 测试时，确认当前环境允许在 `127.0.0.1` 绑定临时监听端口
-- 即将运行 full 或 focused 测试时，核对所选 Python 实际定位的全部本地开发插件：分发版本、加载路径、全部 `.py` 的文件集合和字节必须与当前 checkout 一致
+- 即将运行 full 或 focused 测试时，核对所选 Python 实际定位的全部内置能力路径（`src/application/plugins/*` 与 `domain/domain/position_advice/`）属于当前 checkout、全部 `.py` 字节一致，且当前环境不存在已退役的 `om-*-plugin` distribution 残留
 - `VERSION` / `CHANGELOG.md` / tag metadata
 - 上一稳定 tag 到当前版本的 commit-to-release-note coverage
 - `docs/DEPENDENCY_GRAPH.md` 是否过期
 - agent plugin focused tests
 - 完整 pytest（传 `--full` 时），固定使用四个 worker、按文件分配；worker 崩溃不自动重启
 
-插件环境检查复用现有解释器选择（包括显式 `OM_PYTHON`），只读，不自动安装依赖；失败时先按已经确认的 checkout 在该解释器环境重新安装对应本地插件，再重新预检。允许本 checkout 的 editable 安装，拒绝其他 checkout 的 editable 路径，即使当时字节相同。此检查仅绑定 Python 源文件，不证明 package data。可用所选解释器单独执行 `scripts/release_environment.py`，JSON 会记录 Git HEAD、解释器、实际 package 路径和摘要。只检查 metadata/dependency graph 的现有 `--skip-focused` 路径（不传 `--full`）不会要求全部开发插件，也不会执行新环境探针。
+内置能力与环境检查复用现有解释器选择（包括显式 `OM_PYTHON`），只读，不自动安装依赖；失败时应核对当前 checkout 的 `src/application/plugins/` 与 `domain/domain/position_advice/` 完整性，若提示残留旧 `om-*-plugin` 分发包则卸载旧包或重建 `.venv` 后重新预检。拒绝任何来自其他 checkout 或已退役外置包的分发残留。可用所选解释器单独执行 `scripts/release_environment.py`，JSON 会记录 Git HEAD、解释器、实际模块路径与残留检查摘要。只检查 metadata/dependency graph 的现有 `--skip-focused` 路径（不传 `--full`）不会执行完整运行时探针。
 
 回环探针在依赖安装和 pytest 之前执行。如果 `socket.bind()` 返回
 `PermissionError: [Errno 1] Operation not permitted`，preflight 会明确停止并提示使用允许本机
@@ -345,8 +345,7 @@ Linux/systemd 的源码安装可使用 `scripts/release_acceptance.py` 固定采
 - 使用完整 Git 历史验证 commit-to-release-note coverage，不接受漏项、无理由排除或审阅后夹带代码
 - 渲染只包含目标版本的 Release Notes，并通过 `.github/ci/runtime_release.py prepare-notes` 写入初始 `building` 状态区段
 - 重新校验 release metadata / coverage，并解包验证最终源码归档 `options-monitor-<tag>.tar.gz` 中的 Python Bot runtime 与 CLI 入口
-- 构建并校验 `OFFICIAL_PLUGINS` 清单声明的全部外置官方纯 Python 插件 `.whl`、`om-plugins.json` 与 `om-plugins.md`（`position-advice` 已内置于 OM 核心，不再产出独立 wheel）
-- 发布对应 GitHub Release，一次性上传全部跨平台通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、外置官方插件 `.whl`、`om-plugins.json`、`om-plugins.md`，共 `5 + len(OFFICIAL_PLUGINS)` 项）
+- 发布对应 GitHub Release，一次性上传全部跨平台通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`，全部官方能力已内置于源码归档）
 - 通过 `.github/ci/release_checks.py readback` 对全部核心资产执行远端大小与 SHA-256 回读核对（与本地构建字节逐一比对，并重验 tag 指向精确 commit）
 - 回读通过后由 `.github/ci/runtime_release.py update --state ready` 将 Release 正文更新为 `Status: **ready**` 并回读正文；若发布、回读或收尾任一步失败（含取消），由收尾步骤更新 `Status: **failed**` 并以非零退出阻断假绿
 
@@ -367,17 +366,13 @@ evidence，再用一个严格命名、仅修改 manifest 的 `chore: release <ve
 `reviewed_head`）建立新的发布边界；该修复 PR 同样必须用 rebase merge 或 merge commit 合并，
 之后走手动 `Release from VERSION`。
 
-### 官方可选插件资产
+### 内置官方能力与可选 SDK
 
-当前 Release 由 `scripts/build_plugin_wheels.py` 在临时源码副本中按 `OFFICIAL_PLUGINS` 清单构建全部外置官方纯 Python wheel（`position-advice` 已随 OM 内置，不再发布独立 wheel）；源项目版本不被修改，官方 wheel 版本跟随 OM VERSION。产物为与外置清单一一对应的版本化 `py3-none-any.whl`、`om-plugins.json` 和 `om-plugins.md`，清单及兼容说明绑定精确 OM 版本、tag、commit、Python >=3.12、文件大小和 SHA-256。不存在插件市场或第三方包发现。
-
-PR qualification 构建并校验上述资产；release reusable workflow 构建、上传同一组资产，发布回读逐文件验证摘要、catalog、METADATA、WHEEL、RECORD 及兼容说明。校验 owner 为 `src/application/plugin_release.py`，不会安装或发布。v4.6.9 已正式发布七个 wheel 及清单；v4.6.8 仅发布其中 PM、持仓建议、飞书、微信四个 wheel。每次发布仍须以目标 tag 的实际上传与回读结果为准，不能从源码接线或本地构建推断发布成功。用户可用范围由[安装指南](INSTALL.md#官方可选插件)维护。
-
-用户从 README 的[官方可选插件](INSTALL.md#官方可选插件)进入 `om plugins`。安装仅消费当前稳定版本对应的官方资产，预览不创建持久安装，确认安装不启用配置或改变服务。普通用户不必手动下载源码或使用 pip。
+全部官方能力（`pm`、`position-advice`、`feishu`、`wechat`、`market-opend`、`broker-futu`、`broker-longbridge`）已统一收编为 OM 核心内置懒加载模块（`PLUGIN_CATALOG` schema 3），随源码归档交付，不再构建或发布独立外置 wheel、`om-plugins.json` 或 `om-plugins.md`。`om plugins` 仅保留只读 `list` 查看内置能力状态、可选 SDK 就绪状态及残留旧分发告警；可选第三方 SDK（飞书长连接 `requirements/feishu.txt` 配合 `constraints/server.txt`、长桥 `requirements/longbridge.txt`）由安装器与受控升级按有效配置按需安装。不存在插件市场或第三方包发现。用户可用范围由[安装指南](INSTALL.md#官方可选插件)维护。
 
 ### 通用资产分发与运行包体系退役
 
-原平台预构建 `runtime-bundle` 大包体系（已退役构建脚本、锁文件、平台构建 workflow 及 `guardrails.yml` 中的 `bundles` / `publish-bundles` 编排分支）已随 OM #1609 阶段 2 完整退役。默认安装路径统一由 `scripts/install.sh` 使用 `uv` + 锁定 Python 3.12 直接消费 `ubuntu-latest` 产出的全部通用核心资产（`5 + len(OFFICIAL_PLUGINS)` 项，macOS arm64 / macOS x86_64 / Linux x86_64 共用），安装规则与离线 `--asset-dir` / `--offline` 边界由 [INSTALL](INSTALL.md#默认安装uv与源码安装) 持有。
+原平台预构建 `runtime-bundle` 大包体系与外置插件 wheel 分发体系均已完整退役。默认安装路径统一由 `scripts/install.sh` 使用 `uv` + 锁定 Python 3.12 直接消费 `ubuntu-latest` 产出的全部通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`，macOS arm64 / macOS x86_64 / Linux x86_64 共用），安装规则与离线 `--asset-dir` / `--offline` 边界由 [INSTALL](INSTALL.md#默认安装uv与源码安装) 持有。
 
 #### 观察发布回读状态与重试
 
@@ -386,7 +381,7 @@ Release 正文的 **Release artifacts** 状态区段由 `.github/ci/runtime_rele
 | 状态 | 含义与可见资产 |
 |---|---|
 | `building` | 核心产物正在发布或回读，尚未确认就绪。此时不能宣称 Release 已完成终态核验。 |
-| `ready` | 全部通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`、`OFFICIAL_PLUGINS` 声明的全部外置官方插件 wheel、`om-plugins.json`、`om-plugins.md`）已完成本地字节与远端大小/SHA-256 回读核对，且 tag 指向精确 commit。 |
+| `ready` | 全部通用核心资产（`options-monitor-<tag>.tar.gz`、`VERSION`、`om-schema.json`）已完成本地字节与远端大小/SHA-256 回读核对，且 tag 指向精确 commit。 |
 | `failed` | 核心发布、远端回读或状态收尾失败（含取消）；本次未确认 Release 就绪，收尾步骤落盘 `failed` 后以非零退出阻断假绿。可能有部分资产，不能仅凭单个文件存在就判断成功。 |
 
 发布回读由 `.github/ci/release_checks.py` 负责：`readback` 与 `readback_core` 均将 `core_publication_assets(tag)` 声明的全部核心资产纳入 `hashed_assets` 强制校验远端 `sha256:` 摘要，`readback` 同时核对本地生成的归档、schema、VERSION 与插件资产字节摘要。`scripts/release_check.py --tag <tag>` 负责 VERSION、Changelog、taxonomy 与 delta coverage 元数据门禁。
@@ -447,7 +442,7 @@ GitHub 来源取自当前 checkout remote；已有升级镜像时以镜像对应
 
 运行包分支从已安装 `om.runtime.json` 绑定仓库和平台，使用 GitHub 稳定 Release 查询及精确命名运行包，不走 Git 镜像或依赖安装。下载验证 HTTPS 和 digest/摘要，解包后验证清单身份及完整文件摘要，并用私有解释器自检；声明运行包但损坏时不得回退系统 Python。现有目标也不能跳过验证；bundle→bundle、source→原源码路径，不隐式切换类型。缺资产、校验失败或不支持平台时失败关闭升级入口。
 
-受管插件在切换前由**当前版本**的进程迁移到目标版本，所以旧进程必须能接受目标版本的官方插件目录。含此兼容（允许目录新增当前版本不认识的官方插件）的第一个版本不得同时新增官方插件，否则更早的已安装版本仍会被阻断；仍在更早版本且装有受管插件的主机，在目标版本已物化（例如一次失败尝试留下的 `releases/<版本>` 目录）后，用该目录自带的 `om plugins install <插件> --confirm` 把全部当前受管插件预装到目标版本，再重跑升级。该兼容只容忍新增：内置化或退役官方插件（例如内置 `position-advice` 并退役 `group-query-bot`，使外置 wheel 目录收敛为 6 个官方外置插件）仍会阻断更早版本控制器直接校验目标目录，跨界升级须由目标版本控制器（如 `scripts/om_root_upgrade.py` 调用目标 release 的 `om update apply`）驱动；若旧实例存在遗留 `group-query-bot` 部署或插件目录残留，升级前将按 `group_query_manual_review_required` fail-closed 阻断并要求人工复核。
+从 pre-v3 外置插件版本（离线实证覆盖未修改 `v4.6.124` 原码树，以及 `v4.6.9`/`v4.6.122` 两类 v1 插件 API 形态模拟；更早历史版本如 `v4.6.8` 及之前不在直接单步迁移验证范围内）跨界升级至全内置 v3 版本时，已发布的旧控制器会在切换 `current` 前确定性拒绝，跨界升级须由目标版本控制器（如 `scripts/om_root_upgrade.py` 调用目标 release 的 `om update apply`，或先 `cd` 到新版目录后执行 `./om update apply`）驱动；若旧实例存在遗留 `group-query-bot` 部署或插件目录残留，升级前将按 `group_query_manual_review_required` fail-closed 阻断并要求人工复核。
 
 推荐部署布局：
 
@@ -539,8 +534,7 @@ confirmed 升级/回滚先取得该 guard，再绑定 current、版本、profile
 `files` 的键是相对于 `/etc/systemd/system` 的改写路径，每项含现有文件的 `before` 和
 已审阅目标内容的 `after` SHA-256。先准备并核验已发布的目标源码和解释器，升级入口复用
 `liuxie` 的升级器，仅在本次执行期间代理清单内的修改和 systemd 重启。入口排除两套外部 OpenD。
-使用本地插件包时，在根入口的计划中添加可选的 `"plugin_asset_dir": "/absolute/path/to/assets"`。
-目录须可由部署用户读取。预览和确认使用计划中的同一路径，目标版本及已安装的根入口均须支持此字段。
+外置插件目录参数已随全内置收编退役，升级计划仅接受 `from`、`to`、`profile_sha256`、`files` 四个字段。
 如果预览要求新增、退役、启用服务或变更特殊文件权限，入口会在切换前拒绝升级。
 旧版飞书凭据物化单元会触发额外启动，仅使用没有该单元改写的升级计划。
 确认时入口在读取计划和重新预检前取得项目原有的升级锁。若 `runtime/locks` 已存在但
@@ -629,99 +623,25 @@ liuxie ALL=(root) NOPASSWD: /usr/bin/systemctl restart options-monitor-feishu-ws
 
 Release runtime 依赖安装默认使用 `OM_UPGRADE_INSTALLER=auto`。宿主机有 `uv` 时，用当前运行的 Python 3.12+ 创建环境并通过 `uv pip install` 安装依赖。找不到 uv 或 uv 安装失败时，auto 模式回退到 pip。`OM_UPGRADE_INSTALLER=pip` 可直接选择 pip 路径，`OM_UPGRADE_INSTALLER=uv` 则在 uv 失败时中止。依赖下载缓存默认复用 `_cache/uv` 和 `_cache/pip`。只配置了 `PIP_INDEX_URL` 时，升级会把它映射为 uv 命令的 `UV_INDEX_URL`。
 
-pip 路径在共享虚拟环境缓存未命中时，先用 `pip wheel` 按目标版本的约束统一准备基础、服务端及已选插件的依赖。备包复用 `PIP_CACHE_DIR`，也可通过 `PIP_FIND_LINKS` 使用已有 wheel。安装阶段只读取本次备好的本地 wheel，并执行 `pip check`。需要重新安装的源码插件也先构建 wheel，再离线安装到该 release 的插件目录。备包、安装或校验失败会中止升级，当前 release 链接留在旧版。
+pip 路径在共享虚拟环境缓存未命中时，先用 `pip wheel` 按目标版本的约束统一准备核心、服务端及按有效配置选中的可选 SDK（`requirements/feishu.txt` 配合 `constraints/server.txt`、`requirements/longbridge.txt`）依赖。备包复用 `PIP_CACHE_DIR`，也可通过 `PIP_FIND_LINKS` 使用已有 wheel。安装阶段只读取本次备好的本地 wheel，并执行 `pip check`；全部官方能力已随源码归档内置，不再构建或安装独立源码插件 wheel。备包、安装或校验失败会中止升级，当前 release 链接留在旧版。
 
-同机部署可由部署用户先运行 `python scripts/prepare_wheels.py --wheel-dir <共享目录> -- -r requirements.txt -c constraints.txt`，命令从目标源码目录执行，按实际选用的 server、插件和 SDK 追加依赖和约束。命令默认只从本地 wheel 目录备包。冷缓存可显式加 `--allow-index`，从配置的软件源补齐。每份准备完成的 wheel 原子发布，同名异内容会报错。请使用可信的本地依赖清单和软件源，源码插件本身仍在对应的 release 内构建。使用已验的本地 wheel 集执行离线升级时，为预览和确认传入相同的 `OM_UPGRADE_INSTALLER=pip`、`PIP_NO_INDEX=1` 和本地 `PIP_FIND_LINKS`，并核对控制器实际所需的 pip 和插件构建依赖。
+同机部署可由部署用户先运行 `python scripts/prepare_wheels.py --wheel-dir <共享目录> -- -r requirements.txt -c constraints.txt`，命令从目标源码目录执行，按实际选用的 `server` 与可选 SDK（`requirements/feishu.txt`、`requirements/longbridge.txt`）追加依赖和约束。命令默认只从本地 wheel 目录备包。冷缓存可显式加 `--allow-index`，从配置的软件源补齐。每份准备完成的 wheel 原子发布，同名异内容会报错。请使用可信的本地依赖清单和软件源。使用已验的本地 wheel 集执行离线升级时，为预览和确认传入相同的 `OM_UPGRADE_INSTALLER=pip`、`PIP_NO_INDEX=1` 和本地 `PIP_FIND_LINKS`，并核对控制器实际所需的核心与可选 SDK 依赖。
 
-确认升级时，用当前 release 声明的 Python 隔离读取外置可选包安装元数据（`om-pm-plugin`、`longbridge` 等）。已安装的 PM 扩展从目标 release 的 `plugins/portfolio-management` 安装，Longbridge SDK 按目标 `requirements/longbridge.txt` 安装；pip、uv 及其回退使用同一选择。
-安装选择与配置启用独立：未安装或主动卸载的外置包不会自动补装。内置能力迁移例外是旧 release 没有 PM 插件 `pyproject.toml`、仍有内置 PM 客户端时，沿 service profile 的有效 runtime 配置路径（无 profile 路径时使用 runtime root）读取既有 PM 开关，含受支持的旧别名；已启用则安装新扩展，保持原能力。无法读取所需证据时中止，不把未知状态当作未安装。
+确认升级时，v3 升级控制器不再从旧 `.venv` 或 `.om-plugins/` 探测外置插件，而是由只读选择器 `src/application/optional_sdk_selection.py` 按当前有效部署配置（`service.profile.json`、`config.yaml` 及运行态 JSON 快照；配置不可读/损坏/归属冲突时在切换前 fail closed 阻断）决定是否安装两项可选第三方 SDK：飞书长连接（`requirements/feishu.txt` 配合 `-c constraints/server.txt`，仅当启用飞书入站长连接）与长桥（`requirements/longbridge.txt`，仅当存在活跃 `longbridge` 账户）；关闭不装。pip、uv 及其回退使用同一选择。
 
-`position-advice` 已内置于 OM 核心（`domain/domain/position_advice/`），不再作为外置 wheel 发布，且新配置默认 `close_advice.enabled=false`（`core_risk_enabled` 保持运行层独立，不扩展配置合同）。从旧版本首次升级到内置 `position-advice` 版本采用**新升级控制器首次迁移约定（`om update apply`）**：
+全部官方能力（含 `position-advice`、`pm`、`feishu`、`wechat`、`market-opend`、`broker-futu`、`broker-longbridge`）已内置于 OM 核心（`PLUGIN_CATALOG` schema 3），不再作为外置 wheel 发布，且新配置默认 `close_advice.enabled=false`（`core_risk_enabled` 保持运行层独立，不扩展配置合同）。从旧版本首次升级到全内置 v3 版本采用**新升级控制器首次迁移约定（`om update apply`）**：
 
-- **旧升级器与自动升级 timer 边界（技术前挡）**：
-  - `src/application/plugin_runtime.py` 将静态插件清单升级为带版本的 `PLUGIN_CATALOG = {"schema_version": 2, "plugins": ...}`，运行时仍通过单一来源暴露 `PLUGINS = PLUGIN_CATALOG["plugins"]`。
-  - 既有带 Provider 检查的历史发布版本在切换 `current` 前均调用旧 `_provider_catalog_supported(target_dir)`（强制 AST 字面量 `PLUGINS`）或旧 `plugin_release.validate_catalog(..., allow_additional=True)`（强制旧插件 ID 为目标子集）；因新目标使用 v2 `PLUGIN_CATALOG` 且不再发布 `position-advice` 与已退役 `group-query-bot` 的独立 wheel（外置目录收敛为 6 个官方外置插件），所有历史旧控制器（含旧自动升级 timer、手工、bot/root 控制器）都会在**切换 `current` 之前**安全拒绝，保持旧 `current`、旧配置、旧插件与旧环境可用。更早无 Provider 检查的历史版本（如 `v4.6.8`）也会在切换前因已退役的 `./om-agent spec` 缺失而失败。这在技术上阻止了“旧控制器无受管插件且未装旧 `position-advice`、仅因旧静态 JSON 或显式 `enabled: true` YAML 直升后意外激活内置平仓建议”的绕过路径。
-  - 本变更不修改已发布旧版本，也不发过渡版或兼容 wheel；首次迁移**不得**依赖旧自动升级 timer，须按下文新控制器约定驱动。
-- **新控制器预览与迁移判定**：`om update apply`（默认预览，不切换 `current`、不修改业务配置，仅按既有协议记录预览状态）统一兼容解析 v1 旧字面量 `PLUGINS` 与 v2 `PLUGIN_CATALOG`（未知 `schema_version` 或损坏格式 fail closed），并按旧 release 类型（更早内置版 / 外置插件版 / 已内置版）、旧实例受管 receipt / `.om-source-plugins` / 旧解释器隔离真实加载探测，以及逐市场（`us`/`hk`）有效运行配置与 YAML 作者归属（支持有 profile、无 profile 下的 `runtime/config.yaml` 或快照 `_resolved`/`_generated` 指向的自定义 YAML 路径，以及纯裸 JSON）进行判定：
-  - 仅当旧实例 `position-advice` 真实可用（或更早内置版）、该市场旧有效运行配置 `close_advice.enabled=true` 且作者 YAML 未显式设为 `false` 时，迁移后延续启用；
-  - 若旧实例未安装、不兼容/加载失败，或该市场旧快照/作者 YAML 显式关闭（含旧快照仍为 `true` 但作者 YAML 已显式设为 `false` 的场景，包括市场级覆盖），则迁移后保持关闭；迁移按“仅存在显式 `enabled` 键才算市场覆盖（忽略仅有 `policy_version` 等策略字段）”尽量通过根配置收敛，避免创建多余市场覆盖，并在 `upgrade_staging` 中暂存迁移后的 `config.yaml`、市场运行配置及 Bot 配置，通过正式元数据回填同步更新 `_generated` 与 `_resolved`（移除 staging 后仍定位正式 YAML）、保留原文件权限（私有 staging/backup `0600`/`0700`，提交与回滚均保持原权限）并原子提交（含最终 `committed` manifest 写盘失败自动回滚 `current` 与全部配置）；无 profile 的 YAML 归属部署即使开关未变化及后续重复升级亦统一重编，保证默认值 SHA、版本与新鲜度通过；
-  - 若旧 receipt 损坏、旧解释器缺失/探测失败、快照市场身份错位（`check_runtime_config_identity` 失败）、`config.yaml` 或有效运行配置缺失/损坏、作者归属未知或冲突、`close_advice` 显式为 `null` 或 `close_advice.enabled` 非布尔值，预览与确认均 fail closed 阻断，不猜测状态。
-- **残留包隔离与回滚保护**：新版本内置路径独立于旧 `.om-plugins`、`.om-source-plugins` 与共享 `.venv`，旧残留 `om-position-advice-plugin` 不能抢加载；升级与回滚均不删除共享缓存或回滚目录。回滚至旧插件化版本时仍按目标版本自己的插件目录与解释器校验其原有受管插件。迁移后用户仍可通过 `config.yaml` / `om close-advice configure` 重新显式启用（`--enabled` 仅修改全局默认并双向保留显式市场覆盖、回读核验各市场实际生效值），并在后续重复升级中保留。
+- **旧升级器与自动升级 timer 边界（实证技术前挡）**：
+  - `src/application/plugin_runtime.py` 使用 `PLUGIN_CATALOG = {"schema_version": 3, "plugins": ...}` 供新版安装器、升级控制器与未来控制器严格辨识全内置代际。
+  - 已发布的 `v4.6.124` 控制器不会在静态解析一步直接中止（其上层 `release_plugin_catalog` 会将 schema 3 捕获为空目录），但在各真实入口均在切换 `current` 前确定性拒绝：pip/source 升级在读取目标已退役的 `plugins/<source>/pyproject.toml` 时 `FileNotFoundError`；managed 升级缺失 `om-plugins.json`（注入完整合成资产后亦在目标导入校验失败）；回滚因目标无 `om-market-opend-plugin` distribution 失败；旧 `install.sh` 离线缺 `plugins/market-opend/pyproject.toml`，在线/`--asset-dir`/`--source` 导入已退役 `plugin_distribution` 触发 `ModuleNotFoundError`。
+  - 本变更不修改已发布旧版本，也不发过渡版或兼容 wheel；首次迁移**不得**依赖旧自动升级 timer，须按下文新控制器约定驱动（离线实证覆盖未修改 `v4.6.124` v2 原码树以及 `v4.6.9`/`v4.6.122` 两类 v1 插件 API 形态模拟；更早版本不在直接单步迁移验证范围内）。
+- **新控制器预览与迁移判定**：`om update apply`（默认预览，不切换 `current`、不修改业务配置）静态严格辨识目标代际，仅合法 schema 3（完整 7 项内置能力）目标允许进入升级清理与运行准备（未知 `schema_version`、损坏格式或缺失任一能力均在破坏性准备前 fail closed）。对于 `v2 (v4.6.124) -> v3` 免重复迁移 `close_advice.enabled`；对于 v1（模拟覆盖 `v4.6.9` 与 `v4.6.122` 两类 API 形态）`-> v3` 通过旧 release 自身解释器（`-I -B` 且导入前 `sys.dont_write_bytecode = True`，零字节码写入，损坏 managed/source 回执直接 fail closed）完成逐市场（`us`/`hk`）有效运行配置与 YAML 作者归属迁移，保留 L006 `0600` 原子写盘、双份元数据回填与最终 `committed` manifest 失败自动回滚。
+- **残留包清理、隔离与回滚保护**：升级仅清理 `target_dir` 自身精确 `releases_root/.om-plugins/<sha256(target_dir.resolve())[:24]>` 与 `target_dir/.om-source-plugins`（校验非软链且无 `group-query-bot` 残留），完整保留 `previous_dir` 及所有其他保留 release 的 `.om-plugins/<hash>` 与 `.venv` 供失败补偿与回滚使用；目标 `.venv` 若存在任一已退役 `om-*-plugin` distribution，升级校验直接拒绝（`retired_plugin_distribution_residual`）。共享 venv 缓存盐已升至 `om-dependency-venv-v3`（仅绑定核心与配置选中的可选 SDK 声明，不复用旧 v1/v2 缓存）；旧 release 淘汰后的 `.om-plugins/<hash>` 由 `service cleanup` 在对应 release 实际删除成功后精确回收，孤立 24-hex 目录须满足五重归属证据门禁（非软链、无现存/保留 owner、无 `group-query-bot`、至少 1 个已知插件子目录且仅允许常规 `.lock` 附属文件、每个插件子目录 `receipt.json` 归属已删 release 且 hash 一致）方可回收，`.om-plugins/` 仅在完全为空时 `rmdir`。
+- **历史回滚保护**：回滚不下载、安装或补装任何插件或 SDK。回滚至 v3 目标时验证全部 7 项内置能力、零旧 `om-*-plugin` distribution 残留以及当前有效配置所需的必选 SDK（允许目标环境中已按官方安装选项如 `--with-feishu`/`--with-broker-longbridge` 预装但当前未启用的可选第三方 SDK）；回滚至 pre-v3（如 `v4.6.124` 或 v1）历史目标时，先严格辨识历史代际（损坏或未知目录直接拒绝），再委派目标自身解释器以 `-I -B`（`sys.dont_write_bytecode = True`）只读自检（预览仅核回执不加载插件，确认限时 180 秒校验托管与 pip/source 提供方），损坏或缺失即在切换前中止。
 
-安装选择参与现有依赖缓存哈希；选择 PM 或 Position Advice 时另纳入相应包的
-`pyproject.toml` 和 Python 源码，选择 Longbridge 时纳入其依赖文件。切换 `current` 前，
-对新建或复用的目标环境检查包存在状态，验证 PM、Position Advice 版本与目标 release
-一致并能经核心加载（Position Advice 包含策略和解释 API），验证 Longbridge SDK 导入；
-不构建券商连接或读取凭据。失败时不切换当前实例，不删除复用的缓存环境，也不修改
-旧实例的安装或配置。
+首次进入全内置 v3 版本时，须由**新版升级控制器**驱动旧实例：将已核验的新 release 源码放入独立目录，先 `cd` 到该独立新版目录再执行 `./om update apply`，显式传入旧实例的绝对路径 `--repo-root <abs-current-symlink>`（保留软链）、`--runtime-root <abs-runtime-root>` 和目标版本，先预览再确认（勿从含旧 `src/` 的工作目录直接调用绝对路径新版 `om`）。
 
-消息渠道采用相同边界：源码升级分别保留 `om-feishu-channel-plugin` 与
-`om-wechat-channel-plugin` 的实际安装选择，纳入目标包源码哈希并在切换前检查版本及导入。
-旧内置渠道按有效配置及明确选择的收信服务迁移，不从凭据推断启用；插件化版本主动卸载后保持缺包。
-渠道安装不写配置、不启用收发、不发送探测消息。运行包无法保留所选消息包时在切换前拒绝，
-不自动切换安装形态。首次迁移仍须由下文的新升级控制器驱动。
-
-上述 pip/uv 依赖安装和缓存保留用于源码 release。运行包的固定依赖清单不支持向内置环境追加可选包；
-目标为运行包且需要保留 pip 安装的 PM、Longbridge 或 Position Advice 时，在切换 `current` 前拒绝升级并保留当前实例。
-
-`om plugins` 托管的 PM、Position Advice、飞书、微信独立于 pip 选择，支持源码和运行包各自的同类型升级。
-升级先校验旧代码实例的托管 receipt，再从目标 Release 安装精确配套 wheel，使用目标解释器验证，
-成功后才允许切换 `current`、配置和服务。选择与功能开关独立，主动卸载保持卸载；坏 receipt、
-缺目标资产或导入失败会中止，旧安装不被删除。外部插件目录不写入运行包 inventory 或依赖缓存。飞书复用目标环境中可用的 SDK；源码目标缺 SDK 时，确认安装按目标 release 约束将依赖暂存至插件专属目录，校验实际 SDK API、依赖与文件摘要后才激活。运行包缺 SDK 时拒绝，不修改其内置依赖。
-
-当 Release 下载地址不可用时，可将目标版本的官方 `om-plugins.json` 和尚未在目标目录安装的托管 wheel
-按发布文件名放入同一目录。可通过 GitHub 资产 API 获取这些文件。使用支持该选项的控制器预览：
-
-```bash
-./om update apply --repo-root <current-symlink> --runtime-root <runtime-root> \
-  --target-version <version> --plugin-asset-dir /absolute/path/to/assets
-```
-
-核对预览中的目标版本和目录，再用相同参数加 `--confirm`。确认时会从 GitHub API 读取目标 Release
-的已发布资产信息，验证本地清单和 wheel 的大小与 SHA-256，再进行原有 wheel 检查和导入校验。
-指定目录后，从目录取所需插件资产。已在目标目录通过 receipt 校验的插件会复用。缺件、摘要不符
-或导入失败均在切换前停止。目标源码或运行包的获取方式、其他依赖准备及发布元数据查询仍沿用原流程。
-
-回滚保留回滚目标原有的安装选择，不下载、安装或迁移插件。确认回滚时，在暂存配置、切换
-`current` 和操作服务之前，以目标解释器校验目标已有托管插件的 receipt 和实际加载；
-坏 receipt 或导入失败会中止，即使选择不重启服务也不能跳过。预览只校验本地 receipt，不加载插件。
-升级和回滚共用的托管插件批量校验限时 180 秒。校验进程禁止写入 Python 字节码，超时后仍可检查原样的插件目录。
-切换后的飞书健康检查也单独限时 180 秒，以容纳托管飞书 SDK 的文件清单及导入校验。
-对于支持 Provider 包的回滚目标，还以目标解释器校验其 pip 安装的 Provider、行情可用性和所需 SDK；缺失或不兼容时不切换、不补装。历史内置 Provider 目标沿用原合同。
-`market-opend`、`broker-futu`、`broker-longbridge` 也使用同一官方管理路径；长桥 SDK 仍是显式独立前提，基础运行包自检不能替代其迁移资格。
-
-Provider 首次迁移由下述新控制器驱动：旧固定目录尚无 `market-opend` 时，准备默认行情及有效账户配置所需的券商插件；无法读取必要配置时中止。已支持 Provider 插件的实例以实际安装选择为准，残留账户配置或 SDK 不会使主动卸载的券商复活。目标资产、导入、SDK 和默认行情在切换前校验，失败保留 current。历史四插件回滚保留目标原合同，不向其补装 Provider 包。
-
-首次进入包含本修复的版本时，须由**含修复的新升级控制器**驱动旧实例。旧 release 的
-`om update apply`（含自动升级 timer）仍执行旧代码，不会提前加载目标 release 的本段逻辑；
-直接用它升级不能保证 PM、Longbridge、Position Advice 或消息渠道保留。发布后的迁移须先将已核验的新 release 源码
-放入独立目录，先 `cd` 到该独立新版目录再以依赖兼容的 Python 环境运行 `./om update apply`，显式传入旧实例的绝对路径
-`--repo-root <abs-current-symlink>`（保留软链）、`--runtime-root <abs-runtime-root>` 和目标版本，先预览再确认（勿从含旧 `src/` 的工作目录直接调用绝对路径新版 `om`）。
-该控制器会从旧实例环境读取安装状态，并从旧有效配置识别内置 PM/Position Advice；不要先切换 `current`
-或先删除旧环境。本变更未回写已发布版本的升级器，也未验证旧自动升级链路的首次迁移。
-飞书托管 SDK 的跨版本复用也由新控制器执行：目标解释器无 SDK 时，复制上一 release 的已验证依赖到目标插件独立目录，再用目标解释器校验；可复用时不重新下载 SDK。首次进入含此逻辑的版本同样需要新控制器，后续升级自动沿用。
-
-源码升级的共享 venv 只缓存依赖，不缓存插件代码。依赖哈希输入包括根 `requirements.txt`、
-`constraints.txt` 和它们的 `-r` / `-c` 引用链；启用服务器依赖时还包括 `requirements/server.txt`、
-`constraints/server.txt` 及引用链，启用 Longbridge 时包括 `requirements/longbridge.txt` 及引用链。
-选中的源码插件贡献 `pyproject.toml` 和存在的 `setup.py` / `setup.cfg`，不再贡献 `src/**/*.py`。
-哈希仍绑定插件选择、Python 实现及主次版本、平台、架构和安装器模式。声明文件任何字节变化都会
-使缓存失效；动态依赖不能使用这条仅按声明复用的路径。`pyproject.toml` 的静态依赖在构建共享 venv
-时按根约束安装，插件本体随后以 `--no-deps --target` 安装进 release 的 `.om-source-plugins/<id>/site`。
-
-插件复用校验包标识、声明版本、整个插件源目录指纹，以及安装回执列出的每个文件摘要和实际 distribution
-元数据；指纹排除 build、dist、egg-info、pycache 等构建产物。当前目标已匹配则跳过；上一 release 匹配则复制
-经验证的安装文件；变化或校验失败只重新安装该插件。目标解释器仍执行原有导入与能力校验。插件代码
-逐 release 隔离，更新不会改写旧 release 的插件或共享依赖。托管 wheel 继续沿用 release 版本、wheel 摘要、
-receipt 和实际导入校验，`preserve_managed_plugin` 不使用源码插件的跳过条件。`om plugins list` 将这类
-源码安装标记为 `release_source`，`om plugins uninstall` 可停用本 release 的插件，包括损坏安装；安装文件先
-重命名保留，随该 release 的正常清理回收。替换为托管 wheel 前需先卸载源码选择。
-
-依赖哈希使用 v2 格式标记，因此历史缓存首次重建一次，防止复用仍混有旧插件代码的 venv；旧 16 位哈希
-目录进入正常保留策略。成功升级收尾自动清理未保留的共享 venv，默认当前加最近两个其它缓存，并保护仍被
-保留 release 引用的缓存；该策略在下面的 release 清理之后执行。配置及审计字段见 [配置契约](../CONFIGS.md#升级共享-venv-保留数)。
-首次进入包含本改动的 release，旧控制器仍执行旧逻辑；通常从该 release 发起的下一次升级开始复用新缓存，
-如需首次迁移也使用新逻辑，须按上文的新控制器方式驱动。
+依赖哈希使用 v3 格式标记（`om-dependency-venv-v3`），输入包括根 `requirements.txt`、`constraints.txt` 及引用链，按有效配置纳入 `requirements/server.txt`、`constraints/server.txt`、`requirements/feishu.txt`、`requirements/longbridge.txt`，并绑定 Python 实现、主次版本、平台、架构与安装器模式。成功升级收尾自动清理未保留的共享 venv，默认当前加最近两个其它缓存，并保护仍被保留 release 引用的缓存；配置及审计字段见 [配置契约](../CONFIGS.md#升级共享-venv-保留数)。
 
 release 清理默认 dry-run，不删除文件：
 

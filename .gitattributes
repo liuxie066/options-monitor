@@ -24,7 +24,6 @@
 /contracts -export-ignore
 /deploy -export-ignore
 /services -export-ignore
-/plugins -export-ignore
 /requirements -export-ignore
 /constraints -export-ignore
 /docs -export-ignore

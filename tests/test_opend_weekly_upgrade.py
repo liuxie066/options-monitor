@@ -23,7 +23,7 @@ NEW = "Futu_OpenD_10.12.7300_Ubuntu18.04"
 
 @pytest.fixture
 def instances(tmp_path, monkeypatch):
-    from om_market_opend import upgrade
+    from src.application.plugins.market_opend import upgrade
 
     entries = []
     for unit, port in zip(UNITS, (32117, 32462), strict=True):

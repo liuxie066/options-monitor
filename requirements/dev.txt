@@ -1,4 +1,5 @@
 -r runtime.txt
+-r feishu.txt
 pytest
 pytest-xdist
 ruff
@@ -7,9 +8,3 @@ radon
 vulture
 jsonschema>=4.23,<5
 setuptools>=77
-./plugins/portfolio-management
-./plugins/feishu-channel
-./plugins/wechat-channel
-./plugins/market-opend
-./plugins/broker-futu
-./plugins/broker-longbridge

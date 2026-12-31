@@ -70,6 +70,10 @@ def _write_upgrade_release_skeleton(path: Path, version: str) -> None:
     (control / "inbound_service.py").write_text("# Isolated deterministic inbound fixture\n", encoding="utf-8")
     (control / "audit.py").write_text("# Isolated deterministic audit fixture\n", encoding="utf-8")
     (control / "runtime.py").write_text("# Isolated deterministic runtime fixture\n", encoding="utf-8")
+    (path / "src/application/plugin_runtime.py").write_text(
+        (Path(__file__).resolve().parents[1] / "src/application/plugin_runtime.py").read_text(encoding="utf-8"),
+        encoding="utf-8",
+    )
     (path / "scripts").mkdir(exist_ok=True)
 
 
@@ -88,6 +92,7 @@ def _write_systemd_units_from_bundle(bundle: dict, systemd_root: Path, *, skip: 
 def _write_runtime_target_with_server_deps(path: Path) -> None:
     _write_upgrade_release_skeleton(path, "1.0.1")
     (path / "requirements" / "server.txt").write_text("", encoding="utf-8")
+    (path / "requirements" / "feishu.txt").write_text("lark-oapi\n", encoding="utf-8")
     (path / "constraints" / "server.txt").write_text("", encoding="utf-8")
 
 
@@ -118,6 +123,7 @@ def _fake_git_cache_materialize(command: list[str], *, version: str = "1.0.1") -
         target = Path(command[command.index("-C") + 1])
         _write_upgrade_release_skeleton(target, version)
         (target / "requirements" / "server.txt").write_text("", encoding="utf-8")
+        (target / "requirements" / "feishu.txt").write_text("lark-oapi\n", encoding="utf-8")
         (target / "constraints" / "server.txt").write_text("", encoding="utf-8")
         return subprocess.CompletedProcess(command, 0, stdout="extracted\n", stderr="")
     return None

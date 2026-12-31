@@ -15,7 +15,7 @@ if __package__:
 else:
     from guardrails_check import declared_public_names
 
-ROOTS = {"src", "domain", "scripts", "plugins"}
+ROOTS = {"src", "domain", "scripts"}
 TEXT = {".py", ".json", ".yaml", ".yml", ".toml", ".md", ".ini", ".cfg", ".sh", ".plist"}
 VERSION = "entropy-v1"
 
@@ -204,7 +204,7 @@ def scan(root: Path, selected: list[str], coverage=None, *, vulture_unused=None,
             runtime_complete = False
         else:
             missed_branches += len(runtime["missing_branches"])
-        dynamic = star_imports or path.startswith(("plugins/", "scripts/")) or any(words[name] for name in (
+        dynamic = star_imports or path.startswith("scripts/") or any(words[name] for name in (
             "getattr", "globals", "locals", "vars", "__dict__", "__builtins__", "eval", "exec",
             "__import__", "import_module", "register", "entry_points"))
         top = {id(node) for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}

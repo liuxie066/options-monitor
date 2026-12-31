@@ -1,11 +1,13 @@
-"""Shared dependency cache retention and source package reuse, entirely offline."""
+"""Shared dependency cache retention and v3 optional SDK reuse, entirely offline."""
 from __future__ import annotations
 
+import base64
+import hashlib
 import json
 import os
 from pathlib import Path
-import shutil
 import subprocess
+from zipfile import ZIP_DEFLATED, ZipFile
 
 import pytest
 import yaml
@@ -14,10 +16,34 @@ from src.application import service_cleanup as cleanup, service_upgrade as upgra
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.config_defaults import upgrade_keep_venvs
 from src.application.config_yaml import build_yaml_runtime_config_file, resolve_yaml_runtime_config
-from src.application.plugin_runtime import read_source_plugin
-from tests.plugin_release_helpers import wheel_files, write_wheel
 from tests.test_config_yaml import REPO_ROOT, _minimal_yaml
-from tests.test_pm_package_upgrade import OfflineRuntime, _upgrade, transition
+from tests.test_pm_package_upgrade import OfflineRuntime, _upgrade, transition  # noqa: F401
+
+
+def _write_pure_wheel(wheel_path: Path, dist: str, module: str, version: str) -> None:
+    norm = dist.replace("-", "_")
+    dist_info = f"{norm}-{version}.dist-info"
+    records = []
+
+    def add(zf: ZipFile, name: str, data: bytes) -> None:
+        zf.writestr(name, data)
+        digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
+        records.append(f"{name},sha256={digest},{len(data)}")
+
+    with ZipFile(wheel_path, "w", compression=ZIP_DEFLATED) as zf:
+        add(zf, f"{module}/__init__.py", f"VERSION = {version!r}\n".encode("utf-8"))
+        add(
+            zf,
+            f"{dist_info}/METADATA",
+            f"Metadata-Version: 2.1\nName: {dist}\nVersion: {version}\nRequires-Python: >=3.12\n".encode("utf-8"),
+        )
+        add(
+            zf,
+            f"{dist_info}/WHEEL",
+            b"Wheel-Version: 1.0\nGenerator: test\nRoot-Is-Purelib: true\nTag: py3-none-any\n",
+        )
+        records.append(f"{dist_info}/RECORD,,")
+        zf.writestr(f"{dist_info}/RECORD", ("\n".join(records) + "\n").encode("utf-8"))
 
 
 def _venv(root: Path, number: int) -> Path:
@@ -129,76 +155,43 @@ def test_retention_is_global_even_when_building_another_market(tmp_path):
         resolve_yaml_runtime_config(repo_root=REPO_ROOT, market='us', config_path=source)
 
 
-def test_unchanged_plugin_reuses_verified_files_changed_plugin_installs_only_it(transition, monkeypatch):
+def test_builtin_plugin_source_change_reuses_v3_venv_without_reinstalling(transition, monkeypatch):
     previous, target, current, _ = transition
     monkeypatch.setenv('OM_UPGRADE_INSTALLER', 'pip')
-    for release in (previous, target):
-        shutil.copytree(REPO_ROOT / 'plugins/wechat-channel', release / 'plugins/wechat-channel',
-                        ignore=shutil.ignore_patterns('build', '*.egg-info', '__pycache__'))
-    runner = OfflineRuntime(previous, installed=True)
+    runner = OfflineRuntime(previous)
     cache = current.parent / 'cache'
-    original = upgrade._ensure_release_runtime(target_dir=previous, cache_root=cache, include_pm=True,
-                                               include_wechat=True, run_cmd=runner, operations=[])
-    runner.commands.clear()
-    reused = upgrade._ensure_release_runtime(target_dir=target, previous_dir=previous, cache_root=cache,
-                                             include_pm=True, include_wechat=True, run_cmd=runner, operations=[])
-    assert reused['venv_reused'] and reused['dependency_hash'] == original['dependency_hash']
-    assert all(item['status'] == 'reused' for item in reused['source_plugins'])
-    assert not any('install' in command for command in runner.commands)
-    old_files = read_source_plugin(previous, 'pm')['files']
-    source = target / 'plugins/portfolio-management/src/om_pm_plugin/__init__.py'
-    source.write_text('VALUE = 2\n')
-    runner.commands.clear()
-    changed = upgrade._ensure_release_runtime(target_dir=target, previous_dir=previous, cache_root=cache,
-                                              include_pm=True, include_wechat=True, run_cmd=runner, operations=[])
-    assert changed['venv_reused'] and changed['dependency_hash'] == original['dependency_hash']
-    assert {item['plugin']: item['installed'] for item in changed['source_plugins']} == {'pm': True, 'wechat': False}
-    installs = [command for command in runner.commands if 'install' in command]
-    assert len(installs) == 1 and installs[0][-1] in runner.source_wheels
-    assert runner.source_wheels[installs[0][-1]] == './plugins/portfolio-management'
-    assert '--no-deps' in installs[0] and '--target' in installs[0]
-    assert read_source_plugin(previous, 'pm')['files'] == old_files
-    installed_source = target / '.om-source-plugins/pm/site/om_pm_plugin/__init__.py'
-    installed_source.write_text('VALUE = 999\n')
-    runner.commands.clear()
-    upgrade._ensure_release_runtime(target_dir=target, previous_dir=previous, cache_root=cache,
-                                    include_pm=True, include_wechat=True, run_cmd=runner, operations=[])
-    assert len([command for command in runner.commands if 'install' in command]) == 1
-    assert installed_source.read_text() == 'VALUE = 2\n'
-    # Real isolated imports prove one shared interpreter loads each release's
-    # own package and metadata, including an old process after the update.
-    for release in (previous, target):
-        (release / 'src/application').mkdir(parents=True, exist_ok=True)
-        for relative in ('src/__init__.py', 'src/application/__init__.py', 'src/application/plugin_runtime.py'):
-            shutil.copyfile(REPO_ROOT / relative, release / relative)
-    script = (
-        'import importlib.metadata as m,json,sys; sys.path.insert(0,sys.argv[1]); '
-        'import src,om_pm_plugin; '
-        'print(json.dumps([getattr(om_pm_plugin,"VALUE",None),m.version("om-pm-plugin"),om_pm_plugin.__file__]))'
+    original = upgrade._ensure_release_runtime(
+        target_dir=previous, cache_root=cache, include_feishu=False, include_longbridge=False,
+        run_cmd=runner, operations=[],
     )
-    interpreter = str(Path(os.sys.executable))
-    before = subprocess.run([interpreter, '-I', '-c', script, str(previous)],
-                            capture_output=True, text=True, check=True)
-    after = subprocess.run([interpreter, '-I', '-c', script, str(target)],
-                           capture_output=True, text=True, check=True)
-    assert json.loads(before.stdout) == [None, '0.1.0', str(previous / '.om-source-plugins/pm/site/om_pm_plugin/__init__.py')]
-    assert json.loads(after.stdout) == [2, '0.1.0', str(installed_source)]
+    (target / 'src/application/plugins/pm').mkdir(parents=True, exist_ok=True)
+    (target / 'src/application/plugins/pm/__init__.py').write_text('VALUE = 2\n', encoding='utf-8')
+    runner.commands.clear()
+    reused = upgrade._ensure_release_runtime(
+        target_dir=target, previous_dir=previous, cache_root=cache,
+        include_feishu=False, include_longbridge=False, run_cmd=runner, operations=[],
+    )
+    assert reused['venv_reused'] is True
+    assert reused['dependency_hash'] == original['dependency_hash']
+    assert not any('install' in command for command in runner.commands)
 
 
 def test_dependency_change_rebuilds_existing_cache(transition, monkeypatch):
     previous, target, current, _ = transition
     monkeypatch.setenv('OM_UPGRADE_INSTALLER', 'pip')
-    runner = OfflineRuntime(previous, installed=True)
-    original = upgrade._ensure_release_runtime(target_dir=previous, cache_root=current.parent / 'cache',
-                                               include_pm=True, run_cmd=runner, operations=[])
-    project = target / 'plugins/portfolio-management/pyproject.toml'
-    project.write_text(project.read_text() + 'dependencies=["example-dependency==2"]\n')
+    runner = OfflineRuntime(previous)
+    original = upgrade._ensure_release_runtime(
+        target_dir=previous, cache_root=current.parent / 'cache',
+        include_feishu=True, include_longbridge=False, run_cmd=runner, operations=[],
+    )
+    (target / 'requirements/feishu.txt').write_text('lark-oapi>=1.6.5\n', encoding='utf-8')
     runner.commands.clear()
-    changed = upgrade._ensure_release_runtime(target_dir=target, previous_dir=previous,
-                                              cache_root=current.parent / 'cache', include_pm=True,
-                                              run_cmd=runner, operations=[])
+    changed = upgrade._ensure_release_runtime(
+        target_dir=target, previous_dir=previous, cache_root=current.parent / 'cache',
+        include_feishu=True, include_longbridge=False, run_cmd=runner, operations=[],
+    )
     assert not changed['venv_reused'] and changed['dependency_hash'] != original['dependency_hash']
-    assert any('example-dependency==2' in command for command in runner.commands)
+    assert any('requirements/feishu.txt' in command for command in runner.commands)
 
 
 def test_pip_prepares_and_installs_real_wheels_from_local_find_links(tmp_path):
@@ -210,7 +203,7 @@ def test_pip_prepares_and_installs_real_wheels_from_local_find_links(tmp_path):
     local_wheels.mkdir()
     for version in ("1.0", "2.0"):
         wheel = local_wheels / f"om_wheel_fixture-{version}-py3-none-any.whl"
-        write_wheel(wheel, wheel_files("om-wheel-fixture", "om_wheel_fixture", version))
+        _write_pure_wheel(wheel, "om-wheel-fixture", "om_wheel_fixture", version)
     shared = tmp_path / "shared"
     prepare = [
         os.sys.executable, str(REPO_ROOT / "scripts/prepare_wheels.py"), "--wheel-dir", str(shared),
@@ -228,7 +221,8 @@ def test_pip_prepares_and_installs_real_wheels_from_local_find_links(tmp_path):
     python = build / "bin/python"
     commands = []
     upgrade._run_pip_runtime_prepare(
-        target_dir=target, venv_dir=build, venv_python=python, include_server=False,
+        target_dir=target, venv_dir=build, venv_python=python,
+        include_server=False, include_feishu=False, include_longbridge=False,
         run_cmd=subprocess.run, operations=[], commands=commands, bootstrap_python=os.sys.executable,
         env={**env, "PIP_FIND_LINKS": str(shared)},
     )
@@ -245,7 +239,7 @@ def test_pip_prepares_and_installs_real_wheels_from_local_find_links(tmp_path):
 @pytest.mark.parametrize("phase", ["wheel", "install", "check"])
 def test_failed_pip_preparation_leaves_current_release_in_place(transition, phase):
     previous, target, current, events = transition
-    offline = OfflineRuntime(previous, installed=False)
+    offline = OfflineRuntime(previous)
 
     def run(command, **kwargs):
         if "pip" in command and phase in command:
@@ -261,48 +255,36 @@ def test_failed_pip_preparation_leaves_current_release_in_place(transition, phas
     assert not events
 
 
-def test_plugin_uv_auto_fallback_retries_only_plugin(transition, monkeypatch):
+def test_uv_auto_fallback_retries_with_pip(transition, monkeypatch):
     previous, target, current, _ = transition
     monkeypatch.setenv('OM_UPGRADE_INSTALLER', 'auto')
-    runner = OfflineRuntime(previous, installed=True)
-
-    def run(command, **kwargs):
-        if command[0] == 'uv' and '--target' in command:
-            runner.commands.append(command)
-            return subprocess.CompletedProcess(command, 1, '', 'fixture uv plugin build failure')
-        return runner(command, **kwargs)
-
-    result = upgrade._ensure_release_runtime(target_dir=target, cache_root=current.parent / 'cache',
-                                             include_pm=True, run_cmd=run, operations=[])
-    assert result['installer'] == 'uv'
-    assert result['source_plugins'][0]['fallback'] == 'pip'
-    assert len([cmd for cmd in runner.commands if cmd[:2] == ['uv', 'venv']]) == 1
-    assert len([cmd for cmd in runner.commands if '-r' in cmd and 'requirements.txt' in cmd]) == 1
+    runner = OfflineRuntime(previous)
+    runner.uv_fails = True
+    result = upgrade._ensure_release_runtime(
+        target_dir=target, cache_root=current.parent / 'cache',
+        include_feishu=True, include_longbridge=False, run_cmd=runner, operations=[],
+    )
+    assert result['installer'] == 'pip'
+    assert result['fallback_from'] == 'uv'
+    assert any('requirements/feishu.txt' in cmd for cmd in runner.feishu_installs)
 
 
-def test_upgrade_facade_reuses_cache_and_keeps_plugin_selection_on_next_upgrade(transition, monkeypatch):
+def test_upgrade_facade_reuses_cache_across_releases(transition, monkeypatch):
     previous, target, current, _ = transition
     monkeypatch.setenv('OM_UPGRADE_INSTALLER', 'pip')
-    runner = OfflineRuntime(previous, installed=True)
-    original = upgrade._ensure_release_runtime(target_dir=previous, cache_root=current.parent / 'cache',
-                                               include_pm=True, run_cmd=runner, operations=[])
-    (target / 'plugins/portfolio-management/src/om_pm_plugin/__init__.py').write_text('VALUE=2\n')
-    # Metadata in the shared dependency interpreter no longer owns PM. The
-    # release-specific receipt is the selection carried to the next upgrade.
-    runner.installed = False
-    runner.probe_output = '[false,false,false]'
+    runner = OfflineRuntime(previous)
+    original = upgrade._ensure_release_runtime(
+        target_dir=previous, cache_root=current.parent / 'cache',
+        include_feishu=False, include_longbridge=False, run_cmd=runner, operations=[],
+    )
     runner.commands.clear()
     result = _upgrade(transition, runner)
     assert result['ok'], result
-    assert result['runtime_prepare']['venv_reused']
+    assert result['runtime_prepare']['venv_reused'] is True
     assert result['runtime_prepare']['dependency_hash'] == original['dependency_hash']
-    assert len([cmd for cmd in runner.commands if 'install' in cmd]) == 1
-    assert result['runtime_prepare']['source_plugins'][0]['installed']
+    assert not any('install' in cmd for cmd in runner.commands)
     assert result['post_upgrade_venv_cleanup']['ok']
     assert result['symlink_switched'] and current.resolve() == target
-    probe = upgrade._installed_optional_packages(previous_dir=target,
-        run_cmd=lambda command, **_: subprocess.CompletedProcess(command, 0, '[false,false,false]', ''), operations=[])
-    assert probe == (True, False, False)
 
 
 def test_cleanup_failure_keeps_success_receipt(transition, monkeypatch):
@@ -313,7 +295,7 @@ def test_cleanup_failure_keeps_success_receipt(transition, monkeypatch):
         raise OSError('fixture cleanup unavailable')
 
     monkeypatch.setattr(cleanup, 'cleanup_shared_venvs', failure)
-    result = _upgrade(transition, OfflineRuntime(previous, installed=False))
+    result = _upgrade(transition, OfflineRuntime(previous))
     assert result['ok'] and result['status'] == 'upgraded' and current.resolve() == target
     audit = json.loads((current.parent / 'runtime/upgrade_status.json').read_text())
     assert not audit['post_upgrade_venv_cleanup']['ok']

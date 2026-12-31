@@ -167,6 +167,10 @@ def _bundle(root, version, *, legacy: bool = False):
         (root / 'SKILL.md').write_text('# OM Skill\n')
     (root / 'src/application/bot').mkdir(parents=True)
     (root / 'src/application/bot/runtime.py').write_text('# isolated runtime fixture\n')
+    (root / 'src/application/plugin_runtime.py').write_text(
+        (Path(__file__).resolve().parents[1] / 'src/application/plugin_runtime.py').read_text(encoding='utf-8'),
+        encoding='utf-8',
+    )
     manifest = {'schema_version': 1, 'kind': 'options-monitor-runtime', 'version': version,
                 'tag': 'v' + version, 'commit': 'a' * 40, 'repository': runtime_bundle.REPOSITORY,
                 'platform': runtime_bundle.current_platform(),
@@ -230,6 +234,8 @@ def upgrade_instance(installed, monkeypatch, tmp_path):
             return subprocess.CompletedProcess(command, 0, json.dumps({'ok': True, 'tool_name': 'service.drift', 'data': result}), '')
         if len(command) == 4 and command[:3] == [str(old / runtime_bundle.PYTHON), '-I', '-c']:
             return subprocess.CompletedProcess(command, 0, '[false, false, false]', '')
+        if len(command) >= 5 and command[1:4] == ['-I', '-B', '-c'] and 'detect_retired_plugin_distributions' in command[4]:
+            return subprocess.CompletedProcess(command, 0, '', '')
         if '-I' in command:
             request = json.loads(Path(command[-1]).read_text())
             result = drift.service_drift(repo_root=current, runtime_root=args['runtime_root'],
@@ -767,7 +773,7 @@ def test_real_load_manifest_confirmed_upgrade_between_stage3_bundles(installed, 
     )
     assert result['ok'] is True, result
     assert args['repo_root'].resolve() == new
-    assert any(cmd[0] == str(old / runtime_bundle.PYTHON) for cmd in calls)
+    assert any(cmd[0] == str(new / runtime_bundle.PYTHON) for cmd in calls)
     assert ['./om', '--version', '--json'] in calls
     assert ['./om', '--schema'] in calls
     assert ['./om-agent', 'spec'] not in calls

@@ -6,7 +6,7 @@ import socket
 import pandas as pd
 import pytest
 
-from om_market_opend import OpenDMarketDataProvider
+from src.application.plugins.market_opend import OpenDMarketDataProvider
 from src.application import opend_market_snapshot_fetching as snapshots
 from src.application import opening_quote_evidence as quote_evidence
 from src.application import short_put_roll as service

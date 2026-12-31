@@ -72,7 +72,7 @@ def _deliver_feishu(*, report_id: str, run_id: str, markdown: str, base: Path) -
             channel,
             "channel_plugin_not_installed",
             "飞书渠道插件未安装，跳过投递",
-            hint="运行 om plugins install feishu --confirm 安装后再投递",
+            hint="飞书 REST 渠道已内置；运行 om plugins list 检查当前发布目录完整性。",
         )
     try:
         bot = resolve_feishu_bot_config()

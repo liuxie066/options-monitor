@@ -22,7 +22,7 @@ from src.interfaces.cli.main import _print_error
 from tests.test_channel_configure_setup import command, run, starter  # noqa: F401
 
 
-PLUGIN_FILE = Path(__file__).resolve().parents[1] / "plugins/wechat-channel/src/om_wechat_channel/ilink_client.py"
+PLUGIN_FILE = Path(__file__).resolve().parents[1] / "src/application/plugins/wechat/ilink_client.py"
 PRIVATE_VALUES = ("SYNTHETIC_BOT_CREDENTIAL", "SYNTHETIC_CONTEXT_CREDENTIAL", "SYNTHETIC_PRIVATE_CURSOR")
 MESSAGE = {"from_user_id": "qa-user", "message_id": "bind-1", "context_token": PRIVATE_VALUES[1],
            "text_item": {"text": "bind ops"}}
@@ -31,7 +31,7 @@ MESSAGE = {"from_user_id": "qa-user", "message_id": "bind-1", "context_token": P
 @pytest.fixture(autouse=True)
 def transport(monkeypatch):
     # The installed wheel is a different snapshot; exercise this checkout's owner.
-    spec = importlib.util.spec_from_file_location("om_wechat_channel.ilink_client", PLUGIN_FILE)
+    spec = importlib.util.spec_from_file_location("src.application.plugins.wechat.ilink_client", PLUGIN_FILE)
     module = importlib.util.module_from_spec(spec)
     monkeypatch.setitem(sys.modules, spec.name, module)
     spec.loader.exec_module(module)

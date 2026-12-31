@@ -17,9 +17,45 @@ from pathlib import Path
 from urllib.parse import urljoin, urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
-from src.application.plugin_runtime import is_listed_source_bytecode
-
 REPOSITORY = "liuxie066/options-monitor"
+
+
+def _listed_source_bytecode_temp(path: Path, files: dict) -> bool:
+    """Match CPython's atomic bytecode write temp file (__pycache__/<stem>.*.pyc.<id>)."""
+    if path.parent.name != "__pycache__":
+        return False
+    suffixes = path.suffixes
+    if (
+        len(suffixes) < 2
+        or suffixes[-2] != ".pyc"
+        or not (
+            len(suffixes[-1]) > 1
+            and suffixes[-1][0] == "."
+            and suffixes[-1][1:].isascii()
+            and suffixes[-1][1:].isdigit()
+        )
+    ):
+        return False
+    stem = path.name.split(".", 1)[0]
+    if not stem:
+        return False
+    source = path.parent.parent / f"{stem}.py"
+    return source.as_posix() in files
+
+
+def is_listed_source_bytecode(path: Path, files: dict) -> bool:
+    """Return True only for bytecode (or in-flight atomic temp bytecode) of a listed .py file."""
+    if path.parent.name != "__pycache__":
+        return False
+    stem = path.name.split(".", 1)[0]
+    if not stem:
+        return False
+    source = path.parent.parent / f"{stem}.py"
+    if source.as_posix() not in files:
+        return False
+    if path.suffix == ".pyc":
+        return True
+    return _listed_source_bytecode_temp(path, files)
 MANIFEST = "om.runtime.json"
 PYTHON = "runtime/python/bin/python3"
 PLATFORMS = ("macos-arm64", "macos-x86_64", "linux-x86_64")

@@ -1022,9 +1022,6 @@ def test_migrated_docs_examples_sell_put_cash_schema_and_active_links() -> None:
         assert "--expected-hash" in text and "--operation-id" in text
 
     # 4. Active operational/distributed docs must not point positively to retired om-agent / Tool Gateway.
-    pm_readme = (ROOT / "plugins" / "portfolio-management" / "README.md").read_text(encoding="utf-8")
-    assert "om-agent spec" not in pm_readme
-    assert "om --schema" in pm_readme
     qm_operator = (ROOT / "docs" / "quality-monitoring" / "om-operator.md").read_text(encoding="utf-8")
     assert "Tool Gateway" not in qm_operator
     qm_readme = (ROOT / "docs" / "quality-monitoring" / "README.md").read_text(encoding="utf-8")

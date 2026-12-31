@@ -294,8 +294,8 @@ def _run_e2e_tick_cron(
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     source_plugins = {
-        "market-opend": _load_source_plugin(monkeypatch, "om_market_opend", "plugins/market-opend/src/om_market_opend/__init__.py"),
-        "broker-futu": _load_source_plugin(monkeypatch, "om_broker_futu", "plugins/broker-futu/src/om_broker_futu/__init__.py"),
+        "market-opend": _load_source_plugin(monkeypatch, "src.application.plugins.market_opend", "src/application/plugins/market_opend/__init__.py"),
+        "broker-futu": _load_source_plugin(monkeypatch, "src.application.plugins.broker_futu", "src/application/plugins/broker_futu/__init__.py"),
     }
     orig_require = plugin_rt.require_plugin
     orig_installed = plugin_rt.plugin_installed

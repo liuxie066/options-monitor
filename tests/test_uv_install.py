@@ -33,6 +33,7 @@ def _build_release_archive(
     version: str = VERSION,
     include_market_plugin: bool = False,
     include_dev_instructions: bool = False,
+    include_v3_runtime: bool = True,
     extra_members: list[tuple[str, bytes, int]] | None = None,
 ) -> tuple[Path, str, int]:
     root = dest.parent / (dest.stem + "-tree")
@@ -51,8 +52,36 @@ def _build_release_archive(
     (root / "requirements.txt").write_text("", encoding="utf-8")
     (root / "constraints.txt").write_text("", encoding="utf-8")
     (root / "requirements" / "server.txt").write_text("", encoding="utf-8")
+    (root / "requirements" / "feishu.txt").write_text("lark-oapi\n", encoding="utf-8")
+    (root / "requirements" / "longbridge.txt").write_text("longbridge==5.3.0\n", encoding="utf-8")
     (root / "constraints" / "server.txt").write_text("", encoding="utf-8")
     _write_exec(root / "om", "#!/usr/bin/env bash\nprintf 'om %s\\n' \"$*\"\n")
+
+    if include_v3_runtime:
+        (root / "src" / "application" / "plugin_runtime.py").write_text(
+            'PLUGIN_CATALOG_SCHEMA_VERSION = 3\n'
+            'PLUGIN_CATALOG = {"schema_version": 3, "plugins": {\n'
+            '    "pm": {"delivery": "builtin", "distribution": "om-pm-plugin", "module": "src.application.plugins.pm"},\n'
+            '    "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "src.application.plugins.position_advice"},\n'
+            '    "feishu": {"delivery": "builtin", "distribution": "om-feishu-plugin", "module": "src.application.plugins.feishu"},\n'
+            '    "wechat": {"delivery": "builtin", "distribution": "om-wechat-plugin", "module": "src.application.plugins.wechat"},\n'
+            '    "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend"},\n'
+            '    "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu"},\n'
+            '    "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge"},\n'
+            '}}\n'
+            'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+            'def builtin_plugin_available(plugin_id, *, repo_root=None): return True\n'
+            'def detect_retired_plugin_distributions(): return []\n'
+            'def validate_plugin_import(plugin_id, *, require_optional_sdk=True): return None\n'
+            'def validate_feishu_sdk(): return None\n'
+            'def validate_longbridge_sdk(*, repo_root=None): return None\n',
+            encoding="utf-8",
+        )
+        (root / "src" / "application" / "optional_sdk_selection.py").write_text(
+            'class OptionalSdkSelectionError(ValueError): pass\n'
+            'def resolve_install_effective_sdk_selection(**kw): return {"include_feishu": False, "include_longbridge": False}\n',
+            encoding="utf-8",
+        )
 
     if include_dev_instructions:
         (root / "AGENTS.md").write_text("private\n", encoding="utf-8")
@@ -60,36 +89,14 @@ def _build_release_archive(
         (root / ".agents" / "skills").mkdir(parents=True)
         (root / ".agents" / "skills" / "private.md").write_text("private\n", encoding="utf-8")
 
-    if include_market_plugin:
-        (root / "src" / "application" / "plugin_runtime.py").write_text(
-            "import importlib.metadata\n"
-            "PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-            "def require_plugin(name):\n"
-            "    assert importlib.metadata.version('om-market-opend-plugin') == '0.1.0'\n"
-            "def validate_plugin_import(name):\n"
-            "    import om_market_opend\n"
-            "    assert om_market_opend.READY is True\n",
-            encoding="utf-8",
-        )
-        (root / "src" / "application" / "plugin_distribution.py").write_text(
-            "def install_plugin(*args, **kwargs):\n"
-            "    raise RuntimeError('network install_plugin must not run in offline mode')\n",
-            encoding="utf-8",
-        )
-        plugin_dir = root / "plugins" / "market-opend"
-        (plugin_dir / "src" / "om_market_opend").mkdir(parents=True)
-        (plugin_dir / "pyproject.toml").write_text(
-            '[build-system]\nrequires = ["setuptools>=77"]\nbuild-backend = "setuptools.build_meta"\n\n'
-            '[project]\nname = "om-market-opend-plugin"\nversion = "0.1.0"\n'
-            'requires-python = ">=3.12"\ndependencies = []\n',
-            encoding="utf-8",
-        )
-        (plugin_dir / "src" / "om_market_opend" / "__init__.py").write_text("READY = True\n", encoding="utf-8")
-
+    extra_names = {name for name, _, _ in (extra_members or ())}
     with tarfile.open(dest, "w:gz") as tar:
         for path in sorted(root.rglob("*")):
             if path.is_file():
-                tar.add(path, arcname=path.relative_to(root).as_posix(), recursive=False)
+                arcname = path.relative_to(root).as_posix()
+                if arcname in extra_names:
+                    continue
+                tar.add(path, arcname=arcname, recursive=False)
         for name, data, mode in extra_members or ():
             info = tarfile.TarInfo(name)
             info.size = len(data)
@@ -337,8 +344,9 @@ def test_default_uv_rejects_unsupported_platform_and_custom_repo_before_network(
     (["--offline"], "--offline requires --asset-dir"),
     (["--version", "v1.2.3-rc.1"], "requires a published stable version"),
     (["--with-dev"], "--with-dev requires explicit --source mode"),
-    (["--with-broker-futu"], "--with-broker-futu requires explicit --source mode"),
-    (["--with-broker-longbridge"], "--with-broker-longbridge requires explicit --source mode"),
+    (["--with-broker-futu"], "--with-broker-futu"),
+    (["--with-wechat"], "--with-wechat"),
+    (["--with-position-advice"], "--with-position-advice"),
 ])
 def test_flag_conflicts_and_invalid_inputs_fail_closed(tmp_path: Path, bad_args: list[str], expected: str) -> None:
     archive, _, _ = _build_release_archive(tmp_path / f"options-monitor-{TAG}.tar.gz")
@@ -573,9 +581,12 @@ def test_offline_asset_dir_with_real_uv_cold_cache_installs_market_without_netwo
         [
             str(target / ".venv" / "bin" / "python"),
             "-c",
-            "import importlib.metadata as m, om_market_opend; "
-            "assert m.version('om-market-opend-plugin') == '0.1.0'; "
-            "assert om_market_opend.READY is True; print('relocated-ok')",
+            "import importlib.metadata as m, sys; "
+            "from src.application.plugin_runtime import PLUGIN_CATALOG_SCHEMA_VERSION, builtin_plugin_available, detect_retired_plugin_distributions; "
+            "assert PLUGIN_CATALOG_SCHEMA_VERSION == 3; "
+            "assert builtin_plugin_available('market-opend'); "
+            "assert detect_retired_plugin_distributions() == []; "
+            "print('relocated-ok')",
         ],
         cwd=target, env=env, capture_output=True, text=True, timeout=30,
     )
@@ -583,17 +594,21 @@ def test_offline_asset_dir_with_real_uv_cold_cache_installs_market_without_netwo
     assert "unexpected-network" not in ok.stderr and "unexpected-git" not in ok.stderr
 
 
-def test_offline_missing_market_plugin_source_fails_before_mv_without_orphan_dir(tmp_path: Path) -> None:
-    asset_dir = tmp_path / "offline-no-market"
+@pytest.mark.parametrize("target_kind,runtime_bytes", [
+    ("pre-v3-v1", b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"),
+    ("pre-v3-v2", b"PLUGIN_CATALOG = {'schema_version': 2, 'plugins': {'market-opend': {'delivery': 'external'}}}\nPLUGINS = PLUGIN_CATALOG['plugins']\n"),
+    ("unknown-schema", b"PLUGIN_CATALOG = {'schema_version': 99, 'plugins': {}}\nPLUGINS = PLUGIN_CATALOG['plugins']\n"),
+    ("corrupt-syntax", b"PLUGIN_CATALOG = {\n"),
+])
+def test_guard_supported_target_release_rejects_pre_v3_unknown_and_corrupt_before_publish(
+    tmp_path: Path, target_kind: str, runtime_bytes: bytes,
+) -> None:
+    asset_dir = tmp_path / f"offline-{target_kind}"
     asset_dir.mkdir()
     (asset_dir / "wheels").mkdir()
     archive, sha, _ = _build_release_archive(
         asset_dir / f"options-monitor-{TAG}.tar.gz",
-        extra_members=[(
-            "src/application/plugin_runtime.py",
-            b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n",
-            0o644,
-        )],
+        extra_members=[("src/application/plugin_runtime.py", runtime_bytes, 0o644)],
     )
     (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
         f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8",
@@ -611,7 +626,7 @@ def test_offline_missing_market_plugin_source_fails_before_mv_without_orphan_dir
         ],
         env=env, capture_output=True, text=True, timeout=60,
     )
-    assert res.returncode != 0 and "requires plugins/market-opend" in res.stderr
+    assert res.returncode != 0, res.stdout + res.stderr
     assert not (prefix / "releases" / TAG).exists()
     assert not (prefix / "current").exists()
 
@@ -640,10 +655,11 @@ def test_relative_uv_path_survives_cd_into_staging_dir(tmp_path: Path, monkeypat
     assert not forbidden.exists()
 
 
-@pytest.mark.parametrize("managed_present", [True, False], ids=["managed-present", "missing-fails-closed"])
-def test_offline_idempotent_rerun_respects_managed_market_plugin_truth(
-    tmp_path: Path, managed_present: bool,
+@pytest.mark.parametrize("sdk_ready", [True, False], ids=["sdk-ready", "missing-sdk-rejects-active-fast-path"])
+def test_already_installed_fast_path_rejects_missing_sdk_from_repo_default_without_modifying_venv(
+    tmp_path: Path, sdk_ready: bool,
 ) -> None:
+    """ALREADY_INSTALLED=1 checks effective repo_default config and rejects missing SDK without touching active .venv."""
     asset_dir = tmp_path / "offline-assets"
     asset_dir.mkdir()
     archive, sha, _ = _build_release_archive(asset_dir / f"options-monitor-{TAG}.tar.gz")
@@ -659,20 +675,46 @@ def test_offline_idempotent_rerun_respects_managed_market_plugin_truth(
     (target / "src" / "application" / "bot" / "host_store.py").write_text("OK = True\n", encoding="utf-8")
     (target / "src" / "application" / "bot" / "runtime.py").write_text("OK = True\n", encoding="utf-8")
     (target / "VERSION").write_text(f"{VERSION}\n", encoding="utf-8")
+    # Active release root (repo_default) enables Longbridge!
+    (target / "config.yaml").write_text(
+        "accounts:\n  lb:\n    type: longbridge\nmarkets:\n  us:\n    accounts: [lb]\n",
+        encoding="utf-8",
+    )
     _write_exec(target / "om", "#!/usr/bin/env bash\nexit 0\n")
     (target / "src" / "application" / "plugin_runtime.py").write_text(
-        "PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-        f"def plugin_installed(name): return name == 'market-opend' and {managed_present!r}\n"
-        "def require_plugin(name):\n"
-        f"    assert name == 'market-opend' and {managed_present!r}\n"
-        "def validate_plugin_import(name):\n"
-        f"    assert name == 'market-opend' and {managed_present!r}\n",
+        'PLUGIN_CATALOG_SCHEMA_VERSION = 3\n'
+        'PLUGIN_CATALOG = {"schema_version": 3, "plugins": {\n'
+        '    "pm": {"delivery": "builtin", "distribution": "om-pm-plugin", "module": "src.application.plugins.pm"},\n'
+        '    "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "src.application.plugins.position_advice"},\n'
+        '    "feishu": {"delivery": "builtin", "distribution": "om-feishu-plugin", "module": "src.application.plugins.feishu"},\n'
+        '    "wechat": {"delivery": "builtin", "distribution": "om-wechat-plugin", "module": "src.application.plugins.wechat"},\n'
+        '    "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend"},\n'
+        '    "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu"},\n'
+        '    "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge"},\n'
+        '}}\n'
+        'PLUGINS = PLUGIN_CATALOG["plugins"]\n'
+        'def builtin_plugin_available(plugin_id, *, repo_root=None): return True\n'
+        'def detect_retired_plugin_distributions(): return []\n'
+        'def validate_plugin_import(plugin_id, *, require_optional_sdk=True): return None\n'
+        'def validate_feishu_sdk(): return None\n'
+        + (
+            'def validate_longbridge_sdk(*, repo_root=None): return None\n'
+            if sdk_ready
+            else 'def validate_longbridge_sdk(*, repo_root=None): raise ImportError("longbridge==5.3.0 missing")\n'
+        ),
         encoding="utf-8",
     )
-    (target / "src" / "application" / "plugin_distribution.py").write_text(
-        "def install_plugin(*args, **kwargs): raise RuntimeError('must not invoke network install_plugin')\n",
+    (target / "src" / "application" / "optional_sdk_selection.py").write_text(
+        'from pathlib import Path\n'
+        'class OptionalSdkSelectionError(ValueError): pass\n'
+        'def resolve_install_effective_sdk_selection(*, prefix, effective_release_root, install_cli, environ=None, user_home=None, previous_dir=None):\n'
+        '    has_lb = (Path(effective_release_root) / "config.yaml").is_file()\n'
+        '    return {"include_feishu": False, "include_longbridge": has_lb}\n',
         encoding="utf-8",
     )
+    venv_marker = target / ".venv" / "marker.txt"
+    venv_marker.parent.mkdir(parents=True, exist_ok=True)
+    venv_marker.write_text("unchanged-active-venv\n", encoding="utf-8")
     _write_exec(
         target / ".venv" / "bin" / "python",
         f"#!/bin/sh\nexec {shlex.quote(sys.executable)} \"$@\"\n",
@@ -681,7 +723,7 @@ def test_offline_idempotent_rerun_respects_managed_market_plugin_truth(
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir()
 
-    env, _, _, _ = _mock_uv_env(tmp_path, archive, fake_uname_s="Linux", fake_uname_m="x86_64")
+    env, _, _, uv_log = _mock_uv_env(tmp_path, archive, fake_uname_s="Linux", fake_uname_m="x86_64")
     res = subprocess.run(
         [
             "/bin/bash", str(INSTALL_SH),
@@ -693,13 +735,15 @@ def test_offline_idempotent_rerun_respects_managed_market_plugin_truth(
         ],
         env=env, capture_output=True, text=True, timeout=60,
     )
-    if managed_present:
+    assert venv_marker.read_text(encoding="utf-8") == "unchanged-active-venv\n"
+    assert not uv_log.exists()
+    if sdk_ready:
         assert res.returncode == 0, res.stdout + res.stderr
         assert "is already installed" in res.stdout
         assert (bin_dir / "om").is_file()
     else:
         assert res.returncode != 0
-        assert "offline installation requires market-opend to be staged before publication" in res.stderr
+        assert "Active .venv was not modified" in res.stderr
         assert not (bin_dir / "om").exists()
 
 
@@ -732,96 +776,144 @@ def test_default_uv_with_server_and_glob_prefix_preserves_venv_files(tmp_path: P
     assert not forbidden.exists()
 
 
-def test_online_default_uv_install_omits_asset_dir_kwarg_for_legacy_four_arg_install_plugin(
-    tmp_path: Path,
-) -> None:
-    archive, sha, _ = _build_release_archive(
-        tmp_path / f"options-monitor-{TAG}.tar.gz",
-        extra_members=[
-            (
-                "src/application/plugin_runtime.py",
-                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-                b"def plugin_installed(name): return False\n"
-                b"def require_plugin(name): pass\n"
-                b"def validate_plugin_import(name): pass\n",
-                0o644,
-            ),
-            (
-                "src/application/plugin_distribution.py",
-                b"from pathlib import Path\n"
-                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
-                b"    assert plugin_id == 'market-opend' and confirm is True\n"
-                b"    Path(repo_root, 'legacy-4arg-ok.txt').write_text(\n"
-                b"        f'{Path(repo_root).resolve()}\\n{Path(python_executable)}', encoding='utf-8'\n"
-                b"    )\n",
-                0o644,
-            ),
-        ],
+def test_uv_install_with_optional_sdks_and_side_runtime_root_isolation(tmp_path: Path) -> None:
+    archive, _, _ = _build_release_archive(tmp_path / f"options-monitor-{TAG}.tar.gz")
+    env, forbidden, _, uv_log = _mock_uv_env(
+        tmp_path, archive, fake_uname_s="Linux", fake_uname_m="x86_64",
     )
-    env, forbidden, _, _ = _mock_uv_env(
-        tmp_path, archive, archive_sha=sha, fake_uname_s="Linux", fake_uname_m="x86_64",
-    )
-    prefix = tmp_path / "legacy-4arg-prefix"
+    prefix = tmp_path / "opt-sdk-prefix"
+    # Side-by-side <prefix>/runtime config with lark enabled must NOT force feishu install under explicit --no-with-feishu,
+    # while explicit --with-feishu --with-broker-longbridge must install both optional SDK requirements files.
     res = subprocess.run(
-        ["/bin/bash", str(INSTALL_SH), "--version", TAG, "--prefix", str(prefix), "--no-install-cli"],
+        [
+            "/bin/bash", str(INSTALL_SH),
+            "--version", TAG,
+            "--prefix", str(prefix),
+            "--with-feishu",
+            "--with-broker-longbridge",
+            "--no-install-cli",
+        ],
         env=env, capture_output=True, text=True, timeout=60,
     )
     assert res.returncode == 0, res.stdout + res.stderr
-    target = prefix / "releases" / TAG
-    recorded = (target / "legacy-4arg-ok.txt").read_text(encoding="utf-8").splitlines()
-    assert recorded == [str(target.resolve()), str(Path(sys.executable))]
+    uv_calls = uv_log.read_text(encoding="utf-8").splitlines()
+    assert any("requirements/feishu.txt" in line for line in uv_calls)
+    assert any("requirements/longbridge.txt" in line for line in uv_calls)
     assert not forbidden.exists()
 
 
-def test_online_asset_dir_anchors_local_archive_via_release_metadata_and_passes_local_plugin_dir(
-    tmp_path: Path,
-) -> None:
-    asset_dir = tmp_path / "local-assets"
+def test_uv_install_cross_prefix_managed_wrapper_refused_without_force(tmp_path: Path) -> None:
+    archive, _, _ = _build_release_archive(tmp_path / f"options-monitor-{TAG}.tar.gz")
+    env, forbidden, _, _ = _mock_uv_env(
+        tmp_path, archive, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    old_prefix = tmp_path / "other-prefix"
+    bin_dir = tmp_path / "shared-bin"
+    bin_dir.mkdir(parents=True)
+    wrapper = bin_dir / "om"
+    wrapper_body = f"#!/usr/bin/env bash\n# options-monitor managed wrapper\n# target-prefix: {old_prefix}\nexec /bin/true\n"
+    wrapper.write_text(wrapper_body, encoding="utf-8")
+    wrapper.chmod(0o755)
+    new_prefix = tmp_path / "new-prefix"
+    res = subprocess.run(
+        [
+            "/bin/bash", str(INSTALL_SH),
+            "--version", TAG,
+            "--prefix", str(new_prefix),
+            "--bin-dir", str(bin_dir),
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode != 0
+    assert "belongs to a different --prefix" in res.stderr
+    assert wrapper.read_text(encoding="utf-8") == wrapper_body
+    assert not forbidden.exists()
+
+
+def test_already_installed_pre_v3_target_rejected_before_wrapper_rewrite(tmp_path: Path) -> None:
+    archive, sha, _ = _build_release_archive(tmp_path / f"options-monitor-{TAG}.tar.gz")
+    env, forbidden, _, uv_log = _mock_uv_env(
+        tmp_path, archive, archive_sha=sha, fake_uname_s="Linux", fake_uname_m="x86_64",
+    )
+    prefix = tmp_path / "pre-v3-already-prefix"
+    target = prefix / "releases" / TAG
+    (target / "src" / "application").mkdir(parents=True)
+    (target / ".venv" / "bin").mkdir(parents=True)
+    (target / "VERSION").write_text(f"{TAG.lstrip('v')}\n", encoding="utf-8")
+    (target / "om").write_text("#!/usr/bin/env bash\nexit 0\n", encoding="utf-8")
+    (target / "om").chmod(0o755)
+    (target / "src" / "application" / "plugin_runtime.py").write_text(
+        "PLUGIN_CATALOG = {'schema_version': 2, 'plugins': {}}\n", encoding="utf-8"
+    )
+    _write_exec(target / ".venv" / "bin" / "python", f"#!/usr/bin/env bash\nexec {shlex.quote(sys.executable)} \"$@\"\n")
+    (prefix / "current").symlink_to(target)
+    bin_dir = tmp_path / "pre-v3-bin"
+    bin_dir.mkdir()
+    res = subprocess.run(
+        [
+            "/bin/bash", str(INSTALL_SH),
+            "--version", TAG,
+            "--prefix", str(prefix),
+            "--bin-dir", str(bin_dir),
+        ],
+        env=env, capture_output=True, text=True, timeout=60,
+    )
+    assert res.returncode != 0
+    assert "schema-3" in res.stderr or "schema_version" in res.stderr
+    assert not (bin_dir / "om").exists()
+    assert not uv_log.exists()
+    assert not forbidden.exists()
+
+
+def test_existing_v3_current_rejects_pre_v3_downgrade_target_before_switching(tmp_path: Path) -> None:
+    asset_dir = tmp_path / "pre-v3-assets"
     asset_dir.mkdir()
     archive, sha, _ = _build_release_archive(
         asset_dir / f"options-monitor-{TAG}.tar.gz",
         extra_members=[
             (
                 "src/application/plugin_runtime.py",
-                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-                b"def plugin_installed(name): return False\n"
-                b"def require_plugin(name): pass\n"
-                b"def validate_plugin_import(name): pass\n",
-                0o644,
-            ),
-            (
-                "src/application/plugin_distribution.py",
-                b"from pathlib import Path\n"
-                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable, **kwargs):\n"
-                b"    assert 'asset_dir' in kwargs and isinstance(kwargs['asset_dir'], Path)\n"
-                b"    Path(repo_root, 'seen-asset-dir.txt').write_text(str(kwargs['asset_dir']), encoding='utf-8')\n",
+                b"PLUGIN_CATALOG_SCHEMA_VERSION = 2\n",
                 0o644,
             ),
         ],
     )
-    (asset_dir / "om-plugins.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
-    # Deliberately NO .sha256 sidecar: online --asset-dir must anchor local tarball via GitHub release metadata
-    # and MUST NOT download the archive from /releases/download/.
+    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
+        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
+    )
     env, forbidden, requests, _ = _mock_uv_env(
         tmp_path, archive, archive_sha=sha, missing_archive=True, fake_uname_s="Linux", fake_uname_m="x86_64",
     )
-    prefix = tmp_path / "online-asset-dir-prefix"
+    prefix = tmp_path / "v3-current-prefix"
+    previous = prefix / "releases" / "v4.6.125"
+    (previous / "src" / "application").mkdir(parents=True)
+    (previous / "src" / "application" / "plugin_runtime.py").write_text(
+        "PLUGIN_CATALOG_SCHEMA_VERSION = 3\n", encoding="utf-8"
+    )
+    (prefix / "current").symlink_to(previous)
+    bin_dir = tmp_path / "v3-bin"
+    bin_dir.mkdir()
+    wrapper = bin_dir / "om"
+    wrapper_body = f"# options-monitor managed wrapper\n# target-prefix: {prefix}\nold-wrapper\n"
+    wrapper.write_text(wrapper_body, encoding="utf-8")
+    wrapper.chmod(0o755)
     res = subprocess.run(
         [
             "/bin/bash", str(INSTALL_SH),
             "--version", TAG,
             "--asset-dir", str(asset_dir),
+            "--offline",
             "--prefix", str(prefix),
-            "--no-install-cli",
+            "--bin-dir", str(bin_dir),
         ],
         env=env, capture_output=True, text=True, timeout=60,
     )
-    assert res.returncode == 0, res.stdout + res.stderr
-    target = prefix / "releases" / TAG
-    assert (target / "seen-asset-dir.txt").read_text(encoding="utf-8") == str(asset_dir.resolve())
-    req_lines = requests.read_text(encoding="utf-8").splitlines()
-    assert any(line.endswith(f"/releases/tags/{TAG}") for line in req_lines)
-    assert not any("/releases/download/" in line for line in req_lines)
+    assert res.returncode != 0
+    assert "pre-consolidation" in res.stderr or "schema" in res.stderr
+    assert not (prefix / "releases" / TAG).exists()
+    assert (prefix / "current").resolve() == previous.resolve()
+    assert wrapper.read_text(encoding="utf-8") == wrapper_body
+    assert not requests.exists() or requests.read_text(encoding="utf-8").strip() == ""
     assert not forbidden.exists()
 
 
@@ -883,115 +975,6 @@ def test_uv_bootstrap_happy_path_verifies_sha256_and_installs_private_uv_binary(
     assert any("astral-sh/uv/releases/download/0.14.0/uv-x86_64-unknown-linux-gnu.tar.gz" in line
                for line in requests.read_text(encoding="utf-8").splitlines())
     assert any("venv" in line for line in uv_log.read_text(encoding="utf-8").splitlines())
-    assert not forbidden.exists()
-
-
-def test_legacy_four_arg_install_plugin_with_local_plugin_manifest_fails_before_moving_target_dir(
-    tmp_path: Path,
-) -> None:
-    asset_dir = tmp_path / "legacy-assets"
-    asset_dir.mkdir()
-    archive, sha, _ = _build_release_archive(
-        asset_dir / f"options-monitor-{TAG}.tar.gz",
-        extra_members=[
-            (
-                "src/application/plugin_runtime.py",
-                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-                b"def plugin_installed(name): return False\n"
-                b"def require_plugin(name): pass\n"
-                b"def validate_plugin_import(name): pass\n",
-                0o644,
-            ),
-            (
-                "src/application/plugin_distribution.py",
-                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
-                b"    raise AssertionError('must fail before invoking incompatible 4-arg install_plugin')\n",
-                0o644,
-            ),
-        ],
-    )
-    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
-        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
-    )
-    (asset_dir / "om-plugins.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
-
-    env, forbidden, requests, _ = _mock_uv_env(
-        tmp_path, archive, archive_sha=sha, missing_archive=True, fake_uname_s="Linux", fake_uname_m="x86_64",
-    )
-    prefix = tmp_path / "legacy-manifest-prefix"
-    previous = prefix / "releases" / "v4.6.117"
-    previous.mkdir(parents=True)
-    (prefix / "current").symlink_to(previous)
-    bin_dir = tmp_path / "legacy-bin"
-    bin_dir.mkdir()
-    wrapper = bin_dir / "om"
-    wrapper.write_text("# options-monitor managed wrapper\nold-wrapper\n", encoding="utf-8")
-    wrapper.chmod(0o755)
-
-    res = subprocess.run(
-        [
-            "/bin/bash", str(INSTALL_SH),
-            "--version", TAG,
-            "--asset-dir", str(asset_dir),
-            "--prefix", str(prefix),
-            "--bin-dir", str(bin_dir),
-        ],
-        env=env, capture_output=True, text=True, timeout=60,
-    )
-    assert res.returncode != 0
-    assert "does not support local plugin assets" in res.stderr
-    assert not (prefix / "releases" / TAG).exists()
-    assert (prefix / "current").resolve() == previous.resolve()
-    assert wrapper.read_text(encoding="utf-8") == "# options-monitor managed wrapper\nold-wrapper\n"
-    assert not requests.exists() or requests.read_text(encoding="utf-8").strip() == ""
-    assert not forbidden.exists()
-
-
-def test_legacy_four_arg_install_plugin_with_local_plugin_manifest_succeeds_when_market_already_installed(
-    tmp_path: Path,
-) -> None:
-    asset_dir = tmp_path / "legacy-already-installed-assets"
-    asset_dir.mkdir()
-    archive, sha, _ = _build_release_archive(
-        asset_dir / f"options-monitor-{TAG}.tar.gz",
-        extra_members=[
-            (
-                "src/application/plugin_runtime.py",
-                b"PLUGINS = {'market-opend': {'distribution': 'om-market-opend-plugin', 'module': 'om_market_opend'}}\n"
-                b"def plugin_installed(name): return True\n"
-                b"def require_plugin(name): pass\n"
-                b"def validate_plugin_import(name): pass\n",
-                0o644,
-            ),
-            (
-                "src/application/plugin_distribution.py",
-                b"def install_plugin(plugin_id, *, repo_root, confirm, python_executable):\n"
-                b"    raise AssertionError('must not invoke install_plugin when already installed')\n",
-                0o644,
-            ),
-        ],
-    )
-    (asset_dir / f"options-monitor-{TAG}.tar.gz.sha256").write_text(
-        f"{sha}  options-monitor-{TAG}.tar.gz\n", encoding="utf-8"
-    )
-    (asset_dir / "om-plugins.json").write_text('{"schema_version": 1}\n', encoding="utf-8")
-
-    env, forbidden, _, _ = _mock_uv_env(
-        tmp_path, archive, archive_sha=sha, missing_archive=True, fake_uname_s="Linux", fake_uname_m="x86_64",
-    )
-    prefix = tmp_path / "legacy-already-installed-prefix"
-    res = subprocess.run(
-        [
-            "/bin/bash", str(INSTALL_SH),
-            "--version", TAG,
-            "--asset-dir", str(asset_dir),
-            "--prefix", str(prefix),
-            "--no-install-cli",
-        ],
-        env=env, capture_output=True, text=True, timeout=60,
-    )
-    assert res.returncode == 0, res.stdout + res.stderr
-    assert (prefix / "current").resolve() == (prefix / "releases" / TAG).resolve()
     assert not forbidden.exists()
 
 

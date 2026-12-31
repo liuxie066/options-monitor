@@ -79,7 +79,7 @@ def test_reaction_guard_runs_after_each_token_resolution_before_http(monkeypatch
 
 
 def test_wechat_facade_preserves_injected_http_and_shared_error():
-    from om_wechat_channel.ilink_client import WechatClawbotError
+    from src.application.plugins.wechat.ilink_client import WechatClawbotError
 
     assert WechatClawbotError is ilink_client.WechatClawbotError
     calls = []

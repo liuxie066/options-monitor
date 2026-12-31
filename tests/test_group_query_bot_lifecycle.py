@@ -283,14 +283,16 @@ def test_finding_09_independent_group_query_units_excluded_from_drift_and_legacy
 
 @pytest.mark.parametrize("kind", ["managed_dir", "managed_symlink", "source_dir", "source_symlink"])
 def test_legacy_group_query_plugin_install_blocks_upgrade_and_rollback_selection(tmp_path, kind):
-    from src.application.plugin_runtime import plugin_store, source_plugin_store
-
     release_dir = tmp_path / "releases" / "4.6.122"
     release_dir.mkdir(parents=True)
     (release_dir / "VERSION").write_text("4.6.122\n", encoding="utf-8")
-    assert upgrade._managed_plugin_selection(release_dir) == []
+    assert upgrade._has_legacy_group_query_plugin_install(release_dir) is False
 
-    store = plugin_store(release_dir) if kind.startswith("managed_") else source_plugin_store(release_dir)
+    store = (
+        upgrade._legacy_plugin_store_path(release_dir)
+        if kind.startswith("managed_")
+        else upgrade._legacy_source_plugin_store_path(release_dir)
+    )
     store.mkdir(parents=True, exist_ok=True)
     target = store / "group-query-bot"
     if kind.endswith("_dir"):
@@ -298,7 +300,8 @@ def test_legacy_group_query_plugin_install_blocks_upgrade_and_rollback_selection
     else:
         target.symlink_to(tmp_path / "dangling-target")
 
+    assert upgrade._has_legacy_group_query_plugin_install(release_dir) is True
     with pytest.raises(upgrade.ServiceTransitionError, match=deploy.GROUP_QUERY_REVIEW) as exc_info:
-        upgrade._managed_plugin_selection(release_dir)
+        upgrade._cleanup_target_legacy_plugin_stores(target_dir=release_dir, operations=[])
     assert exc_info.value.status == deploy.GROUP_QUERY_REVIEW
 

@@ -761,15 +761,9 @@ def test_daily_scan_refreshes_queued_radon_complexity_without_changed_files(tmp_
 def test_self_coverage_builds_disposable_environment_and_removes_build_artifacts(tmp_path, monkeypatch):
     source = tmp_path / "source"
     (source / "tests").mkdir(parents=True)
+    put(source, "src/a.py", "X = 1\n")
     put(source, "requirements/dev.txt", "-r runtime.txt\n")
     put(source, "constraints/dev.txt", "")
-    put(source, "plugins/x/build/junk.py", "")
-    put(source, "plugins/x/src/pkg/__init__.py", "")
-    (source / "plugins/x/src/pkg.egg-info").mkdir()
-    venv = tmp_path / "scratch" / "coverage-venv"
-    site_packages = Path(sysconfig.get_path("purelib", vars={"base": str(venv), "platbase": str(venv)}))
-    installed = site_packages / "pkg"
-    installed.mkdir(parents=True)
     output = tmp_path / "run"
     output.mkdir()
     monkeypatch.setenv("PYTHONPATH", "/ambient/should-not-leak")
@@ -788,14 +782,10 @@ def test_self_coverage_builds_disposable_environment_and_removes_build_artifacts
     entries, record = review.self_coverage(source, output, execute, scratch=tmp_path / "scratch",
                                            time_left=lambda: 1000)
     assert record["status"] == "complete" and entries["src/a.py"]["executed_lines"] == [1]
-    assert not (source / "plugins/x/build").exists()
-    assert not (source / "plugins/x/src/pkg.egg-info").exists()
     assert any("-m" in argv and "pip" in argv and "requirements/dev.txt" in argv for argv in commands)
     workload = next(argv for argv in commands if "-m" in argv and "pytest" in argv)
     assert "--basetemp" in workload
     assert Path(workload[workload.index("--basetemp") + 1]).is_relative_to(tmp_path / "scratch")
-    # The workload must import the distributions pip installed; a PYTHONPATH
-    # entry or a --source= argument would shadow them with the source tree.
     workload_environment = next(env for argv, env in environments if "pytest" in argv)
     assert "PYTHONPATH" not in workload_environment
     assert not any(argument.startswith("--source=") for argument in workload)
@@ -803,14 +793,8 @@ def test_self_coverage_builds_disposable_environment_and_removes_build_artifacts
     configuration = output / "coverage.rc"
     text = configuration.read_text()
     assert workload_environment["COVERAGE_RCFILE"] == str(configuration)
-    run_section, paths_section = text.split("[paths]", 1)
-    assert "branch = True" in run_section
-    assert str(installed.resolve()) in run_section
-    assert str((source / "plugins/x/src").resolve()) not in run_section
-    # The first pattern is the canonical snapshot path, the installed copy second.
-    assert (f"pkg =\n    {(source / 'plugins/x/src/pkg').resolve()}\n    {installed.resolve()}"
-            in paths_section)
-    assert record["configuration"]["mapped_plugins"] == ["pkg"]
+    assert "branch = True" in text
+    assert str((source / "src").resolve()) in text
     combine = next(argv for argv in commands if "combine" in argv)
     assert str(output / "coverage-raw.data") in combine
     combine_environment = next(env for argv, env in environments if "combine" in argv)

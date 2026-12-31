@@ -128,7 +128,7 @@ class FrozenMarketProvider:
         return self.open_quote_gateway(**kwargs)
 
     def resolve_quote_route(self, config, **kwargs):
-        from om_market_opend import OpenDMarketDataProvider
+        from src.application.plugins.market_opend import OpenDMarketDataProvider
         return OpenDMarketDataProvider().resolve_quote_route(config, **kwargs)
 
     def get_underlier_observation(self, symbol, **kwargs):

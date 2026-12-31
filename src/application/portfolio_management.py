@@ -106,20 +106,16 @@ def resolve_portfolio_management_client(
 
 
 def load_portfolio_management_client_class() -> Any:
-    """Load only an explicitly installed package; never add bundled source paths."""
-    from importlib import import_module
-
+    """Load the built-in PM adapter lazily via the official capability runtime."""
     from src.application.portfolio_management_contract import PortfolioManagementUnavailableError
-    from src.application.plugin_runtime import plugin_installed
+    from src.application.plugin_runtime import PluginUnavailableError, require_plugin
 
     try:
-        if not plugin_installed("pm"):
-            raise ImportError("PM package is absent or incompatible; use om plugins list")
-        return import_module("om_pm_plugin").PortfolioManagementClient
-    except ImportError as exc:
+        return require_plugin("pm").PortfolioManagementClient
+    except (ImportError, PluginUnavailableError, AttributeError) as exc:
         raise PortfolioManagementUnavailableError(
-            "PORTFOLIO_MANAGEMENT_UNAVAILABLE: optional package om-pm-plugin "
-            "is not installed or could not be imported"
+            "PORTFOLIO_MANAGEMENT_UNAVAILABLE: built-in capability pm "
+            "is unavailable or could not be loaded"
         ) from exc
 
 

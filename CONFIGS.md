@@ -174,7 +174,7 @@ apply 仍需 `--confirm`、预览的源 SHA 与预览摘要，经现有配置事
 长桥账户仍可使用 OpenD 行情，不要求切换行情来源。`portfolio.source` 的兼容默认仍为
 `futu`；长桥或富途/长桥混合账户须设置 `auto`，按账户类型路由，显式来源与类型冲突时报错。
 
-券商插件可以零个或多个：富途账户需要 `broker-futu`，长桥账户需要 `broker-longbridge`。安装插件不改账户映射或启用权限。缺券商插件时，当前资产加载在读取缓存前返回不可用，不能把未知持仓、现金或容量当作零，也不阻断行情分析和历史读取。行情插件至少一个，扫描使用的来源必须已安装；缺包时可进入配置、诊断和历史查询，但不能取行情。
+`market-opend`、`broker-futu` 与 `broker-longbridge` 均已随 OM 核心内置，无需单独安装券商或行情插件；其中富途使用核心依赖 `futu-api`，长桥账户在启用时按需安装固定版本的可选 SDK `requirements/longbridge.txt`（`longbridge==5.3.0`，安装或启用可选 SDK 不改账户映射或权限）。当需要通过长桥网关实际调用 SDK 加载实时资产而可选长桥 SDK 缺失或版本不匹配时，会在创建连接前返回不可用并提示按 `requirements/longbridge.txt` 安装（不能把未知持仓、现金或容量当作零）；既有合规本地账户缓存命中、富途行情分析和历史读取不受影响。
 
 YAML 示例（凭据值只放所选实例的 env-file）：
 
@@ -234,10 +234,9 @@ SDK 的 endpoint、模拟环境及日志路径 override 不受支持；有效环
 `healthcheck` 验证长桥当前凭据绑定，资产 API 的实际可用性仍标为未验证（skipped），
 不因离线绑定有效就报告真实账户已就绪。
 
-PM 安装与启用分开：`om-pm-plugin` 未安装且 PM 关闭时 OM 正常启动；安装后配置
-`portfolio_management.enabled: true` 才启用。开启但缺包返回
-`PORTFOLIO_MANAGEMENT_UNAVAILABLE`，不伪造空资产。卸载前关闭 PM 及其 Holdings 补充；
-如保留启用配置，PM 请求明确不可用，其余能力不因导入可选包而无法启动。
+PM 能力已内置于 OM（`src/application/plugins/pm`），内置与启用分开：默认关闭，关闭时 OM
+不加载 PM 模块；配置 `portfolio_management.enabled: true` 才启用。若内置模块异常不可用，
+PM 请求返回 `PORTFOLIO_MANAGEMENT_UNAVAILABLE`，不伪造空资产；其余能力不受影响。
 
 ## Symbol 并发配置
 

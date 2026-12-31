@@ -4,7 +4,7 @@ from decimal import Decimal
 
 import pytest
 
-from om_position_advice_plugin import (
+from domain.domain.position_advice import (
     evaluate_covered_call_roll, old_covered_call_in_roll_scope, rank_covered_call_roll_candidates,
 )
 

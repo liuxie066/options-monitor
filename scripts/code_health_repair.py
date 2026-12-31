@@ -59,7 +59,7 @@ DEFAULT_HUMAN_MERGE_PATHS = (
     "*performance*",
     "*lifecycle*",
 )
-PRODUCTION_ROOTS = ("domain/", "src/", "plugins/")
+PRODUCTION_ROOTS = ("domain/", "src/")
 REBASE_STATES = {"BEHIND", "DIRTY"}
 
 
@@ -222,23 +222,16 @@ def run(argv, *, cwd=None, timeout=180, env=None):
 
 def worktree_pythonpath(tree):
     root = Path(tree).resolve()
-    plugins = root / "plugins"
-    plugin_srcs = [str(src) for src in sorted(plugins.glob("*/src")) if src.is_dir()] if plugins.is_dir() else []
-    if not plugin_srcs:
+    if not any((root / rel.rstrip("/")).is_dir() for rel in PRODUCTION_ROOTS):
         return ""
-    return os.pathsep.join([str(root), *plugin_srcs])
+    return str(root)
 
 
 def is_dependency_input_path(path):
     normalized = str(path).strip().replace("\\", "/")
     if not normalized:
         return False
-    if normalized == "pyproject.toml" or normalized.startswith(("requirements/", "constraints/")):
-        return True
-    if normalized.startswith("plugins/"):
-        name = Path(normalized).name
-        return name in {"pyproject.toml", "setup.py", "setup.cfg"} or name.startswith("requirements")
-    return False
+    return normalized == "pyproject.toml" or normalized.startswith(("requirements/", "constraints/"))
 
 
 def _git_timeout(config):
@@ -443,7 +436,7 @@ def remaining_config(config, deadline):
 
 def prompt(task, tree, text, *, timeout_seconds=None):
     pythonpath = worktree_pythonpath(tree)
-    pythonpath_note = f"（已配置 PYTHONPATH={pythonpath}，优先加载当前工作树与 plugins/*/src；手动执行测试时请保留该 PYTHONPATH）" if pythonpath else ""
+    pythonpath_note = f"（已配置 PYTHONPATH={pythonpath}，优先加载当前工作树；手动执行测试时请保留该 PYTHONPATH）" if pythonpath else ""
     timeout_note = ""
     if timeout_seconds is not None:
         reserve = min(60, max(15, int(timeout_seconds) // 4))
@@ -474,7 +467,7 @@ def dependency_inputs_match(config, root, base):
     if not anchor or not Path(config.get("verification_python", "")).is_file():
         raise ValueError("no verified dependency environment is configured")
     raw = run([config["git"], "--git-dir", str(root / "repository.git"), "diff", "--name-only", anchor, base,
-               "--", "requirements", "constraints", "plugins", "pyproject.toml"], timeout=_git_timeout(config))
+               "--", "requirements", "constraints", "pyproject.toml"], timeout=_git_timeout(config))
     changed = [line for line in raw.splitlines() if is_dependency_input_path(line)]
     if changed:
         raise ValueError("repair dependency inputs changed since the verified environment; human environment refresh required")
@@ -709,7 +702,7 @@ def repair_one(root, config, run_dir, deadline, invoke, *, revalidate_issue=None
             else:
                 goal = ("【阶段目标：最小可验证复现】只新增或修改允许范围内的回归测试，业务源码保持冻结基础。"
                         "优先新增独立回归测试函数，严禁修改或制造与同文件既有合法断言冲突的用例；fixture 与文件路径必须对齐真实生产/CI 结构，不得在工作树根目录自造临时文件。"
-                        "若涉及 plugins/ 下的包，请核验测试实际导入的 module.__file__ 位于当前工作树而非旧 venv 的 site-packages；如确认被旧包遮蔽或必须修改旧断言才能修通，直接返回 blocked 并写清冲突点。"
+                        "若确认测试环境异常或必须修改旧断言才能修通，直接返回 blocked 并写清冲突点。"
                         "不要修实现、弱化旧断言或增加 skip。返回 test_paths 和精确 pytest selectors；无法复现返回 not_reproduced，缺环境返回 blocked。")
             result = invoke(stage_cfg, stage, prompt(task, tree, goal, timeout_seconds=stage_cfg["timeout_seconds"]),
                             result_schema=REPRO_SCHEMA, writable=[tree])
@@ -747,7 +740,7 @@ def repair_one(root, config, run_dir, deadline, invoke, *, revalidate_issue=None
             result = invoke(stage_cfg, stage, prompt(task, tree, goal + "\n"
                 "【验证边界】只运行与本次改动直接相关的验证：定向 pytest（含全部回归 selectors 与相邻测试）、针对改动文件的 ruff check，以及与本次改动相关的文档检查。" + derived_note +
                 "注意：staged guardrails（含提交历史/本机 Git 邮箱隐私等全局检查）由宿主交付阶段统一执行，切勿因为尚未 commit 或与本次 diff 无关的本机/仓库全局检查告警而自判 blocked！"
-                "若改动 plugins/ 源码，须核验测试加载的是工作树代码而非旧 venv 已安装包。只有当无法在允许 fix_scope 内完成、定向验证不通过、或确被旧环境遮蔽无法验证时才返回 outcome=blocked（并在 report 中明确列出缺失文件路径或具体环境原因）。"
+                "只有当无法在允许 fix_scope 内完成、定向验证不通过、或确被旧环境遮蔽无法验证时才返回 outcome=blocked（并在 report 中明确列出缺失文件路径或具体环境原因）。"
                 "在 report 中写清命令、退出码、未跑项；严禁在 pr_body 中暴露本机绝对路径（如 /Users/... 或 /Volumes/...）。缺依赖不能安装或绕过。返回 outcome=fixed 或 blocked 及本地 PR 标题/正文，不创建 PR。",
                 timeout_seconds=stage_cfg["timeout_seconds"]),
                 result_schema=FIX_SCHEMA, writable=[tree])

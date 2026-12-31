@@ -17,11 +17,10 @@ OFFLINE_INSTALL=0
 SOURCE_INSTALL=0
 WITH_SERVER=0
 WITH_DEV=0
-WITH_POSITION_ADVICE=0
 WITH_FEISHU=0
-WITH_WECHAT=0
-WITH_BROKER_FUTU=0
 WITH_BROKER_LONGBRIDGE=0
+EFFECTIVE_WITH_FEISHU=0
+EFFECTIVE_WITH_LONGBRIDGE=0
 FORCE=0
 INSTALL_CLI=1
 BIN_DIR="${HOME}/.local/bin"
@@ -47,10 +46,12 @@ Installs the latest GitHub release, or one pinned options-monitor release, into:
   <prefix>/current -> <prefix>/releases/<version>
 
 The default installer uses uv with locked Python 3.12 and the universal
-cross-platform GitHub Release source archive + official plugin wheels
-(shared by macOS arm64, macOS x86_64 and Linux x86_64). It verifies SHA-256
-checksums and release identity, creates a relocatable .venv, validates the
-runtime, updates current, and by default creates a user-level om wrapper.
+cross-platform GitHub Release source archive (all seven official capabilities
+are built into OM; shared by macOS arm64, macOS x86_64 and Linux x86_64). It
+verifies SHA-256 checksums and release identity, creates a relocatable .venv,
+installs optional SDKs only when required by effective configuration or explicit
+flags, validates the runtime, updates current, and by default creates a
+user-level om wrapper.
 It does not write runtime config, write env secrets, start services, create
 timers, connect to OpenD, send Feishu messages, or touch SQLite state.
 
@@ -63,20 +64,17 @@ Options:
   --python PATH         Python executable (or spec in uv mode). Default: 3.12 in uv mode; python3.12 then python3 in --source mode.
   --uv PATH             Explicit uv executable path (default uv mode only).
   --no-bootstrap-uv     Fail instead of downloading pinned uv when uv is not installed (default uv mode only).
-  --asset-dir PATH      Local release asset directory containing options-monitor-<tag>.tar.gz and optional wheels/ or om-plugins.json (default uv mode only).
+  --asset-dir PATH      Local release asset directory containing options-monitor-<tag>.tar.gz and optional wheels/ (default uv mode only).
   --sha256 HEX          Expected 64-hex SHA-256 of options-monitor-<tag>.tar.gz (requires --asset-dir).
   --offline             Zero-network installation using --asset-dir, local uv, local Python 3.12, and prebuilt wheels/ (default uv mode only).
   --install-cli         Create user-level om wrapper. Default.
   --no-install-cli      Do not create user-level CLI wrappers.
   --bin-dir PATH        Wrapper directory. Default: $HOME/.local/bin.
-  --force-cli-wrapper   Overwrite existing non-options-monitor wrapper files.
+  --force-cli-wrapper   Overwrite existing non-options-monitor or cross-prefix wrapper files.
   --with-server         Also install requirements/server.txt.
   --with-dev            Also install requirements/dev.txt (source mode only).
-  --with-position-advice Compatibility no-op (Position Advice is now built into OM; does not enable close_advice.enabled).
-  --with-feishu         Install the optional Feishu message package (source mode only; does not enable it).
-  --with-wechat         Install the optional WeChat message package (source mode only; does not enable it).
-  --with-broker-futu    Install the optional Futu broker package (source mode only; does not enable account access).
-  --with-broker-longbridge Install the pinned Longbridge SDK and broker package (source mode only).
+  --with-feishu         Also install the optional Feishu WebSocket SDK (requirements/feishu.txt; does not enable it).
+  --with-broker-longbridge Also install the pinned Longbridge SDK (requirements/longbridge.txt; does not enable account access).
   --force               Recreate an inactive target release directory if it exists.
   -h, --help            Show this help.
 EOF
@@ -164,21 +162,10 @@ run_bot_smoke() {
   if [ -e "$release_dir/om.runtime.json" ] || [ -e "$release_dir/runtime" ]; then
     PYTHON_BIN="$release_dir/runtime/python/bin/python3"
     [ -x "$PYTHON_BIN" ] || die "declared bundled Python is missing: $PYTHON_BIN"
-    (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -c 'import sys; from pathlib import Path; from src.application.runtime_bundle import load_manifest, current_platform, validate_runtime; load_manifest(Path.cwd(), expected_tag=sys.argv[1], expected_platform=current_platform(), verify_files=True); validate_runtime(Path.cwd())' "$TAG")
+    (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$PYTHON_BIN" -I -B -c 'import sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); from src.application.runtime_bundle import load_manifest, current_platform, validate_runtime; load_manifest(Path.cwd(), expected_tag=sys.argv[1], expected_platform=current_platform(), verify_files=True); validate_runtime(Path.cwd())' "$TAG")
   else
     [ -x "$release_dir/.venv/bin/python" ] || die "release virtualenv Python is missing: $release_dir/.venv/bin/python"
-    (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$release_dir/.venv/bin/python" -c 'import src.application.bot.host_store; import src.application.bot.runtime')
-    if [ "$SOURCE_INSTALL" -eq 1 ]; then
-      validate_feishu="$WITH_FEISHU"
-      validate_wechat="$WITH_WECHAT"
-      if [ "$WITH_DEV" -eq 1 ]; then
-        if [ -f "$release_dir/plugins/feishu-channel/pyproject.toml" ]; then validate_feishu=1; fi
-        if [ -f "$release_dir/plugins/wechat-channel/pyproject.toml" ]; then validate_wechat=1; fi
-      fi
-      if [ "$validate_feishu" -eq 1 ] || [ "$validate_wechat" -eq 1 ]; then
-        (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$release_dir/.venv/bin/python" -c 'import subprocess,sys; from pathlib import Path; from src.application.service_upgrade import _validate_message_runtime; _validate_message_runtime(target_dir=Path.cwd(), include_feishu=sys.argv[1]=="1", include_wechat=sys.argv[2]=="1", run_cmd=subprocess.run, operations=[])' "$validate_feishu" "$validate_wechat")
-      fi
-    fi
+    (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$release_dir/.venv/bin/python" -I -B -c 'import sys; from pathlib import Path; sys.path.insert(0, str(Path.cwd())); import src.application.bot.host_store; import src.application.bot.runtime')
   fi
 }
 
@@ -284,146 +271,231 @@ resolve_latest_release_tag() {
 
 install_optional_requirements() {
   release_dir="$1"
-  legacy_position_advice=0
-  if [ "$WITH_POSITION_ADVICE" -eq 1 ] && [ -f "$release_dir/plugins/position-advice/pyproject.toml" ]; then
-    legacy_position_advice=1
-  fi
-  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$legacy_position_advice" -ne 1 ] && [ "$WITH_FEISHU" -ne 1 ] && [ "$WITH_WECHAT" -ne 1 ] && [ "$WITH_BROKER_FUTU" -ne 1 ] && [ "$WITH_BROKER_LONGBRIDGE" -ne 1 ]; then
+  if [ "$WITH_SERVER" -ne 1 ] && [ "$WITH_DEV" -ne 1 ] && [ "$EFFECTIVE_WITH_FEISHU" -ne 1 ] && [ "$EFFECTIVE_WITH_LONGBRIDGE" -ne 1 ]; then
     return 0
   fi
   pip_bin="${release_dir}/.venv/bin/pip"
   [ -x "$pip_bin" ] || die "cannot install optional requirements; pip is missing: $pip_bin"
   (cd "$release_dir"
-  if [ "$WITH_BROKER_LONGBRIDGE" -eq 1 ]; then
+  if [ "$EFFECTIVE_WITH_LONGBRIDGE" -eq 1 ]; then
     "$pip_bin" install -r "$release_dir/requirements/longbridge.txt"
   fi
   if [ "$WITH_SERVER" -eq 1 ]; then
     "$pip_bin" install -r "$release_dir/requirements/server.txt" -c "$release_dir/constraints/server.txt"
   fi
+  if [ "$EFFECTIVE_WITH_FEISHU" -eq 1 ] && [ "$WITH_DEV" -ne 1 ]; then
+    "$pip_bin" install -r "$release_dir/requirements/feishu.txt" -c "$release_dir/constraints/server.txt"
+  fi
   if [ "$WITH_DEV" -eq 1 ]; then
     "$pip_bin" install -r "$release_dir/requirements/dev.txt" -c "$release_dir/constraints/dev.txt"
-  else
-    if [ "$legacy_position_advice" -eq 1 ]; then
-      "$pip_bin" install ./plugins/position-advice
-    fi
-    if [ "$WITH_FEISHU" -eq 1 ]; then
-      "$pip_bin" install ./plugins/feishu-channel
-    fi
-    if [ "$WITH_WECHAT" -eq 1 ]; then
-      "$pip_bin" install ./plugins/wechat-channel
-    fi
-    if [ "$WITH_BROKER_FUTU" -eq 1 ]; then
-      "$pip_bin" install ./plugins/broker-futu
-    fi
-    if [ "$WITH_BROKER_LONGBRIDGE" -eq 1 ]; then
-      "$pip_bin" install ./plugins/broker-longbridge
-    fi
   fi
   )
 }
 
-check_default_market_asset_dir_support() {
+guard_supported_target_release() {
   release_dir="$1"
-  [ "$OFFLINE_INSTALL" -eq 0 ] || return 0
-  [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/om-plugins.json" ] || return 0
-  [ -f "$release_dir/src/application/plugin_runtime.py" ] || return 0
-  if [ -f "$release_dir/om.runtime.json" ]; then
-    market_python="$release_dir/runtime/python/bin/python3"
-  else
-    market_python="$release_dir/.venv/bin/python"
-  fi
-  (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$market_python" -c '
-import importlib.metadata as m
-import inspect
-import sys
-from src.application import plugin_runtime as pr
-if "market-opend" not in pr.PLUGINS:
-    sys.exit(0)
-if hasattr(pr, "plugin_installed"):
-    already_installed = pr.plugin_installed("market-opend")
-else:
-    try:
-        m.distribution(pr.PLUGINS["market-opend"]["distribution"])
-        already_installed = True
-    except m.PackageNotFoundError:
-        already_installed = False
-if already_installed:
-    sys.exit(0)
-from src.application.plugin_distribution import install_plugin
-sig = inspect.signature(install_plugin)
-accepts_asset_dir = (
-    "asset_dir" in sig.parameters
-    or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+  "$PYTHON_BIN" -I -B - "$release_dir" "$TAG" <<'PYTARGET'
+import ast, sys
+from pathlib import Path
+
+release_dir = Path(sys.argv[1]).resolve()
+tag = sys.argv[2]
+runtime_path = release_dir / "src/application/plugin_runtime.py"
+guidance = (
+    f"To install a historical pre-v3 release ({tag}), use that release tag's own scripts/install.sh; "
+    f"to roll back an existing deployment, use om update rollback --to-version {tag.lstrip('v')}."
 )
-if not accepts_asset_dir:
+
+if not runtime_path.is_file() or runtime_path.is_symlink():
     raise SystemExit(
-        f"install.sh: release {sys.argv[1]} does not support local plugin assets (--asset-dir with om-plugins.json); "
-        "remove om-plugins.json from --asset-dir to let the release download market-opend online, "
-        "or provide a full --offline asset bundle"
+        f"install.sh: target release {tag} is missing a valid src/application/plugin_runtime.py (pre-v3 or corrupted); "
+        f"refusing before publication. {guidance}"
     )
-' "$TAG")
+
+try:
+    tree = ast.parse(runtime_path.read_text(encoding="utf-8"))
+    assigns = {}
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if isinstance(target, ast.Name) and target.id in {"PLUGIN_CATALOG", "PLUGINS"}:
+                    assigns[target.id] = node.value
+    if "PLUGIN_CATALOG" not in assigns:
+        raise ValueError("legacy v1 PLUGINS catalog is not supported by this installer")
+    raw = ast.literal_eval(assigns["PLUGIN_CATALOG"])
+    if not isinstance(raw, dict):
+        raise ValueError("PLUGIN_CATALOG must be a dict literal")
+    schema_version = raw.get("schema_version")
+    plugins = raw.get("plugins")
+    required_ids = {
+        "pm",
+        "position-advice",
+        "feishu",
+        "wechat",
+        "market-opend",
+        "broker-futu",
+        "broker-longbridge",
+    }
+    if type(schema_version) is not int or schema_version != 3:
+        raise ValueError(f"unsupported PLUGIN_CATALOG schema_version={schema_version!r} (requires 3)")
+    if not isinstance(plugins, dict):
+        raise ValueError("PLUGIN_CATALOG.plugins must be a dict")
+    missing = sorted(required_ids - set(plugins.keys()))
+    unexpected = sorted(set(plugins.keys()) - required_ids)
+    if missing or unexpected:
+        raise ValueError(
+            f"PLUGIN_CATALOG.plugins mismatch (missing={missing}; unexpected={unexpected})"
+        )
+    if not all(isinstance(k, str) and isinstance(v, dict) and v.get("delivery") == "builtin" for k, v in plugins.items()):
+        raise ValueError("PLUGIN_CATALOG schema 3 requires all capabilities to have delivery='builtin'")
+except Exception as exc:
+    raise SystemExit(
+        f"install.sh: target release {tag} is not a supported schema-3 all-builtin release ({exc}); "
+        f"refusing before publication. {guidance}"
+    )
+PYTARGET
 }
 
-install_default_market() {
+resolve_effective_optional_sdks() {
   release_dir="$1"
-  # Historical releases have no provider packages; their builtin contract stays intact.
-  [ -f "$release_dir/src/application/plugin_runtime.py" ] || return 0
-  if [ -f "$release_dir/om.runtime.json" ]; then
-    market_python="$release_dir/runtime/python/bin/python3"
+  release_python="$release_dir/.venv/bin/python"
+  if [ -e "$release_dir/om.runtime.json" ] || [ -e "$release_dir/runtime" ]; then
+    release_python="$release_dir/runtime/python/bin/python3"
+  fi
+  [ -x "$release_python" ] || die "cannot resolve optional SDK selection; release Python is missing: $release_python"
+  sdk_json="$("$release_python" -I -B - "$release_dir" "$PREFIX" "$INSTALL_CLI" <<'PYSDK'
+import json, sys
+from pathlib import Path
+
+release_dir = Path(sys.argv[1]).resolve()
+prefix = Path(sys.argv[2]).resolve()
+install_cli = sys.argv[3] == "1"
+current_path = prefix / "current"
+previous_dir = current_path.resolve() if current_path.is_dir() else None
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(release_dir))
+from src.application.optional_sdk_selection import (
+    OptionalSdkSelectionError,
+    resolve_install_effective_sdk_selection,
+)
+
+try:
+    result = resolve_install_effective_sdk_selection(
+        prefix=prefix,
+        effective_release_root=release_dir,
+        install_cli=install_cli,
+        previous_dir=previous_dir,
+    )
+except OptionalSdkSelectionError as exc:
+    sys.stderr.write(f"install.sh: optional SDK selection blocked: {exc}\n")
+    raise SystemExit(2)
+
+print(json.dumps({
+    "include_feishu": bool(result.get("include_feishu")),
+    "include_longbridge": bool(result.get("include_longbridge")),
+}))
+PYSDK
+)" || exit 1
+  cfg_feishu="$("$release_python" -I -B -c 'import json, sys; print("1" if json.loads(sys.argv[1])["include_feishu"] else "0")' "$sdk_json")"
+  cfg_longbridge="$("$release_python" -I -B -c 'import json, sys; print("1" if json.loads(sys.argv[1])["include_longbridge"] else "0")' "$sdk_json")"
+  if [ "$WITH_FEISHU" -eq 1 ] || [ "$cfg_feishu" -eq 1 ]; then
+    EFFECTIVE_WITH_FEISHU=1
   else
-    market_python="$release_dir/.venv/bin/python"
+    EFFECTIVE_WITH_FEISHU=0
   fi
-  market_asset_dir=""
-  if [ -n "$ASSET_DIR" ] && [ -f "$ASSET_DIR/om-plugins.json" ]; then
-    market_asset_dir="$ASSET_DIR"
+  if [ "$WITH_BROKER_LONGBRIDGE" -eq 1 ] || [ "$cfg_longbridge" -eq 1 ]; then
+    EFFECTIVE_WITH_LONGBRIDGE=1
+  else
+    EFFECTIVE_WITH_LONGBRIDGE=0
   fi
-  (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$market_python" -c '
-import importlib.metadata as m
-import inspect
+}
+
+validate_installed_release() {
+  release_dir="$1"
+  is_active_fast_path="${2:-0}"
+  if [ -e "$release_dir/om.runtime.json" ] || [ -e "$release_dir/runtime" ]; then
+    release_python="$release_dir/runtime/python/bin/python3"
+  else
+    release_python="$release_dir/.venv/bin/python"
+  fi
+  [ -x "$release_python" ] || die "cannot validate release; Python is missing: $release_python"
+  (cd "$release_dir" && PYTHONDONTWRITEBYTECODE=1 "$release_python" -I -B - "$release_dir" "$EFFECTIVE_WITH_FEISHU" "$EFFECTIVE_WITH_LONGBRIDGE" "$is_active_fast_path" <<'PYVAL'
 from pathlib import Path
 import sys
-from src.application import plugin_runtime as pr
-if "market-opend" not in pr.PLUGINS:
-    sys.exit(0)
-from src.application.plugin_distribution import install_plugin
-offline_mode = sys.argv[4] == "1"
-asset_dir = Path(sys.argv[3]) if sys.argv[3] else None
-if hasattr(pr, "plugin_installed"):
-    already_installed = pr.plugin_installed("market-opend")
-else:
+
+sys.dont_write_bytecode = True
+root = Path(sys.argv[1]).resolve()
+need_feishu = sys.argv[2] == "1"
+need_longbridge = sys.argv[3] == "1"
+active_fast_path = sys.argv[4] == "1"
+sys.path.insert(0, str(root))
+
+from src.application.plugin_runtime import (
+    PLUGINS,
+    builtin_plugin_available,
+    detect_retired_plugin_distributions,
+    validate_feishu_sdk,
+    validate_longbridge_sdk,
+    validate_plugin_import,
+)
+
+retired = detect_retired_plugin_distributions()
+if retired:
+    names = ", ".join(f"{r['distribution']}=={r['version']}" for r in retired)
+    raise SystemExit(
+        f"install.sh: retired_plugin_distribution_residual in {root}: {names}; "
+        "uninstall legacy om-*-plugin packages or install into a clean release directory"
+    )
+
+required_ids = {
+    "pm",
+    "position-advice",
+    "feishu",
+    "wechat",
+    "market-opend",
+    "broker-futu",
+    "broker-longbridge",
+}
+if set(PLUGINS.keys()) != required_ids:
+    raise SystemExit(
+        f"install.sh: incomplete schema-3 built-in catalog in {root}: "
+        f"expected={sorted(required_ids)} observed={sorted(PLUGINS.keys())}"
+    )
+
+for plugin_id in sorted(required_ids):
+    if not builtin_plugin_available(plugin_id, repo_root=root):
+        raise SystemExit(f"install.sh: built-in capability unavailable in {root}: {plugin_id}")
+    validate_plugin_import(plugin_id, require_optional_sdk=False)
+
+if need_feishu:
     try:
-        m.distribution(pr.PLUGINS["market-opend"]["distribution"])
-        already_installed = True
-    except m.PackageNotFoundError:
-        already_installed = False
-if not already_installed:
-    if offline_mode:
-        raise SystemExit("install.sh: offline installation requires market-opend to be staged before publication")
-    install_kwargs = {
-        "repo_root": Path.cwd(),
-        "confirm": True,
-        "python_executable": Path(sys.executable),
-    }
-    if asset_dir is not None:
-        sig = inspect.signature(install_plugin)
-        accepts_asset_dir = (
-            "asset_dir" in sig.parameters
-            or any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
+        validate_feishu_sdk()
+    except Exception as exc:
+        extra = (
+            " Active .venv was not modified; install with `pip install -r requirements/feishu.txt -c constraints/server.txt` "
+            "or upgrade to a new release directory."
+            if active_fast_path
+            else ""
         )
-        if not accepts_asset_dir:
-            raise SystemExit(
-                f"install.sh: release {sys.argv[5]} does not support local plugin assets (--asset-dir with om-plugins.json); "
-                "remove om-plugins.json from --asset-dir to let the release download market-opend online, "
-                "or provide a full --offline asset bundle"
-            )
-        install_kwargs["asset_dir"] = asset_dir
-    install_plugin("market-opend", **install_kwargs)
-pr.require_plugin("market-opend")
-pr.validate_plugin_import("market-opend")
-for selected, plugin in ((sys.argv[1], "broker-futu"), (sys.argv[2], "broker-longbridge")):
-    if selected == "1":
-        pr.validate_plugin_import(plugin)
-' "$WITH_BROKER_FUTU" "$WITH_BROKER_LONGBRIDGE" "$market_asset_dir" "$OFFLINE_INSTALL" "$TAG")
+        raise SystemExit(
+            f"install.sh: required Feishu WebSocket SDK (lark-oapi) is unavailable ({exc}).{extra}"
+        )
+
+if need_longbridge:
+    try:
+        validate_longbridge_sdk(repo_root=root)
+    except Exception as exc:
+        extra = (
+            " Active .venv was not modified; install with `pip install -r requirements/longbridge.txt` "
+            "or upgrade to a new release directory."
+            if active_fast_path
+            else ""
+        )
+        raise SystemExit(
+            f"install.sh: required Longbridge SDK is unavailable or incompatible ({exc}).{extra}"
+        )
+PYVAL
+  )
 }
 
 
@@ -464,7 +536,7 @@ PYGUARD
 guard_cross_boundary_upgrade() {
   staged_target="$1"
   [ -L "$CURRENT_LINK" ] || return 0
-  "$PYTHON_BIN" - "$CURRENT_LINK" "$staged_target" "${TAG#v}" <<'PYCROSS'
+  "$PYTHON_BIN" -I -B - "$CURRENT_LINK" "$staged_target" "${TAG#v}" <<'PYCROSS'
 import ast, hashlib, shlex, sys
 from pathlib import Path
 
@@ -498,7 +570,7 @@ try:
     t_ver, t_cat = _parse_catalog(target_runtime)
 except Exception:
     raise SystemExit(0)
-if t_ver != 2 or not isinstance(t_cat, dict) or (t_cat.get("position-advice") or {}).get("delivery") != "builtin":
+if t_ver != 3 or not isinstance(t_cat, dict):
     raise SystemExit(0)
 
 # Guard legacy group-query-bot plugin residue on the active release before switch.
@@ -514,10 +586,10 @@ for legacy_gq in (
         )
 
 cur_runtime = current_dir / "src/application/plugin_runtime.py"
-is_pre_builtin = False
-if (current_dir / "plugins/position-advice/pyproject.toml").is_file():
-    is_pre_builtin = True
-elif cur_runtime.is_file():
+if not current_dir.is_dir():
+    raise SystemExit(0)
+is_pre_v3 = False
+if cur_runtime.is_file():
     try:
         c_ver, c_cat = _parse_catalog(cur_runtime)
     except Exception:
@@ -525,28 +597,24 @@ elif cur_runtime.is_file():
             f"install.sh: cannot determine plugin catalog of existing release {current_dir}; "
             "preserving current release; use om update apply for cross-boundary migration"
         )
-    if not isinstance(c_cat, dict):
-        is_pre_builtin = True
-    else:
-        pa = c_cat.get("position-advice")
-        if isinstance(pa, dict) and pa.get("delivery") != "builtin":
-            is_pre_builtin = True
-elif (current_dir / "domain/domain/close_advice.py").is_file():
-    is_pre_builtin = True
+    if type(c_ver) is not int or c_ver < 3 or not isinstance(c_cat, dict):
+        is_pre_v3 = True
+else:
+    is_pre_v3 = True
 
-if is_pre_builtin:
+if is_pre_v3:
     raise SystemExit(
-        "install.sh: cross-boundary upgrade from pre-builtin position-advice release cannot switch current directly; "
+        "install.sh: cross-boundary upgrade from pre-v3 external-plugin release cannot switch current directly; "
         f"preserving {current_link} -> {current_dir} and existing wrappers/configs. "
-        "Because existing `om` still points to the old release and `./om` resolves `src` from cwd, "
+        "Because existing CLI wrappers still point to the old release and `./om` resolves `src` from cwd, "
         "first `cd` into the verified NEW release directory, then run `./om update apply` with absolute paths "
         "(requires source/Git upgrade cache prerequisites): "
         f"cd <abs-new-release-dir> && ./om update apply --repo-root {shlex.quote(str(current_link))} --runtime-root <abs-runtime-root> "
-        f"--target-version {target_version} (preview first without switching current or business configs, then --confirm). "
+        f"--target-version {shlex.quote(target_version)} (preview first without switching current or business configs, then --confirm). "
         "For pure uv personal installs without Git upgrade cache, install into a separate --prefix <abs-new-prefix> "
         "WITH --no-install-cli (so $HOME/.local/bin/om is not replaced), then run "
-        "`cd <abs-new-prefix>/current && OM_RUNTIME_ROOT=<abs-isolated-runtime-root> ./om` "
-        "(never invoke from the old directory or share the old runtime root until close_advice.enabled is reviewed)."
+        "`cd <abs-new-prefix>/current && export OM_RUNTIME_ROOT=<abs-isolated-runtime-root> && ./om` "
+        "(never invoke from the old directory or share the old runtime root until configuration and optional SDKs are reviewed)."
     )
 PYCROSS
 }
@@ -696,8 +764,16 @@ check_cli_wrapper_path() {
     if [ -d "$wrapper_path" ]; then
       die "cannot install CLI wrapper; path is a directory: $wrapper_path"
     fi
-    if [ "$FORCE_CLI_WRAPPER" -ne 1 ] && ! grep -F "options-monitor managed wrapper" "$wrapper_path" >/dev/null 2>&1; then
-      die "refusing to overwrite existing non-options-monitor command: $wrapper_path (pass --force-cli-wrapper)"
+    if [ "$FORCE_CLI_WRAPPER" -ne 1 ]; then
+      if ! grep -F "options-monitor managed wrapper" "$wrapper_path" >/dev/null 2>&1; then
+        die "refusing to overwrite existing non-options-monitor command: $wrapper_path (pass --force-cli-wrapper)"
+      fi
+      if [ "$name" = "om" ]; then
+        existing_prefix="$(sed -n 's/^# target-prefix: //p' "$wrapper_path" | head -n 1)"
+        if [ -n "$existing_prefix" ] && [ "$existing_prefix" != "$PREFIX" ]; then
+          die "existing managed CLI wrapper $wrapper_path belongs to a different --prefix ($existing_prefix != $PREFIX); pass explicit OM_RUNTIME_ROOT, use --no-install-cli for parallel installation, or pass --force-cli-wrapper to take over the wrapper"
+        fi
+      fi
     fi
   fi
 }
@@ -759,10 +835,6 @@ run_uv() {
 
 preflight_uv_tools() {
   [ "$WITH_DEV" -eq 0 ] || die "--with-dev requires explicit --source mode"
-  [ "$WITH_FEISHU" -eq 0 ] || die "--with-feishu requires explicit --source mode"
-  [ "$WITH_WECHAT" -eq 0 ] || die "--with-wechat requires explicit --source mode"
-  [ "$WITH_BROKER_FUTU" -eq 0 ] || die "--with-broker-futu requires explicit --source mode"
-  [ "$WITH_BROKER_LONGBRIDGE" -eq 0 ] || die "--with-broker-longbridge requires explicit --source mode"
   if [ -n "$EXPECTED_ARCHIVE_SHA256" ] && [ -z "$ASSET_DIR" ]; then
     die "--sha256 requires --asset-dir"
   fi
@@ -1117,6 +1189,10 @@ PYEXTRACT
   (cd "$tmp_dir" && find . -path ./.venv -prune -o \
     \( -name AGENTS.md -o -name CLAUDE.md -o -name .agents \) -prune -exec rm -rf {} +)
 
+  guard_supported_target_release "$tmp_dir"
+  guard_managed_instance
+  guard_cross_boundary_upgrade "$tmp_dir"
+
   pip_args=(pip install --python "$tmp_dir/.venv/bin/python")
   if [ "$OFFLINE_INSTALL" -eq 1 ]; then
     wheelhouse_dir="$ASSET_DIR"
@@ -1134,79 +1210,14 @@ PYEXTRACT
     (cd "$tmp_dir" && run_uv "${pip_args[@]}" -r requirements/server.txt -c constraints/server.txt)
   fi
 
-  if [ "$OFFLINE_INSTALL" -eq 1 ] && [ -f "$tmp_dir/src/application/plugin_runtime.py" ]; then
-    offline_wheel_dir="$tmp_dir/.offline-market-wheel"
-    offline_wheel_path="$("$PYTHON_BIN" - "$tmp_dir" "$offline_wheel_dir" <<'PYMARKET'
-import base64, hashlib, sys, tomllib
-from pathlib import Path
-from zipfile import ZIP_DEFLATED, ZipFile
-
-root = Path(sys.argv[1])
-out_dir = Path(sys.argv[2])
-sys.path.insert(0, str(root))
-from src.application.plugin_runtime import PLUGINS
-
-if "market-opend" not in PLUGINS:
-    print("")
-    raise SystemExit(0)
-
-plugin_root = root / "plugins" / "market-opend"
-pyproject_path = plugin_root / "pyproject.toml"
-pkg_root = plugin_root / "src" / "om_market_opend"
-if not pyproject_path.is_file() or pyproject_path.is_symlink() or not (pkg_root / "__init__.py").is_file():
-    raise SystemExit("install.sh: offline installation requires plugins/market-opend in the verified release archive")
-
-project = tomllib.loads(pyproject_path.read_text(encoding="utf-8")).get("project") or {}
-dist_name = project.get("name")
-version = project.get("version")
-requires_python = project.get("requires-python", ">=3.12")
-deps = project.get("dependencies", [])
-if dist_name != "om-market-opend-plugin" or not isinstance(version, str) or not version or deps:
-    raise SystemExit("install.sh: offline market-opend plugin metadata does not match pure-Python contract")
-
-norm_dist = dist_name.replace("-", "_")
-dist_info = f"{norm_dist}-{version}.dist-info"
-out_dir.mkdir(parents=True, exist_ok=True)
-wheel_path = out_dir / f"{norm_dist}-{version}-py3-none-any.whl"
-records = []
-
-def _write_member(zf: ZipFile, arcname: str, data: bytes) -> None:
-    zf.writestr(arcname, data)
-    digest = base64.urlsafe_b64encode(hashlib.sha256(data).digest()).rstrip(b"=").decode("ascii")
-    records.append(f"{arcname},sha256={digest},{len(data)}")
-
-with ZipFile(wheel_path, "w", compression=ZIP_DEFLATED) as zf:
-    for path in sorted(pkg_root.rglob("*")):
-        if path.is_symlink():
-            raise SystemExit(f"install.sh: symlink forbidden in offline market-opend source: {path}")
-        if path.is_file() and path.suffix == ".py" and "__pycache__" not in path.parts:
-            rel = path.relative_to(pkg_root.parent).as_posix()
-            _write_member(zf, rel, path.read_bytes())
-    metadata = (
-        "Metadata-Version: 2.1\n"
-        f"Name: {dist_name}\n"
-        f"Version: {version}\n"
-        f"Requires-Python: {requires_python}\n"
-    ).encode("utf-8")
-    wheel_meta = (
-        "Wheel-Version: 1.0\n"
-        "Generator: om-install-offline\n"
-        "Root-Is-Purelib: true\n"
-        "Tag: py3-none-any\n"
-    ).encode("utf-8")
-    _write_member(zf, f"{dist_info}/METADATA", metadata)
-    _write_member(zf, f"{dist_info}/WHEEL", wheel_meta)
-    _write_member(zf, f"{dist_info}/top_level.txt", b"om_market_opend\n")
-    records.append(f"{dist_info}/RECORD,,")
-    zf.writestr(f"{dist_info}/RECORD", ("\n".join(records) + "\n").encode("utf-8"))
-
-print(str(wheel_path))
-PYMARKET
-)" || exit 1
-    if [ -n "$offline_wheel_path" ]; then
-      run_uv pip install --python "$tmp_dir/.venv/bin/python" --offline --no-index --no-deps "$offline_wheel_path"
-      rm -rf "$offline_wheel_dir"
-    fi
+  resolve_effective_optional_sdks "$tmp_dir"
+  if [ "$EFFECTIVE_WITH_FEISHU" -eq 1 ]; then
+    printf '[install] installing optional Feishu WebSocket SDK with uv\n'
+    (cd "$tmp_dir" && run_uv "${pip_args[@]}" -r requirements/feishu.txt -c constraints/server.txt)
+  fi
+  if [ "$EFFECTIVE_WITH_LONGBRIDGE" -eq 1 ]; then
+    printf '[install] installing optional Longbridge SDK with uv\n'
+    (cd "$tmp_dir" && run_uv "${pip_args[@]}" -r requirements/longbridge.txt)
   fi
 
   "$PYTHON_BIN" - "$tmp_dir/om.install.json" "$TAG" "$installed_python_version" "$archive_name" "$expected_sha" <<'PYPROVENANCE'
@@ -1302,20 +1313,8 @@ while [ "$#" -gt 0 ]; do
       WITH_SERVER=1
       shift
       ;;
-    --with-position-advice)
-      WITH_POSITION_ADVICE=1
-      shift
-      ;;
     --with-feishu)
       WITH_FEISHU=1
-      shift
-      ;;
-    --with-wechat)
-      WITH_WECHAT=1
-      shift
-      ;;
-    --with-broker-futu)
-      WITH_BROKER_FUTU=1
       shift
       ;;
     --with-broker-longbridge)
@@ -1428,8 +1427,16 @@ if [ "$ALREADY_INSTALLED" -eq 1 ]; then
   installed_version="$(sed -n '1p' "$TARGET_DIR/VERSION" 2>/dev/null || true)"
   [ "$installed_version" = "${TAG#v}" ] \
     || die "active release VERSION mismatch; expected=${TAG#v}; observed=${installed_version:-missing}"
+  if [ -e "$TARGET_DIR/om.runtime.json" ] || [ -e "$TARGET_DIR/runtime" ]; then
+    PYTHON_BIN="$TARGET_DIR/runtime/python/bin/python3"
+  else
+    PYTHON_BIN="$TARGET_DIR/.venv/bin/python"
+  fi
+  [ -x "$PYTHON_BIN" ] || die "active release Python is missing: $PYTHON_BIN"
+  guard_supported_target_release "$TARGET_DIR"
   run_bot_smoke "$TARGET_DIR"
-  install_default_market "$TARGET_DIR"
+  resolve_effective_optional_sdks "$TARGET_DIR"
+  validate_installed_release "$TARGET_DIR" 1
 else
   initial_current_existed=0
   initial_current_target=""
@@ -1469,19 +1476,21 @@ else
     # Clone does not honor export-ignore; also protect installs of older tags.
     find "$tmp_dir" -name .git -prune -o \
       \( -name AGENTS.md -o -name CLAUDE.md -o -name .agents \) -prune -exec rm -rf {} +
+    guard_supported_target_release "$tmp_dir"
+    guard_managed_instance
+    guard_cross_boundary_upgrade "$tmp_dir"
     printf '[install] creating virtualenv\n'
     "$PYTHON_BIN" -m venv "$tmp_dir/.venv"
     "$tmp_dir/.venv/bin/pip" install -U pip
     "$tmp_dir/.venv/bin/pip" install -r "$tmp_dir/requirements.txt" -c "$tmp_dir/constraints.txt"
+    resolve_effective_optional_sdks "$tmp_dir"
     install_optional_requirements "$tmp_dir"
   else
     stage_uv_release
   fi
 
   run_bot_smoke "$tmp_dir"
-  guard_managed_instance
-  guard_cross_boundary_upgrade "$tmp_dir"
-  check_default_market_asset_dir_support "$tmp_dir"
+  validate_installed_release "$tmp_dir" 0
 
   if [ "$INSTALL_CLI" -eq 1 ]; then
     stage_cli_wrapper "om" "${CURRENT_LINK}/om" "$tmp_dir/om" "$staged_om_wrapper"
@@ -1505,7 +1514,7 @@ else
   if [ "$SOURCE_INSTALL" -eq 0 ]; then
     PYTHON_BIN="$TARGET_DIR/.venv/bin/python"
   fi
-  install_default_market "$TARGET_DIR"
+  validate_installed_release "$TARGET_DIR" 0
 
   if [ "$INSTALL_CLI" -eq 1 ]; then
     if ! mv -f "$staged_om_wrapper" "${BIN_DIR}/om"; then

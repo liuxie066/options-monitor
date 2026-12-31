@@ -2480,6 +2480,56 @@
       "module": "src/application/wheel/candidate_snapshot.py",
       "name": "WHEEL_CANDIDATE_SNAPSHOT_SCHEMA_V1",
       "reason": "Retired legacy wheel_candidate_snapshot.v1 schema constant and validation branches after Aliyun production verified 0 v1/v2 snapshots."
+    },
+    {
+      "module": "scripts/build_plugin_wheels.py",
+      "name": "*",
+      "reason": "Retired external official plugin wheel builder script after consolidating all seven official capabilities into OM core built-ins (PLUGIN_CATALOG schema 3)."
+    },
+    {
+      "module": "scripts/code_entropy_review.py",
+      "name": "coverage_plugin_mappings",
+      "reason": "Retired plugins/*/src site-packages coverage path remapping after consolidating all six external plugin packages into src/application/plugins/."
+    },
+    {
+      "module": "src/application/plugin_distribution.py",
+      "name": "*",
+      "reason": "Retired external managed plugin download/install/uninstall module after consolidating all seven official capabilities into OM core built-ins; read-only list_plugins moved to src/application/plugin_runtime.py."
+    },
+    {
+      "module": "src/application/plugin_release.py",
+      "name": "*",
+      "reason": "Retired external plugin wheel release catalog and validation module after converging Release core publication assets to source archive, om-schema.json, and VERSION."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "is_listed_source_bytecode",
+      "reason": "Moved bytecode helper to its sole remaining caller in src/application/runtime_bundle.py after retiring external plugin file inventory validation."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "plugin_store",
+      "reason": "Retired external managed plugin store path helper after consolidating all seven official capabilities into OM core built-ins; legacy .om-plugins cleanup is owned internally by service_upgrade and service_cleanup."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "read_managed_plugin",
+      "reason": "Retired external managed plugin receipt reader from v3 runtime after consolidating all seven official capabilities into OM core built-ins; historical pre-v3 probing delegates to the historical release's own interpreter."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "read_source_plugin",
+      "reason": "Retired external release-source plugin receipt reader from v3 runtime after consolidating all seven official capabilities into OM core built-ins; historical pre-v3 probing delegates to the historical release's own interpreter."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "register_plugin_finder",
+      "reason": "Retired custom sys.meta_path finder and legacy om_* alias redirection after migrating all six external capabilities into src/application/plugins/ and routing consumers through require_plugin."
+    },
+    {
+      "module": "src/application/plugin_runtime.py",
+      "name": "source_plugin_store",
+      "reason": "Retired external .om-source-plugins store path helper from v3 runtime after consolidating all seven official capabilities into OM core built-ins."
     }
   ]
 }
