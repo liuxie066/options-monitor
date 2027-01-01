@@ -17,9 +17,19 @@ from typing import Any, Callable
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.file_locks import register_held_transition_guard, single_instance_lock
 from src.application.service_deploy import GROUP_QUERY_REVIEW, has_group_query_deployment
-from src.application.version_check import compare_versions
+from src.application.version_check import VERSION_RE, compare_versions
 
 _RESOLVED_MANIFEST_STATES = frozenset({"prepared", "completed", "restored"})
+
+
+def _normalize_legacy_manifest_version(raw: str, *, allow_strip: bool = False) -> str | None:
+    text = raw.strip() if allow_strip else raw
+    if not text or text != text.strip():
+        return None
+    normalized = text[1:] if text.startswith("v") else text
+    if not VERSION_RE.fullmatch(normalized):
+        return None
+    return normalized
 
 
 def _is_settled_legacy_v46127_committed_manifest(
@@ -31,15 +41,17 @@ def _is_settled_legacy_v46127_committed_manifest(
 ) -> bool:
     """Distinguish authentic pre-Plan-B settled 'committed' manifests from interrupted transitions.
 
-    Pre-Plan-B releases (including v4.6.127) wrote:
+    Pre-Plan-B releases (including v4.6.127 and earlier) wrote:
       {"schema_version": 1, "state": "committed", "artifacts": [...], "committed": [...]}
     without 'operation', 'previous_version', or 'target_version'.
     Only treat such a manifest as settled when:
-      1. committed has no duplicate live_paths and covers artifacts 1:1 (if artifacts is present),
-      2. every committed live_path exists on disk, and
-      3. staging dir "<from>-to-<to>" target <to> is corroborated by active_release_dir
-         (or by a confirmed successful upgraded status targeting <to> when active_release_dir is absent).
-         Never accept A->A already_current or <from>-only matches as corroboration.
+      1. committed has no duplicate live_paths and covers artifacts 1:1 (artifacts must be present),
+      2. every committed live_path exists on disk as a regular non-symlink file, and
+      3. staging dir "<from>-to-<to>" has distinct valid versions corroborated against the active
+         reference version: either <to> == reference_ver (current active release) or both
+         <from> < reference_ver and <to> < reference_ver (strictly superseded legacy transition).
+         Never accept A->A already_current, interrupted forward (<to> > ref), or interrupted
+         rollback (<from> >= ref with <to> != ref).
     """
     if str(raw.get("state") or "").strip().lower() != "committed":
         return False
@@ -76,44 +88,54 @@ def _is_settled_legacy_v46127_committed_manifest(
         art_raw = str(item.get("live_path") or "").strip()
         if not art_raw:
             return False
+        art_path = Path(art_raw).expanduser()
+        if art_path.is_symlink() or not art_path.is_file():
+            return False
         try:
-            artifact_paths.append(Path(art_raw).expanduser().resolve())
+            artifact_paths.append(art_path.resolve())
         except OSError:
             return False
     if len(artifact_paths) != len(set(artifact_paths)):
         return False
     if set(committed_paths) != set(artifact_paths):
         return False
-    # Corroborate strictly against the staging dir target "<to>" (never "<from>" or A->A).
+    # Corroborate strictly against valid "<from>-to-<to>" versions (never A->A or malformed names).
     stage_name = manifest_path.parent.name
-    if "-to-" not in stage_name:
+    stage_parts = stage_name.split("-to-")
+    if len(stage_parts) != 2:
         return False
-    from_ver, to_ver = stage_name.split("-to-", 1)
-    if not from_ver or not to_ver or from_ver == to_ver:
+    from_ver = _normalize_legacy_manifest_version(stage_parts[0], allow_strip=False)
+    to_ver = _normalize_legacy_manifest_version(stage_parts[1], allow_strip=False)
+    if from_ver is None or to_ver is None or from_ver == to_ver:
         return False
     if isinstance(upgrade_status, dict):
         st = str(upgrade_status.get("status") or "").strip()
         if st in {"runtime_preparing", "runtime_prepared", "switching", "committing", "committed_pending_verify"}:
             return False
+    reference_ver: str | None = None
     if active_release_dir is not None:
         try:
             resolved_active = active_release_dir.resolve()
-            active_name = resolved_active.name
+            active_name_raw = resolved_active.name
         except OSError:
             resolved_active = active_release_dir
-            active_name = active_release_dir.name
-        if active_name != to_ver:
+            active_name_raw = active_release_dir.name
+        active_name = _normalize_legacy_manifest_version(active_name_raw, allow_strip=False)
+        if active_name is None:
             return False
         version_file = resolved_active / "VERSION"
         if version_file.is_file():
             try:
-                active_ver = version_file.read_text(encoding="utf-8").strip().lstrip("v")
+                version_raw = version_file.read_text(encoding="utf-8")
             except OSError:
                 return False
-            if active_ver != to_ver.lstrip("v"):
+            version_text = _normalize_legacy_manifest_version(version_raw, allow_strip=True)
+            if version_text is None or active_name != version_text:
                 return False
-        return True
-    if isinstance(upgrade_status, dict):
+            reference_ver = version_text
+        else:
+            reference_ver = active_name
+    elif isinstance(upgrade_status, dict):
         st = str(upgrade_status.get("status") or "").strip()
         if (
             st == "upgraded"
@@ -122,11 +144,33 @@ def _is_settled_legacy_v46127_committed_manifest(
             and upgrade_status.get("changed") is not False
             and upgrade_status.get("symlink_switched") is not False
         ):
-            rec_target = str(upgrade_status.get("target_version") or "").strip().lstrip("v")
-            rec_prev = str(upgrade_status.get("current_version") or "").strip().lstrip("v")
-            if rec_target == to_ver.lstrip("v") and rec_prev != rec_target:
-                return True
-    return False
+            rec_target = _normalize_legacy_manifest_version(
+                str(upgrade_status.get("target_version") or ""),
+                allow_strip=True,
+            )
+            rec_prev_raw = str(upgrade_status.get("current_version") or "").strip()
+            rec_prev = rec_prev_raw[1:] if rec_prev_raw.startswith("v") else rec_prev_raw
+            if rec_target is not None and rec_prev != rec_target:
+                rec_prev_norm = _normalize_legacy_manifest_version(rec_prev_raw, allow_strip=True)
+                if rec_prev_norm is not None:
+                    try:
+                        if compare_versions(rec_prev_norm, rec_target) == 0:
+                            return False
+                    except ValueError:
+                        return False
+                reference_ver = rec_target
+    if reference_ver is None:
+        return False
+    try:
+        if compare_versions(from_ver, to_ver) == 0:
+            return False
+        to_cmp = compare_versions(to_ver, reference_ver)
+        if to_cmp == 0:
+            return True
+        from_cmp = compare_versions(from_ver, reference_ver)
+        return from_cmp < 0 and to_cmp < 0
+    except ValueError:
+        return False
 
 
 def find_pending_upgrade_manifests(
