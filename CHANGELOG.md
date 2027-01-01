@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+## 4.6.130 - 2027-01-01
+
 ### Bug Fixes
-- 修复 Linux 真实 `systemd` 下 `service drift` 预取属性缺 `LoadState` 且未绕过读取缓存，导致已退役自动升级单元被持续误报仍在加载的问题。
+- 修复 Linux 真实 `systemd` 下 `service drift` 预取属性缺 `LoadState` 且未绕过读取缓存，导致已退役自动升级单元被持续误报仍在加载的问题（#1684）。
 
 ## 4.6.129 - 2027-01-01
 
