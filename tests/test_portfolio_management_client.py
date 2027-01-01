@@ -6,9 +6,9 @@ import urllib.error
 
 import pytest
 
-from src.infrastructure.portfolio_management_client import (
+from src.adapters.pm import PortfolioManagementClient
+from src.application.portfolio_management_contract import (
     API_VERSION,
-    PortfolioManagementClient,
     PortfolioManagementConfigError,
     PortfolioManagementHTTPError,
     PortfolioManagementProtocolError,
@@ -379,7 +379,7 @@ def _read_retained(client, endpoint):
 @pytest.mark.parametrize("endpoint", ["cash_flows", "valuation"])
 @pytest.mark.parametrize("failure", [TimeoutError("timeout"), urllib.error.URLError("offline")])
 def test_retained_reads_map_transport_failure_without_retry(endpoint, failure):
-    from src.infrastructure.portfolio_management_client import PortfolioManagementTransportError
+    from src.application.portfolio_management_contract import PortfolioManagementTransportError
     calls = []
     def fail(*args, **kwargs):
         calls.append(1)

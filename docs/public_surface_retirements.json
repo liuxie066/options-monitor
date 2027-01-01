@@ -2725,6 +2725,91 @@
       "module": "src/infrastructure/external_services.py",
       "name": "trading_day_via_futu",
       "reason": "WU-3 retired zero-caller legacy Futu trading-day probe from generic external_services infrastructure."
+    },
+    {
+      "module": "src/application/plugins/__init__.py",
+      "name": "*",
+      "reason": "WU-4 removed src/application/plugins root package completely with zero compatibility shells after consolidating feishu, wechat, and pm into src/adapters/."
+    },
+    {
+      "module": "src/application/plugins/feishu/__init__.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in feishu capability package to src/adapters/feishu/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/feishu/bot.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in feishu REST transport adapter to src/adapters/feishu/bot.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/feishu/ws_client.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in feishu WebSocket transport adapter to src/adapters/feishu/ws_client.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/wechat/__init__.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in wechat capability package to src/adapters/wechat/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/wechat/ilink_client.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in wechat iLink transport adapter to src/adapters/wechat/ilink_client.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/pm/__init__.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in pm capability package to src/adapters/pm/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/pm/client.py",
+      "name": "*",
+      "reason": "WU-4 moved built-in pm HTTP client adapter to src/adapters/pm/client.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/portfolio_management_client.py",
+      "name": "*",
+      "reason": "WU-4 retired the legacy PM infrastructure compatibility re-export shell; contracts belong to src/application/portfolio_management_contract.py and lazy client construction belongs to src/application/portfolio_management.py::resolve_portfolio_management_client."
+    },
+    {
+      "module": "src/infrastructure/feishu_ws_client.py",
+      "name": "*",
+      "reason": "WU-4 consolidated Feishu WebSocket event normalization and lark_oapi availability probe into src/adapters/feishu/ws_client.py and moved lazy channel forwarders to src/application/channels/feishu_transport.py."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "add_message_reaction",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "patch_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "reply_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "reply_text_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "send_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "send_post_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
+    },
+    {
+      "module": "src/infrastructure/feishu_bot.py",
+      "name": "send_text_message",
+      "reason": "WU-4 moved Feishu REST lazy transport forwarders from src/infrastructure/feishu_bot.py to src/application/channels/feishu_transport.py to eliminate infrastructure-to-application reverse edges; feishu_bot.py retains pure payload/budget helpers."
     }
   ]
 }

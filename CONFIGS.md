@@ -233,7 +233,7 @@ SDK 的 endpoint、模拟环境及日志路径 override 不受支持；有效环
 `healthcheck` 验证长桥当前凭据绑定，资产 API 的实际可用性仍标为未验证（skipped），
 不因离线绑定有效就报告真实账户已就绪。
 
-PM 能力已内置于 OM（`src/application/plugins/pm`），内置与启用分开：默认关闭，关闭时 OM
+PM 能力已内置于 OM（`src/adapters/pm`），内置与启用分开：默认关闭，关闭时 OM
 不加载 PM 模块；配置 `portfolio_management.enabled: true` 才启用。若内置模块异常不可用，
 PM 请求返回 `PORTFOLIO_MANAGEMENT_UNAVAILABLE`，不伪造空资产；其余能力不受影响。
 

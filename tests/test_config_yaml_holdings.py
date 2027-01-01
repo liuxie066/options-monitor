@@ -12,7 +12,8 @@ from src.application.config_defaults import DEFAULT_CONFIG
 from src.application.config_validator import validate_config
 from src.application.config_yaml import resolve_yaml_runtime_config
 from src.application.config_yaml_holdings import set_yaml_holdings_inclusion
-from src.infrastructure.portfolio_management_client import API_VERSION, PortfolioManagementClient
+from src.adapters.pm import PortfolioManagementClient
+from src.application.portfolio_management_contract import API_VERSION
 import src.application.config_yaml_holdings as inclusion
 
 

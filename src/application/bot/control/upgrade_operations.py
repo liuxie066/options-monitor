@@ -27,7 +27,7 @@ from src.application.service_upgrade import _load_service_profile as _read_upgra
 from src.application.service_upgrade import compare_versions, default_releases_root, default_upgrade_cache_root, service_upgrade, service_upgrade_check
 from src.application.settings import build_effective_env
 from src.application.secret_resolver import resolve_feishu_bot_config
-from src.infrastructure.feishu_bot import reply_message as reply_text_message
+from src.application.channels.feishu_transport import reply_message as reply_text_message
 from src.application.payload_helpers import optional_text as _optional_text
 
 

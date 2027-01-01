@@ -94,6 +94,7 @@ def resolve_portfolio_management_client(
     config: dict[str, Any] | None,
     *,
     client: Any | None = None,
+    service_url: str | None = None,
     urlopen_fn: Callable[..., Any] | None = None,
 ) -> Any:
     """Return the injected/real client, or the stable disabled token."""
@@ -102,7 +103,10 @@ def resolve_portfolio_management_client(
         return client
     if not portfolio_management_enabled(config):
         return PORTFOLIO_MANAGEMENT_DISABLED
-    return load_portfolio_management_client_class()(urlopen_fn=urlopen_fn)
+    kwargs: dict[str, Any] = {"urlopen_fn": urlopen_fn}
+    if service_url is not None:
+        kwargs["service_url"] = service_url
+    return load_portfolio_management_client_class()(**kwargs)
 
 
 def load_portfolio_management_client_class() -> Any:

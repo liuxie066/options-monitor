@@ -13,7 +13,7 @@ from src.application.portfolio_management import (
     portfolio_management_failure_code,
     resolve_portfolio_management_client,
 )
-from src.infrastructure.portfolio_management_client import PortfolioManagementHTTPError
+from src.application.portfolio_management_contract import PortfolioManagementHTTPError
 
 
 def test_old_runtime_alias_loads_as_canonical_boolean(tmp_path: Path) -> None:

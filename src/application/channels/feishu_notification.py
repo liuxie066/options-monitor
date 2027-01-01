@@ -11,11 +11,13 @@ from src.application.channels.feishu_notification_renderer import normalize_feis
 from src.application.secret_resolver import resolve_feishu_bot_config
 from src.infrastructure.feishu_bitable import FeishuError, FeishuPermanentError
 from src.infrastructure.fetch_control import _FetchControlTimeout, check_fetch_control
+from src.application.channels.feishu_transport import (
+    send_message,
+    send_post_message,
+)
 from src.infrastructure.feishu_bot import (
     FEISHU_SEND_TOO_LARGE,
     permanent_failure_allows_fallback,
-    send_message,
-    send_post_message,
 )
 
 

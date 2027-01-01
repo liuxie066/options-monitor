@@ -11,7 +11,7 @@ from typing import Mapping
 
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.settings.effective import parse_env_file
-from src.infrastructure.portfolio_management_client import PortfolioManagementConfigError, resolve_portfolio_service_origin
+from src.application.portfolio_management_contract import PortfolioManagementConfigError, resolve_portfolio_service_origin
 
 ALLOWED_ENV_FIELDS = frozenset({"OM_FEISHU_BOT_APP_ID", "OM_FEISHU_BOT_USER_OPEN_ID",
                                 "OM_FEISHU_BOT_ALLOWED_OPEN_IDS", "PORTFOLIO_SERVICE_URL"})

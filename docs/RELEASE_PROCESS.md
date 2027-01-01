@@ -41,7 +41,7 @@
 `.gitattributes` 持有源码交付清单。正式通用源码归档和自动升级的 Git 缓存取包均使用
 `git archive`，因此应用同一组 `export-ignore` 规则；新增仓库顶层目录不会自动进入产品包。
 
-保留业务源码（含内置能力 `src/application/plugins/*`、`src/adapters/*` 与 `domain/domain/position_advice/`）、根目录 `SKILL.md`、运行及可选 SDK/服务端依赖清单、约束、配置示例、服务和部署
+保留业务源码（含内置能力 `src/adapters/*` 与 `domain/domain/position_advice/`）、根目录 `SKILL.md`、运行及可选 SDK/服务端依赖清单、约束、配置示例、服务和部署
 资源、许可、版本记录及用户文档。`docs/architecture/` 下供程序读取的资源一并保留。
 源码包的 `scripts/` 只保留 `install.sh`、`python_runtime.sh`、
 `auto_close_schedule.sh`、`release_check.py` 和 `om_root_upgrade.py`（已移除 `install_agent_plugin.sh` 与根 `om-agent`）；`release_check.py` 是源码自动升级切换前的实际校验依赖。
@@ -250,14 +250,14 @@ make release-preflight ARGS="--full"
 
 - 当前 Python 解释器和 git 工作区状态
 - 即将运行 full 或 focused 测试时，确认当前环境允许在 `127.0.0.1` 绑定临时监听端口
-- 即将运行 full 或 focused 测试时，核对所选 Python 实际定位的全部内置能力路径（`src/application/plugins/*`、`src/adapters/*` 与 `domain/domain/position_advice/`）属于当前 checkout、全部 `.py` 字节一致，且当前环境不存在已退役的 `om-*-plugin` distribution 残留
+- 即将运行 full 或 focused 测试时，核对所选 Python 实际定位的全部内置能力路径（`src/adapters/*` 与 `domain/domain/position_advice/`）属于当前 checkout、全部 `.py` 字节一致，且当前环境不存在已退役的 `om-*-plugin` distribution 残留
 - `VERSION` / `CHANGELOG.md` / tag metadata
 - 上一稳定 tag 到当前版本的 commit-to-release-note coverage
 - `docs/DEPENDENCY_GRAPH.md` 是否过期
 - agent plugin focused tests
 - 完整 pytest（传 `--full` 时），固定使用四个 worker、按文件分配；worker 崩溃不自动重启
 
-内置能力与环境检查复用现有解释器选择（包括显式 `OM_PYTHON`），只读，不自动安装依赖；失败时应核对当前 checkout 的 `src/application/plugins/`、`src/adapters/` 与 `domain/domain/position_advice/` 完整性，若提示残留旧 `om-*-plugin` 分发包则卸载旧包或重建 `.venv` 后重新预检。拒绝任何来自其他 checkout 或已退役外置包的分发残留。可用所选解释器单独执行 `scripts/release_environment.py`，JSON 会记录 Git HEAD、解释器、实际模块路径与残留检查摘要。只检查 metadata/dependency graph 的现有 `--skip-focused` 路径（不传 `--full`）不会执行完整运行时探针。
+内置能力与环境检查复用现有解释器选择（包括显式 `OM_PYTHON`），只读，不自动安装依赖；失败时应核对当前 checkout 的 `src/adapters/` 与 `domain/domain/position_advice/` 完整性，若提示残留旧 `om-*-plugin` 分发包则卸载旧包或重建 `.venv` 后重新预检。拒绝任何来自其他 checkout 或已退役外置包的分发残留。可用所选解释器单独执行 `scripts/release_environment.py`，JSON 会记录 Git HEAD、解释器、实际模块路径与残留检查摘要。只检查 metadata/dependency graph 的现有 `--skip-focused` 路径（不传 `--full`）不会执行完整运行时探针。
 
 回环探针在依赖安装和 pytest 之前执行。如果 `socket.bind()` 返回
 `PermissionError: [Errno 1] Operation not permitted`，preflight 会明确停止并提示使用允许本机

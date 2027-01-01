@@ -68,8 +68,8 @@ from src.application.sell_put_cash import sell_put_opening_capacity
 from src.application.withdrawal_correction import correction as withdrawal_correction
 from src.application import withdrawal_reserve as withdrawal_service
 from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
-from src.infrastructure import feishu_bot
-from src.infrastructure.feishu_bot import patch_message
+from src.application.channels import feishu_transport
+from src.application.channels.feishu_transport import patch_message
 from tests.cash_evidence_helpers import cash_portfolio
 
 
@@ -1504,7 +1504,7 @@ def test_ce06_settlement_calendar_delivery_recovery_and_inflight_interleaving(tm
 
     # 6) Offline Feishu patch_message contract check (no real network)
     http_calls: list[tuple[str, str, dict[str, Any]]] = []
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda _id, _sec, fn, **kw: fn("test-tenant-token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda _id, _sec, fn, **kw: fn("test-tenant-token"))
     patch_res = patch_message(
         app_id="cli_test",
         app_secret="sec_test",

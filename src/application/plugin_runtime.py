@@ -25,7 +25,7 @@ PLUGIN_CATALOG = {
     "plugins": {
         "pm": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.pm",
+            "module": "src.adapters.pm",
             "submodules": ("client",),
             "delivery": "builtin",
             "kind": "integration",
@@ -38,7 +38,7 @@ PLUGIN_CATALOG = {
         },
         "feishu": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.feishu",
+            "module": "src.adapters.feishu",
             "submodules": ("bot", "ws_client"),
             "delivery": "builtin",
             "kind": "channel",
@@ -49,7 +49,7 @@ PLUGIN_CATALOG = {
         },
         "wechat": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.wechat",
+            "module": "src.adapters.wechat",
             "submodules": ("ilink_client",),
             "delivery": "builtin",
             "kind": "channel",

@@ -8448,8 +8448,9 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
     example_config_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    from src.application.channels import feishu_transport
     from src.application.channels.feishu_reply_renderer import render_feishu_conversation_reply
-    from src.infrastructure import feishu_bitable, feishu_bot
+    from src.infrastructure import feishu_bitable
 
     bot_cfg = tmp_path / "config.bot.json"
     bot_cfg.write_text(json.dumps({"bot": {"enabled": True}}), encoding="utf-8")
@@ -8465,7 +8466,7 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
             )
 
     # ------------------------------------------------------------------
-    # 1. Initial send (_maybe_reply + _record_reply_receipt) using real feishu_bot.reply_message
+    # 1. Initial send (_maybe_reply + _record_reply_receipt) using real feishu_transport.reply_message
     #    and real feishu-channel plugin: 0.65s TTL, first POST sleeps 0.9s and raises FeishuAuthError,
     #    token refreshes, second pre-send guard blocks expiry ->
     #    token_calls=2, post_calls=1, attempted=True, ok=False, reason="reply_payload_expired",
@@ -8520,7 +8521,7 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
         out_init = feishu_ws._maybe_reply(
             inbound=inb_init,
             settings=settings_init,
-            reply_fn=lambda **kw: feishu_bot.reply_message(**kw, http_json_fn=_fake_http_init),
+            reply_fn=lambda **kw: feishu_transport.reply_message(**kw, http_json_fn=_fake_http_init),
         )
     feishu_ws._record_reply_receipt(inbound=inb_init, settings=settings_init, reply_status=out_init)
     assert init_token_calls == 2
@@ -8603,7 +8604,7 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
         mp.setattr(feishu_bitable, "get_tenant_access_token", _fake_token_rec)
         out_rec = feishu_ws._retry_pending_feishu_reply(
             settings=settings_rec,
-            reply_fn=lambda **kw: feishu_bot.reply_message(**kw, http_json_fn=_fake_http_rec),
+            reply_fn=lambda **kw: feishu_transport.reply_message(**kw, http_json_fn=_fake_http_rec),
         )
     assert rec_token_calls == 2
     assert rec_post_calls == 1
@@ -8663,7 +8664,7 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
         out_ok = feishu_ws._maybe_reply(
             inbound=inb_ok,
             settings=settings_ok,
-            reply_fn=lambda **kw: feishu_bot.reply_message(**kw, http_json_fn=_fake_http_ok),
+            reply_fn=lambda **kw: feishu_transport.reply_message(**kw, http_json_fn=_fake_http_ok),
         )
     feishu_ws._record_reply_receipt(inbound=inb_ok, settings=settings_ok, reply_status=out_ok)
     assert ok_token_calls == 2
@@ -8736,7 +8737,7 @@ def test_r9_03_feishu_auth_retry_expiry_records_attempted_true_on_initial_and_re
         mp.setattr(feishu_bitable, "get_tenant_access_token", _fake_token_zero)
         out_zero = feishu_ws._retry_pending_feishu_reply(
             settings=settings_zero,
-            reply_fn=lambda **kw: feishu_bot.reply_message(**kw, http_json_fn=_fake_http_zero),
+            reply_fn=lambda **kw: feishu_transport.reply_message(**kw, http_json_fn=_fake_http_zero),
         )
     assert zero_token_calls == 1
     assert zero_post_calls == 0

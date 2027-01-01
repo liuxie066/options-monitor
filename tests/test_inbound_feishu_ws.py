@@ -30,7 +30,7 @@ from src.application.inbound.feishu_ws import (
     handle_feishu_ws_event,
     serve_feishu_ws,
 )
-from src.infrastructure.feishu_ws_client import feishu_event_model_to_payload
+from src.adapters.feishu.ws_client import feishu_event_model_to_payload
 
 
 def _message_payload(

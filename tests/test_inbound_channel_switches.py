@@ -347,19 +347,19 @@ def test_binding_poll_obeys_receive_disable_and_preserves_existing_binding(contr
 
 def test_ack_real_facade_rechecks_after_token_resolution(controls, monkeypatch):
     from functools import partial
-    from src.infrastructure import feishu_bot
+    from src.application.channels import feishu_transport
     path = controls('feishu')
     def token_retry(app_id, app_secret, action, **kwargs):
         assert kwargs == {'token_timeout': 2, 'token_retry_max_attempts': 1, 'token_lock_timeout': 0.0}
         controls('feishu', receive_enabled=False)
         return action('synthetic-token')
-    monkeypatch.setattr(feishu_bot, 'with_tenant_token_retry', token_retry)
+    monkeypatch.setattr(feishu_transport, 'with_tenant_token_retry', token_retry)
     http = Mock(side_effect=AssertionError('disabled ACK HTTP request'))
     settings = feishu_ws.FeishuWsSettings(bot_config_path=path, app_id='app', app_secret='{{SECRET_o851exwb}}', ack_reaction='Typing')
     inbound = {'ok': True, 'data': {'kind': 'message', 'request': {'message_id': 'm'},
         'inbound_result': {'ok': True}}}
     result = feishu_ws._maybe_react(inbound=inbound, settings=settings,
-        reaction_fn=partial(feishu_bot.add_message_reaction, http_json_fn=http))
+        reaction_fn=partial(feishu_transport.add_message_reaction, http_json_fn=http))
     assert result['error_code'] == 'CHANNEL_RECEIVE_DISABLED'
     assert result['attempted'] is False
     http.assert_not_called()

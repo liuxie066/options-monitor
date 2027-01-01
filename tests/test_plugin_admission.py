@@ -160,10 +160,10 @@ def test_list_and_runtime_share_builtin_version_expectation(tmp_path, monkeypatc
     from src.application import plugin_runtime
 
     for name in list(sys.modules):
-        if name == "src.application.plugins.pm" or name.startswith("src.application.plugins.pm."):
+        if name == "src.adapters.pm" or name.startswith("src.adapters.pm."):
             monkeypatch.delitem(sys.modules, name, raising=False)
     (tmp_path / "VERSION").write_text("9.9.9\n")
-    pm_dir = tmp_path / "src/application/plugins/pm"
+    pm_dir = tmp_path / "src/adapters/pm"
     pm_dir.mkdir(parents=True)
     (pm_dir / "__init__.py").write_text("", encoding="utf-8")
     (pm_dir / "client.py").write_text("", encoding="utf-8")

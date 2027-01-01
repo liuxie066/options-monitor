@@ -4,7 +4,7 @@ import hashlib
 import json
 from pathlib import Path
 
-from src.infrastructure.portfolio_management_client import CONTRACT_OPERATIONS
+from src.application.portfolio_management_contract import CONTRACT_OPERATIONS
 
 ROOT = Path(__file__).resolve().parents[1]
 CONTRACT_DIR = ROOT / "contracts" / "portfolio-management"

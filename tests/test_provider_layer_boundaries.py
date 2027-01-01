@@ -118,7 +118,7 @@ def test_full_check_provider_layer_boundaries_passes_on_repo(
 ) -> None:
     assert WU2_CORE_TO_PROVIDER_INFRA_WHITELIST == frozenset()
     assert WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST == frozenset()
-    assert len(RETIRED_PROVIDER_MODULES) == 30
+    assert len(RETIRED_PROVIDER_MODULES) == 40
     assert retired_provider_files_on_disk_violations(ROOT) == []
     assert core_direct_adapters_violations(ROOT, scan=repo_boundary_scan) == []
     assert core_direct_vendor_sdk_violations(ROOT, scan=repo_boundary_scan) == []
@@ -823,6 +823,93 @@ def test_r1_fix01_builtins_dunder_import_direct_alias_ports_core_and_bilateral_w
     assert "src/adapters/futu/bad_builtin_load.py:2:" in out
     assert "ok_local_load.py" not in out
     assert "ok_builtins_other.py" not in out
+
+
+def test_wu4_retired_plugins_and_transport_shells_caught_on_disk_and_import(tmp_path: Path) -> None:
+    """WU-4: Removed src/application/plugins/* and retired infrastructure transport shells
+    must be rejected both on disk (0 AST parses) and when imported statically or dynamically.
+    """
+    _write(tmp_path, "src/application/plugins/__init__.py", "# shell\n")
+    _write(tmp_path, "src/application/plugins/feishu/bot.py", "# shell\n")
+    _write(tmp_path, "src/infrastructure/portfolio_management_client.py", "# shell\n")
+    _write(tmp_path, "src/infrastructure/feishu_ws_client.py", "# shell\n")
+    _write(
+        tmp_path,
+        "src/application/bad_wu4_imports.py",
+        "import importlib\n"
+        "from src.application.plugins.pm import PortfolioManagementClient\n"
+        "from src.infrastructure.portfolio_management_client import DEFAULT_SERVICE_URL\n"
+        "from src.infrastructure.feishu_ws_client import start_feishu_ws_client\n"
+        "importlib.import_module('src.application.plugins.wechat.ilink_client')\n",
+    )
+
+    disk_paths = {v.path.as_posix() for v in retired_provider_files_on_disk_violations(tmp_path)}
+    assert "src/application/plugins/__init__.py" in disk_paths
+    assert "src/application/plugins/feishu/bot.py" in disk_paths
+    assert "src/infrastructure/portfolio_management_client.py" in disk_paths
+    assert "src/infrastructure/feishu_ws_client.py" in disk_paths
+
+    import_targets = {e[1] for e in retired_provider_module_violations(tmp_path)}
+    assert "src.application.plugins.pm" in import_targets
+    assert "src.infrastructure.portfolio_management_client" in import_targets
+    assert "src.infrastructure.feishu_ws_client" in import_targets
+    assert "src.application.plugins.wechat.ilink_client" in import_targets
+
+
+def test_wu4_core_lark_oapi_hard_lock_and_validate_feishu_sdk_function_boundary(tmp_path: Path) -> None:
+    """WU-4: lark_oapi is forbidden across core (application/interfaces/infrastructure),
+    allowlisted ONLY in the direct body of src/application/plugin_runtime.py::validate_feishu_sdk
+    (nested defs/classes do not inherit the exception), while src/adapters/feishu/ws_client.py is allowed.
+    """
+    _write(
+        tmp_path,
+        "src/application/plugin_runtime.py",
+        "def validate_feishu_sdk():\n"
+        "    try:\n"
+        "        import lark_oapi as lark\n"
+        "        from lark_oapi.core.enum import LogLevel\n"
+        "    except ImportError:\n"
+        "        return None\n"
+        "    def inner():\n"
+        "        import lark_oapi\n"
+        "    class InnerCls:\n"
+        "        import lark_oapi\n"
+        "    return (lark, LogLevel)\n"
+        "def other_fn():\n"
+        "    import lark_oapi\n",
+    )
+    _write(tmp_path, "src/infrastructure/bad_lark.py", "import lark_oapi\n")
+    _write(tmp_path, "src/adapters/feishu/ws_client.py", "import lark_oapi\n")
+
+    sdk_lines = {(v.path.as_posix(), v.line_no) for v in core_direct_vendor_sdk_violations(tmp_path)}
+    assert ("src/application/plugin_runtime.py", 3) not in sdk_lines
+    assert ("src/application/plugin_runtime.py", 4) not in sdk_lines
+    assert ("src/application/plugin_runtime.py", 8) in sdk_lines
+    assert ("src/application/plugin_runtime.py", 10) in sdk_lines
+    assert ("src/application/plugin_runtime.py", 13) in sdk_lines
+    assert ("src/infrastructure/bad_lark.py", 1) in sdk_lines
+    assert not any(path == "src/adapters/feishu/ws_client.py" for path, _ in sdk_lines)
+
+
+def test_wu4_wechat_ilink_client_declared_public_names_and_error_identity() -> None:
+    """WU-4: wechat_clawbot/ilink_client.py preserves all 6 declared public names via __all__
+    and shares the exact WechatClawbotError class object with contracts and adapter.
+    """
+    from scripts.guardrails_check import declared_public_names
+    from src.adapters.wechat import ilink_client as adapter_ilink
+    from src.application.channels.wechat_clawbot import contracts, ilink_client as facade_ilink
+
+    text = (ROOT / "src/application/channels/wechat_clawbot/ilink_client.py").read_text(encoding="utf-8")
+    assert declared_public_names(text) == frozenset({
+        "DEFAULT_ILINK_BASE_URL",
+        "HttpJsonFn",
+        "ILINK_CHANNEL_VERSION",
+        "WechatClawbotClient",
+        "WechatClawbotError",
+        "http_json",
+    })
+    assert adapter_ilink.WechatClawbotError is facade_ilink.WechatClawbotError
+    assert adapter_ilink.WechatClawbotError is contracts.WechatClawbotError
 
 
 def test_r1_fix02_fetch_control_direct_from_current_futu_gateway_abs_rel_and_alias(

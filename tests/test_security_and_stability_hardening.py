@@ -93,7 +93,7 @@ def _load_checkout_ilink_client():
 
     plugin_file = (
         Path(__file__).resolve().parents[1]
-        / "src/application/plugins/wechat/ilink_client.py"
+        / "src/adapters/wechat/ilink_client.py"
     )
     spec = importlib.util.spec_from_file_location("_test_checkout_ilink_client", plugin_file)
     assert spec is not None and spec.loader is not None
