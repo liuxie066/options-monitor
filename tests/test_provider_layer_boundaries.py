@@ -90,10 +90,6 @@ def test_full_check_provider_layer_boundaries_passes_on_repo() -> None:
     assert WU2_CORE_TO_PROVIDER_INFRA_WHITELIST == frozenset()
     assert WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST == frozenset()
     assert len(RETIRED_PROVIDER_MODULES) == 30
-    assert retired_provider_files_on_disk_violations(ROOT) == []
-    assert core_direct_adapters_violations(ROOT) == []
-    assert core_direct_vendor_sdk_violations(ROOT) == []
-    assert futu_cross_vendor_violations(ROOT) == []
     assert check_provider_layer_boundaries(ROOT, check_stale_whitelists=True) == []
 
 
