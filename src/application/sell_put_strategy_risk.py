@@ -16,7 +16,7 @@ from domain.domain.insurance_underwriting import (
     InsuranceUnderwritingConfig,
     normalize_underwriting_strategy,
 )
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.tabular_records import dataframe_records
 from src.application.short_vol_risk_context import build_portfolio_risk_context, underwriting_result_frame
 from domain.domain.strategy_core import ResolvedStrategy, calculate_constraints, evaluate_candidates, evaluate_candidate_decision, resolve_strategy, rank_candidates
 from src.application.candidate_scanning import same_symbol_ranking_context
@@ -93,7 +93,7 @@ def enrich_and_filter_sell_put_underwriting(
     ranking_context = same_symbol_ranking_context(
         symbol=symbol, strategy=strategy, portfolio_ctx=portfolio_ctx,
     ) if strategy is not None else None
-    enriched_rows = futu_dataframe_records(df_labeled)
+    enriched_rows = dataframe_records(df_labeled)
     keep_mask: list[bool] = []
     decision_records: list[dict[str, Any]] = []
 
@@ -154,7 +154,7 @@ def enrich_and_filter_sell_put_underwriting(
     filtered = out.loc[keep_mask]
     del out
     if not filtered.empty and cfg.enabled:
-        filtered = pd.DataFrame(rank_candidates(futu_dataframe_records(filtered), mode="put", strategy=strategy))
+        filtered = pd.DataFrame(rank_candidates(dataframe_records(filtered), mode="put", strategy=strategy))
     if decision_sink_fn is not None and cfg.enabled:
         decision_sink_fn(decision_records)
     return filtered

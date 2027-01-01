@@ -1681,7 +1681,13 @@ def test_ce09_known_zero_put_occupancy_vs_unknown(tmp_path: Path, monkeypatch):
         account="lx",
         account_id="1001",
     )
-    monkeypatch.setattr(q, "fetch_futu_portfolio_context", lambda **_k: p_ctx)
+    from types import SimpleNamespace
+    import src.application.portfolio_context_service as pcs
+    monkeypatch.setattr(
+        pcs,
+        "require_broker_portfolio_port",
+        lambda *_a, **_k: SimpleNamespace(broker_id="futu", fetch_portfolio_context=lambda **_kw: p_ctx),
+    )
     monkeypatch.setattr(q, "_read_assignment_reserve_snapshot_readonly", lambda **_k: (None, None, None))
     monkeypatch.setattr(q, "_load_option_position_records", lambda *_a, **_k: ([], {"snapshot_status": "trusted"}))
     monkeypatch.setattr(
@@ -3751,7 +3757,8 @@ def test_r3_03_default_readonly_evidence_gateway_passes_strict_signature_and_sur
         calls.append(dict(bound.arguments))
         return FakeGW()
 
-    monkeypatch.setattr(fpc, "build_ready_futu_broker_gateway", strict_builder)
+    from src.application.plugins import broker_futu
+    monkeypatch.setattr(broker_futu, "build_ready_broker_gateway", strict_builder)
     _db_path, data_cfg, _repo = _seed_sqlite_ledger_with_assignment(
         tmp_path, account="lx", event_id="e_r303", strike=100.0, contracts=1,
     )
@@ -3768,7 +3775,7 @@ def test_r3_03_default_readonly_evidence_gateway_passes_strict_signature_and_sur
     )
     assert res_ok["evidence_fetch_status"] == "ok"
     assert len(calls) == 1
-    assert calls[0]["expected_account_ids"] == {"1001"}
+    assert set(calls[0]["expected_account_ids"]) == {"1001"}
     assert calls[0]["trd_env"] == "REAL"
     assert calls[0]["is_option_chain_cache_enabled"] is False
     assert len(cashflow_calls) == 1
@@ -3776,8 +3783,8 @@ def test_r3_03_default_readonly_evidence_gateway_passes_strict_signature_and_sur
 
     # Gateway failure MUST surface visibly in evidence_fetch_status/error instead of silently becoming None!
     monkeypatch.setattr(
-        fpc,
-        "build_ready_futu_broker_gateway",
+        broker_futu,
+        "build_ready_broker_gateway",
         lambda *a, **k: (_ for _ in ()).throw(RuntimeError("opend_unreachable")),
     )
     res_err = dispatch_assignment_cash_notifications_for_account(
@@ -7123,3 +7130,225 @@ def test_r9_02_no_route_write_lock_reports_unavailable_not_synced(tmp_path: Path
     assert res_ok["reason"] == "no_feishu_notification_route"
     assert res_ok["reserve_summary"]["status"] == "available"
     assert res_ok["delivery_results"] == []
+
+
+def test_wu2_assignment_two_day_one_ok_one_error_existing_pending_real_adapter(tmp_path: Path) -> None:
+    """WU-2: Real _FutuBrokerPortfolioAdapter + offline transport on two-day one-ok/one-error
+    covering existing pending records (same financial facts): verifies persisted broker_evidence,
+    evidence_fingerprint, pending state_version advance, partial_error batch summary, unchanged
+    assignment reserve (zero auto-release), and zero fetch_fresh_cash_balance calls.
+    """
+    from src.application import assignment_cash_notification as notif_mod
+    from src.application.assignment_cash_reserve import read_state, transaction
+    from src.application.provider_admission import require_broker_portfolio_port
+    from src.application.ledger.api import LEDGER_DB_RELATIVE_PATH, refresh_position_lot_projection
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from domain.domain.ledger import ContractKey, TradeEvent
+
+    db_path = (tmp_path / LEDGER_DB_RELATIVE_PATH).resolve()
+    db_path.parent.mkdir(parents=True, exist_ok=True)
+    repo = SQLiteOptionPositionsRepository(db_path)
+    ev1_dict = _assignment_event(
+        event_id="e_wu2_d1",
+        symbol="US.AAPL",
+        strike=100.0,
+        contracts=1,
+        stock_settlement={
+            "side": "buy",
+            "shares": 100,
+            "price": 100.0,
+            "currency": "USD",
+            "market": "US",
+            "clearing_date": "2026-12-22",
+            "order_id": "ord_d1",
+        },
+    )
+    ev2_dict = _assignment_event(
+        event_id="e_wu2_d2",
+        symbol="US.MSFT",
+        strike=200.0,
+        contracts=1,
+        stock_settlement={
+            "side": "buy",
+            "shares": 100,
+            "price": 200.0,
+            "currency": "USD",
+            "market": "US",
+            "clearing_date": "2026-12-23",
+            "order_id": "ord_d2",
+        },
+    )
+    for ev_d in (ev1_dict, ev2_dict):
+        lot_id = f"lot_{ev_d['event_id']}"
+        ck = ContractKey.from_values(
+            broker="futu",
+            account="lx",
+            underlying_symbol=ev_d["symbol"],
+            option_type="put",
+            strike=float(ev_d["strike"]),
+            expiration_ymd="2026-12-18",
+        )
+        open_ev = TradeEvent(
+            event_id=f"{ev_d['event_id']}_open",
+            event_type="open",
+            event_time_ms=1_797_600_000_000,
+            contract_key=ck,
+            contracts=1,
+            price=2.0,
+            currency="USD",
+            source="test_wu2",
+            multiplier=100,
+            lot_id=lot_id,
+            raw_payload={"fields": {"side": "short", "multiplier": 100}},
+        )
+        asgn_ev = TradeEvent(
+            event_id=ev_d["event_id"],
+            event_type="assignment",
+            event_time_ms=1_797_800_000_000,
+            contract_key=ck,
+            contracts=1,
+            price=0.0,
+            fees=0.0,
+            currency="USD",
+            source="option_lifecycle_decision",
+            multiplier=100,
+            lot_id=lot_id,
+            target_lot_id=lot_id,
+            raw_payload={
+                "fields": {"side": "short", "multiplier": 100, "currency": "USD"},
+                "target_lot_id": lot_id,
+                "fee_provenance": {"basis": "actual", "amount": "0.0", "source": "lifecycle.assignment"},
+                "stock_settlement": dict(ev_d["raw_payload"]["stock_settlement"]),
+            },
+        )
+        repo.upsert_trade_event(open_ev)
+        repo.upsert_trade_event(asgn_ev)
+    refresh_position_lot_projection(repo)
+
+    data_cfg = tmp_path / "data_config.json"
+    data_cfg.write_text(
+        json.dumps({"option_positions_sqlite": str(db_path)}),
+        encoding="utf-8",
+    )
+    cfg = {
+        "_resolved": {"market": "us"},
+        "accounts": ["lx"],
+        "portfolio": {"source": "futu", "data_config": str(data_cfg), "base_currency": "CNY"},
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "1001", "trd_env": "REAL", "host": "127.0.0.1", "port": 11111}}
+        },
+        "notifications": {"enabled": True, "routes": []},
+    }
+
+    # 1. Baseline sync: creates existing pending records for both events (same financial facts)
+    res_base = notif_mod.dispatch_assignment_cash_notifications_for_account(
+        base=tmp_path,
+        config=cfg,
+        account="lx",
+        runtime_root=tmp_path,
+        data_config=data_cfg,
+        now_ms=1_797_900_000_000,
+        evidence_gateway_factory=None,
+    )
+    assert res_base["status"] == "synced_no_route"
+    assert res_base["reserve_summary"]["reserved_by_currency"] == {"USD": 30_000.0}
+    with transaction(assignment_db_path(tmp_path), persist=False) as conn:
+        state_before = read_state(conn, "lx")
+    assert state_before is not None
+    rec_d1_before = state_before["records"]["e_wu2_d1"]
+    rec_d2_before = state_before["records"]["e_wu2_d2"]
+    assert rec_d1_before["status"] == "pending"
+    assert rec_d2_before["status"] == "pending"
+    v1_d1 = int(rec_d1_before["state_version"])
+    v1_d2 = int(rec_d2_before["state_version"])
+    fp1_d1 = rec_d1_before["evidence_fingerprint"]
+
+    # 2. Second sync with real _FutuBrokerPortfolioAdapter + offline transport: day1 OK, day2 TimeoutError
+    balance_calls: list[dict[str, Any]] = []
+    cashflow_days: list[str] = []
+
+    class OfflineFutuTransport:
+        def get_cash_flows(self, **kwargs: Any) -> list[dict[str, Any]]:
+            day = str(kwargs["clearing_date"])
+            cashflow_days.append(day)
+            if day == "2026-12-22":
+                return [
+                    {
+                        "acc_id": "1001",
+                        "trd_env": "REAL",
+                        "clearing_date": "2026-12-22",
+                        "cashflow_id": "cf_wu2_d1",
+                        "currency": "USD",
+                        "amount": -10000.0,
+                        "order_id": "ord_d1",
+                    }
+                ]
+            raise TimeoutError("day2 offline cashflow timeout")
+
+        def get_account_balance(self, **kwargs: Any) -> Any:
+            balance_calls.append(dict(kwargs))
+            raise AssertionError("assignment evidence MUST NOT refresh cash balance")
+
+        def close(self) -> None:
+            return None
+
+    real_port = require_broker_portfolio_port(cfg, account="lx", gateway=OfflineFutuTransport())
+    fresh_balance_calls: list[dict[str, Any]] = []
+    orig_fresh = real_port.fetch_fresh_cash_balance
+
+    def _forbid_fresh(*args: Any, **kwargs: Any) -> Any:
+        fresh_balance_calls.append({"args": args, "kwargs": kwargs})
+        return orig_fresh(*args, **kwargs)
+
+    real_port.fetch_fresh_cash_balance = _forbid_fresh  # type: ignore[method-assign]
+
+    res_partial = notif_mod.dispatch_assignment_cash_notifications_for_account(
+        base=tmp_path,
+        config=cfg,
+        account="lx",
+        runtime_root=tmp_path,
+        data_config=data_cfg,
+        now_ms=1_797_900_060_000,
+        evidence_gateway_factory=lambda *_a, **_kw: real_port,
+    )
+    assert res_partial["status"] == "synced_no_route"
+    assert res_partial["evidence_fetch_status"] == "partial_error"
+    assert "TimeoutError" in str(res_partial.get("evidence_fetch_error") or "")
+    assert res_partial["reserve_summary"]["reserved_by_currency"] == {"USD": 30_000.0}
+    assert sorted(cashflow_days) == ["2026-12-22", "2026-12-23"]
+    assert balance_calls == []
+    assert fresh_balance_calls == []
+
+    # Read back persisted state directly from SQLite
+    with transaction(assignment_db_path(tmp_path), persist=False) as conn:
+        state_after = read_state(conn, "lx")
+    assert state_after is not None
+    rec_d1_after = state_after["records"]["e_wu2_d1"]
+    rec_d2_after = state_after["records"]["e_wu2_d2"]
+
+    # Day 1 (success): pending preserved, transient health field stripped from persisted broker_evidence,
+    # normalized cash_flows persisted, fingerprint changed, state_version advanced
+    assert rec_d1_after["status"] == "pending"
+    assert "fetch_status" not in rec_d1_after["broker_evidence"]
+    assert rec_d1_after["broker_evidence"]["clearing_date"] == "2026-12-22"
+    assert rec_d1_after["broker_evidence"]["cash_flow_count"] == 1
+    assert rec_d1_after["broker_evidence"]["cash_flows"][0]["cashflow_id"] == "cf_wu2_d1"
+    assert rec_d1_after["evidence_fingerprint"]
+    assert rec_d1_after["evidence_fingerprint"] != fp1_d1
+    assert int(rec_d1_after["state_version"]) == v1_d1 + 1
+
+    # Day 2 (failure): pending preserved, zero cross-day pollution, prior state_version intact
+    assert rec_d2_after["status"] == "pending"
+    assert int(rec_d2_after["state_version"]) == v1_d2
+    assert rec_d2_after["broker_evidence"] == {}
+
+    # Also verify per-event status directly on real adapter: ok vs error without batch downgrade
+    real_port_direct = require_broker_portfolio_port(cfg, account="lx", gateway=OfflineFutuTransport())
+    facts = extract_short_put_assignment_facts([ev1_dict, ev2_dict], account="lx", binding="futu:REAL:1001")
+    per_event = notif_mod._build_per_event_broker_evidence(
+        facts, gateway=real_port_direct, account_id="1001", environment="REAL", observed_at_ms=1_797_900_060_000,
+    )
+    assert per_event["e_wu2_d1"]["fetch_status"] == "ok"
+    assert per_event["e_wu2_d2"]["fetch_status"] == "error"
+    assert balance_calls == []
+    assert fresh_balance_calls == []

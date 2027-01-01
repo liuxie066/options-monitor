@@ -73,7 +73,7 @@ from src.application.source_receipts import sha256_bytes
 from src.application.short_put_roll import evaluate_frozen_position_roll
 from src.application.roll_quote_refresh import ROLL_QUOTE_REFRESH_MIN_AGE_SECONDS
 from src.application.opening_quote_evidence import OPENING_QUOTE_MAX_AGE_SECONDS
-from src.application.market_data_provider import resolve_market_data_provider
+from src.application.provider_admission import resolve_market_data_provider_name
 from src.application.required_data_snapshot import assert_required_data_source
 from src.application.required_data_snapshot import (
     FrozenProjectionReadScope,
@@ -1264,7 +1264,10 @@ def _roll_quote_refresh(
             or {}
         )
         host, port = binding.get("host"), binding.get("port")
-        if not host or port in (None, ""):
+        route_key = str(binding.get("route_key") or "").strip() or None
+        source = str(binding.get("source") or "").strip() or None
+        has_address = bool(host) and port not in (None, "")
+        if not has_address and not route_key:
             evidence[symbol] = {
                 "source": "point_of_use_refresh",
                 "status": "unavailable",
@@ -1277,19 +1280,21 @@ def _roll_quote_refresh(
             continue
         strikes = [value for key in keys if (value := safe_float(key[3])) is not None]
         trading_date = market_dates.get(_market_for_symbol(symbol))
-        pending.append((
-            {
-                "symbol": symbol,
-                "host": str(host),
-                "port": int(port),
-                "expirations": sorted({key[2] for key in keys}),
-                "min_strike": min(strikes) if strikes else None,
-                "max_strike": max(strikes) if strikes else None,
-                "trading_date": trading_date.isoformat() if trading_date else None,
-            },
-            keys,
-            age,
-        ))
+        target_payload: dict[str, Any] = {
+            "symbol": symbol,
+            "expirations": sorted({key[2] for key in keys}),
+            "min_strike": min(strikes) if strikes else None,
+            "max_strike": max(strikes) if strikes else None,
+            "trading_date": trading_date.isoformat() if trading_date else None,
+        }
+        if has_address:
+            target_payload["host"] = str(host)
+            target_payload["port"] = int(port)
+        if route_key is not None:
+            target_payload["route_key"] = route_key
+        if source is not None:
+            target_payload["source"] = source
+        pending.append((target_payload, keys, age))
     if not pending:
         return evidence, receipts
     try:
@@ -1654,7 +1659,7 @@ def run_close_advice(
         if bound_plan is None:
             raise CloseAdviceRequiredDataPlanError("close-advice required-data plan is unavailable")
         frozen_plan, frozen_plan_path, frozen_plan_bytes = bound_plan
-        selected_source = resolve_market_data_provider(config).name
+        selected_source = resolve_market_data_provider_name(config)
         if frozen_plan.get("market_data_provider", "opend") != selected_source:
             raise CloseAdviceRequiredDataPlanError("close-advice market-data provider changed")
         frozen_plan_sha256 = sha256_bytes(frozen_plan_bytes)

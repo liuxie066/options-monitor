@@ -220,7 +220,7 @@ def test_process_payload_appends_ledger_persist_audit_on_applied(monkeypatch, tm
         payload = {"deal_id": "deal-1", "futu_account_id": "REAL_1"}
         diagnostics = {"matched_via": "not_found"}
 
-    monkeypatch.setattr(intake, "enrich_trade_push_payload_with_account_id", lambda payload, **kwargs: _EnrichResult())
+    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", lambda payload, **kwargs: _EnrichResult())
     monkeypatch.setattr(intake, "normalize_trade_deal", lambda payload, **kwargs: deal)
     monkeypatch.setattr(intake, "resolve_trade_deal", lambda *args, **kwargs: _Result())
     out = intake._process_payload(
@@ -427,7 +427,7 @@ def test_process_payload_preview_does_not_append_enrichment_audit(monkeypatch, t
         payload = {"deal_id": "deal-1", "futu_account_id": "123"}
         diagnostics = {"matched_via": "deal_lookup_by_acc_id"}
 
-    monkeypatch.setattr(intake, "enrich_trade_push_payload_with_account_id", lambda payload, **kwargs: _EnrichResult())
+    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", lambda payload, **kwargs: _EnrichResult())
 
     deal = _deal(futu_account_id="123")
     monkeypatch.setattr(intake, "normalize_trade_deal", lambda payload, futu_account_mapping=None: deal)

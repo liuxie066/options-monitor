@@ -11,7 +11,7 @@ from typing import Any, Callable
 from domain.domain.trade_account_identity import extract_visible_account_fields
 
 from src.infrastructure.futu_gateway import FutuGatewayError, build_futu_trade_context
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.tabular_records import dataframe_records
 from src.infrastructure.opend_watchdog import classify_watchdog_result
 
 
@@ -72,7 +72,7 @@ class OpenDTradePushListener:
                 }
                 ret, data = super().on_recv_rsp(rsp_pb)
                 if ret == 0 and data is not None:
-                    rows = futu_dataframe_records(data) if hasattr(data, "to_dict") else []
+                    rows = dataframe_records(data) if hasattr(data, "to_dict") else []
                     if isinstance(rows, list):
                         raw_fill = getattr(getattr(rsp_pb, "s2c", None), "orderFill", None)
                         revision = (
@@ -116,7 +116,7 @@ class OpenDTradePushListener:
         try:
             ret, accounts = ctx.get_acc_list()
             if ret == 0 and hasattr(accounts, "to_dict"):
-                for account in futu_dataframe_records(accounts):
+                for account in dataframe_records(accounts):
                     physical = str(account.get("acc_id") or "").strip()
                     environment = str(account.get("trd_env") or "").rsplit(".", 1)[-1].upper()
                     if physical and environment in {"REAL", "SIMULATE"}:
@@ -220,7 +220,7 @@ class OpenDTradePushListener:
                     market = futu_mod.TrdMarket.to_string2(header.trdMarket)
                     if environment != "REAL" or market in {"NONE", "N/A", ""}:
                         return ret, data
-                    rows = futu_dataframe_records(data) if hasattr(data, "to_dict") else []
+                    rows = dataframe_records(data) if hasattr(data, "to_dict") else []
                     for row in rows:
                         if not isinstance(row, dict):
                             continue

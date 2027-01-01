@@ -133,7 +133,7 @@ jobs:
 
       - name: Guardrails checks
         run: |
-          ./.venv/bin/python scripts/guardrails_check.py --check-doc-wording --check-runtime-config-tracking --check-sensitive-artifacts
+          ./.venv/bin/python scripts/guardrails_check.py --check-doc-wording --check-runtime-config-tracking --check-sensitive-artifacts --check-provider-boundaries
 
       - name: Dependency graph check
         run: ./.venv/bin/python scripts/generate_dependency_graph.py --check

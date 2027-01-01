@@ -108,7 +108,7 @@ def test_wheel_capacity_query_reuses_one_read_only_snapshot(tmp_path, monkeypatc
     with monkeypatch.context() as blocked:
         blocked.setattr(repo, "_connect", forbidden)
         blocked.setattr(repo, "read_lifecycle_account_rows", forbidden)
-        blocked.setattr(capacity, "fetch_futu_portfolio_context", forbidden)
+        blocked.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", forbidden)
         model, context = api.read_wheel_capacity_context(repo, account="lx", broker="富途", as_of_ms=5_000)
     assert api.read_wheel_capacity_context is wheel_capacity.read_wheel_capacity_context
     assert len(rows_seen) == 1
@@ -150,7 +150,7 @@ def test_wheel_capacity_missing_source_evidence_is_unavailable_not_zero(tmp_path
     inbox = repo.db_path.with_name(repo.db_path.name + ".trade_intake_inbox.sqlite3")
     with sqlite3.connect(inbox) as conn:
         conn.execute("CREATE TABLE incomplete_schema (id INTEGER)")
-    monkeypatch.setattr(capacity, "fetch_futu_portfolio_context", lambda **kwargs: pytest.fail("invalid ledger triggered provider"))
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **kwargs: pytest.fail("invalid ledger triggered provider"))
     fact = capacity.load_shared_cash_capacity_fact(
         repo, config={}, runtime_root=tmp_path, account="lx", broker="富途", as_of_ms=5_000, fx_snapshot={},
     )

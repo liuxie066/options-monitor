@@ -6,13 +6,8 @@ from pathlib import Path
 from typing import Any, Callable, Mapping
 
 from domain.domain.ledger.position_fields import norm_symbol
-from src.application.market_data_provider import (
-    resolve_market_data_provider,
-    resolve_quote_route as resolve_futu_quote_route,
-    open_quote_gateway as build_ready_futu_quote_gateway,
-    get_underlier_observations,
-    get_stock_valuation_quote,
-)
+from src.application.provider_admission import resolve_market_quote_port
+from src.ports.market_quote import MarketQuoteRoute
 from src.application.opend_fetch_config import resolve_opend_fetch_limits
 from src.application.opend_utils import normalize_underlier
 from src.application.opening_quote_evidence import (
@@ -91,12 +86,15 @@ def refresh_assigned_stock_quote_snapshots(
         return AssignedStockQuoteRefreshResult([], diagnostics, [])
 
     config = dict(cfg) if isinstance(cfg, Mapping) else {}
-    provider = resolve_market_data_provider(config)
-    provider_kwargs = {} if provider.name == "opend" else {"market_data_provider": provider.name}
-    quote_source = "opend_realtime" if provider.name == "opend" else f"{provider.name}_realtime"
+    quote_port = resolve_market_quote_port(config)
+    provider_name = quote_port.provider_name
+    quote_source = "opend_realtime" if provider_name == "opend" else f"{provider_name}_realtime"
     diagnostics["quote_source"] = quote_source
-    quote_route = resolve_futu_quote_route(config)
+    quote_route = quote_port.resolve_route(config)
+    route_host = quote_route.opaque_binding.get("host")
+    route_port = quote_route.opaque_binding.get("port")
     explicit_override = host is not None or port is not None
+    neutral_non_opend_route = (not explicit_override) and provider_name != "opend" and quote_route.ok
     if host is not None and port is not None:
         effective_host = str(host).strip()
         try:
@@ -104,20 +102,22 @@ def refresh_assigned_stock_quote_snapshots(
         except Exception:
             effective_port = 0
     elif explicit_override:
-        effective_host = str(host if host is not None else quote_route.host or "").strip()
+        effective_host = str(host if host is not None else route_host or "").strip()
         try:
-            effective_port = int(port if port is not None else quote_route.port or 0)
+            effective_port = int(port if port is not None else route_port or 0)
         except Exception:
             effective_port = 0
     else:
-        effective_host = str(quote_route.host or "").strip()
-        effective_port = int(quote_route.port or 0)
+        effective_host = str(route_host or "").strip()
+        effective_port = int(route_port or 0)
     diagnostics["route_source"] = (
         "explicit_diagnostic_override" if explicit_override else "canonical_fetch_binding"
     )
-    if not effective_host or effective_port <= 0 or (
-        explicit_override and (host is None or port is None) and not quote_route.ok
-    ) or (not explicit_override and not quote_route.ok):
+    if not neutral_non_opend_route and (
+        not effective_host or effective_port <= 0 or (
+            explicit_override and (host is None or port is None) and not quote_route.ok
+        ) or (not explicit_override and not quote_route.ok)
+    ):
         diagnostics["status"] = "source_unavailable"
         diagnostics["missing_symbols"] = list(symbols)
         diagnostics["errors"].append(
@@ -134,15 +134,26 @@ def refresh_assigned_stock_quote_snapshots(
     effective_state_base_dir = Path(state_base_dir) if state_base_dir is not None else effective_base_dir
     fetch_limits = resolve_opend_fetch_limits(config)
     limits = fetch_limits.market_snapshot
-    diagnostics["host"] = effective_host
-    diagnostics["port"] = effective_port
+    if effective_host:
+        diagnostics["host"] = effective_host
+    if effective_port > 0:
+        diagnostics["port"] = effective_port
 
+    effective_route = (
+        quote_route
+        if neutral_non_opend_route
+        else MarketQuoteRoute(
+            provider=provider_name,
+            source=quote_port.source_name(),
+            status="ok",
+            route_key=quote_route.route_key if not explicit_override else f"{effective_host}:{effective_port}",
+            opaque_binding={"host": effective_host, "port": effective_port},
+        )
+    )
     try:
-        gateway = build_ready_futu_quote_gateway(
-            host=effective_host,
-            port=effective_port,
-            is_option_chain_cache_enabled=False,
-            **provider_kwargs,
+        gateway = quote_port.open_session(
+            effective_route,
+            chain_cache=False,
         )
     except Exception as exc:
         diagnostics["status"] = "source_unavailable"
@@ -165,10 +176,10 @@ def refresh_assigned_stock_quote_snapshots(
         for symbol in symbols:
             try:
                 underlier = normalize_underlier(symbol, base_dir=effective_base_dir)
-                observations = get_underlier_observations(
+                observations = quote_port.get_underlier_observations(
                     gateway, [underlier.code], market=underlier.market,
                     base_dir=effective_state_base_dir, snapshot_limit=limits,
-                    snapshot_batch_size=1, **provider_kwargs,
+                    snapshot_batch_size=1,
                 )
                 observation = observations.get(underlier.code)
                 if observation is None:
@@ -180,10 +191,10 @@ def refresh_assigned_stock_quote_snapshots(
                 diagnostics['received_symbols'].append(symbol)
                 diagnostics['observation_status'][symbol] = {
                     key: evidence.get(key) for key in ('status', 'reason_code', 'market_state', 'observed_at_utc')}
-                snapshot = get_stock_valuation_quote(
+                snapshot = quote_port.get_stock_valuation_quote(
                     gateway, symbol=symbol, underlier=underlier, observation=observation,
                     base_dir=effective_state_base_dir, calendar_cache=calendars,
-                    history_limit=fetch_limits.history_kline, now_ms=now_ms, **provider_kwargs,
+                    history_limit=fetch_limits.history_kline, now_ms=now_ms,
                 )
                 reason = assigned_stock_quote_unavailable_reason(snapshot, int(now_ms()))
                 if reason is None:

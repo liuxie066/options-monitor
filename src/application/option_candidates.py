@@ -28,11 +28,15 @@ from src.application.config_profiles import apply_profiles
 from src.application.config_sections import resolve_templates_config, resolve_watchlist_config
 from src.application.covered_call_strategy_risk import resolve_covered_call_underwriting_config
 from src.application.earnings_calendar import earnings_calendar_scan_date
-from src.application.market_data_provider import (
-    resolve_market_data_provider, provider_by_name,
-    open_quote_gateway as build_ready_futu_quote_gateway, fetch_symbol_request,
+from src.application.provider_admission import (
+    market_data_source,
+    new_option_query_cache,
+    resolve_market_data_provider_name,
+    resolve_market_quote_port,
+    resolve_option_chain_port,
 )
-from src.application.opend_symbol_fetching import FetchSymbolRequest
+from src.ports.market_quote import MarketQuoteRoute
+from src.ports.option_chain import SymbolOptionChainRequest
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.runtime_config_freshness import RuntimeConfigFreshnessError, ensure_runtime_config_freshness
@@ -135,9 +139,10 @@ class PreparedQuery:
     query: dict
     config: Any
     filters: dict
-    endpoint: tuple[str, int]
+    endpoint: tuple[Any, Any]
     query_date: date
     market_data_provider: str = "opend"
+    route: MarketQuoteRoute | None = None
 
 
 def _prepare(query: dict, context: QueryContext, now: datetime) -> PreparedQuery:
@@ -182,17 +187,27 @@ def _prepare(query: dict, context: QueryContext, now: datetime) -> PreparedQuery
         raise ValueError("configured strike range reversed")
     if not (1 <= policy.min_dte <= policy.max_dte <= 365):
         raise AgentToolError(code="QUERY_RANGE_EXCEEDED", message="configured DTE outside query resource bounds")
-    provider = resolve_market_data_provider(config)
-    route = provider.resolve_quote_route(config, config_key=market, symbol=symbol)
+    quote_port = resolve_market_quote_port(config)
+    route = quote_port.resolve_route(config, config_key=market, symbol=symbol)
     if not route.ok:
         raise ValueError(f"quote_route_{route.status}")
+    route_host = route.opaque_binding.get("host")
+    route_port = route.opaque_binding.get("port")
     filters = {"strike": query.get("strike"), "min_strike": policy.min_strike, "max_strike": policy.max_strike,
                "dte": [policy.min_dte, policy.max_dte],
                "strike_source": "request" if "strike" in query else "config",
                "dte_source": "request" if "dte" in query else "config",
                "max_abs_delta": policy.max_abs_delta,
                "max_abs_delta_source": "request" if "max_abs_delta" in query else "config"}
-    return PreparedQuery(query, policy, filters, (route.host, route.port), earnings_calendar_scan_date(query["market"], now), provider.name)
+    return PreparedQuery(
+        query,
+        policy,
+        filters,
+        (route_host, route_port),
+        earnings_calendar_scan_date(query["market"], now),
+        quote_port.provider_name,
+        route=route,
+    )
 
 
 _PUBLIC_POLICY_KEYS = {
@@ -282,7 +297,7 @@ def prepare_public_query(query: dict, public_policy: dict, quote_route: dict, no
     limit = query.get("limit", 10)
     if type(limit) is not int or not 1 <= limit <= 50:
         raise AgentToolError(code="INPUT_ERROR", message="limit must be an integer within 1..50")
-    provider = provider_by_name(quote_route["market_data_provider"])
+    provider_name = resolve_market_data_provider_name({"market_data": {"provider": quote_route["market_data_provider"]}})
     filters = {
         "strike": strike, "min_strike": policy.min_strike, "max_strike": policy.max_strike,
         "dte": [policy.min_dte, policy.max_dte],
@@ -297,8 +312,15 @@ def prepare_public_query(query: dict, public_policy: dict, quote_route: dict, no
     prepared_query = {"symbol": symbol, "market": market, "strategy": strategy, "limit": limit}
     if requested_range is not None:
         prepared_query["abs_delta_range"] = [min_abs_delta, policy.max_abs_delta]
+    public_route = MarketQuoteRoute(
+        provider=provider_name,
+        source=market_data_source(provider_name),
+        status="ok",
+        route_key=(str(quote_route.get("route_key")).strip() if quote_route.get("route_key") else f"{host}:{port}"),
+        opaque_binding={"host": host, "port": port},
+    )
     return PreparedQuery(prepared_query, policy, filters, (host, port),
-                         earnings_calendar_scan_date(market, now), provider.name)
+                         earnings_calendar_scan_date(market, now), provider_name, route=public_route)
 
 
 def evaluate_public_candidates(prepared: PreparedQuery, bundle: dict, fx: dict, index: int, now: datetime) -> dict:
@@ -518,7 +540,6 @@ def _earnings_summary(result: dict) -> None:
 def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], dict]:
     """Keep completed financial decisions even if the annotation/provider worker stalls."""
     from src.application.read_execution import RunStopped, bounded_call
-    from src.application.opend_symbol_fetching import QueryFetchCache
 
     queries = normalize_queries(payload)
     context = _context.get()
@@ -579,16 +600,46 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
                 item = prepared[index]
                 with lock:
                     preliminary[index]["reason_codes"] = ["budget_exhausted"]
-                key = (item.market_data_provider, *item.endpoint, query["symbol"], item.query_date)
+                item_route = item.route or MarketQuoteRoute(
+                    provider=item.market_data_provider,
+                    source=market_data_source(item.market_data_provider),
+                    status="ok",
+                    opaque_binding={"host": item.endpoint[0], "port": item.endpoint[1]},
+                )
+                route_iso = item_route.isolation_key()
+                key = (route_iso, query["symbol"], item.query_date)
                 if key not in bundles:
-                    peers = [peer for peer in prepared.values() if (peer.market_data_provider, *peer.endpoint, peer.query["symbol"], peer.query_date) == key]
-                    connection_key = (item.market_data_provider, *item.endpoint)
+                    peers = [
+                        peer
+                        for peer in prepared.values()
+                        if (
+                            (
+                                peer.route
+                                or MarketQuoteRoute(
+                                    provider=peer.market_data_provider,
+                                    source=market_data_source(peer.market_data_provider),
+                                    status="ok",
+                                    opaque_binding={"host": peer.endpoint[0], "port": peer.endpoint[1]},
+                                )
+                            ).isolation_key(),
+                            peer.query["symbol"],
+                            peer.query_date,
+                        )
+                        == key
+                    ]
+                    connection_key = route_iso
+                    quote_port = resolve_market_quote_port(provider=item.market_data_provider)
+                    chain_port = resolve_option_chain_port(provider=item.market_data_provider)
                     if connection_key not in gateways:
                         check()
                         connect_start = time.monotonic()
                         try:
-                            gateway = build_ready_futu_quote_gateway(market_data_provider=item.market_data_provider, host=item.endpoint[0], port=item.endpoint[1],
-                                is_option_chain_cache_enabled=True, deadline=work_deadline, cancelled=cancelled)
+                            gateway = quote_port.open_session(
+                                item_route,
+                                chain_cache=True,
+                                deadline=work_deadline,
+                                cancelled=cancelled,
+                            )
                         except Exception:
                             check()
                             result = _empty_result(query, index, start_time)
@@ -598,16 +649,39 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
                         gateways[connection_key] = gateway
                         diagnostics["connection_ms"] = diagnostics.get("connection_ms", 0) + round((time.monotonic() - connect_start) * 1000)
                         check()
-                    request = FetchSymbolRequest(symbol=query["symbol"], host=item.endpoint[0], port=item.endpoint[1],
-                        base_dir=runtime, gateway=gateways[connection_key], market_data_provider=item.market_data_provider, option_types=",".join(sorted({peer.query["strategy"].removeprefix("short_") for peer in peers})),
-                        min_dte=min(peer.config.min_dte for peer in peers), max_dte=max(peer.config.max_dte for peer in peers),
-                        include_realized_volatility=True, chain_cache=True, allow_closed_market_reference=True,
-                        deadline=work_deadline, cancelled=cancelled, query_cache=fetch_caches.setdefault(item.market_data_provider, QueryFetchCache()),
-                        query_filters=[{"option_type": peer.query["strategy"].removeprefix("short_"),
-                                        "min_strike": peer.config.min_strike, "max_strike": peer.config.max_strike,
-                                        "min_dte": peer.config.min_dte, "max_dte": peer.config.max_dte} for peer in peers])
+                    request = SymbolOptionChainRequest(
+                        symbol=query["symbol"],
+                        market_data_provider=item.market_data_provider,
+                        route=item_route,
+                        payload={
+                            "base_dir": runtime,
+                            "gateway": gateways[connection_key],
+                            "option_types": ",".join(sorted({peer.query["strategy"].removeprefix("short_") for peer in peers})),
+                            "min_dte": min(peer.config.min_dte for peer in peers),
+                            "max_dte": max(peer.config.max_dte for peer in peers),
+                            "include_realized_volatility": True,
+                            "chain_cache": True,
+                            "allow_closed_market_reference": True,
+                            "deadline": work_deadline,
+                            "cancelled": cancelled,
+                            "query_cache": fetch_caches.setdefault(
+                                item.market_data_provider,
+                                new_option_query_cache(provider=item.market_data_provider),
+                            ),
+                            "query_filters": [
+                                {
+                                    "option_type": peer.query["strategy"].removeprefix("short_"),
+                                    "min_strike": peer.config.min_strike,
+                                    "max_strike": peer.config.max_strike,
+                                    "min_dte": peer.config.min_dte,
+                                    "max_dte": peer.config.max_dte,
+                                }
+                                for peer in peers
+                            ],
+                        },
+                    )
                     fetch_start = time.monotonic()
-                    bundles[key] = fetch_symbol_request(request)
+                    bundles[key] = dict(chain_port.fetch_symbol_chain(request))
                     diagnostics["fetch_ms"] = diagnostics.get("fetch_ms", 0) + round((time.monotonic() - fetch_start) * 1000)
                     fetch_meta = bundles[key].get("meta", {})
                     for field in ("opend_call_count", "expiration_opend_calls", "snapshot_opend_call_count", "spot_snapshot_opend_calls", "spot_market_state_opend_calls", "expiration_cache_hits", "rate_gate_wait_sec", "option_codes"):
@@ -689,8 +763,18 @@ def option_candidates_tool(payload: dict[str, Any]) -> tuple[dict, list[str], di
     return result
 
 
+def _route_isolation_key(prepared: PreparedQuery) -> str:
+    route = prepared.route or MarketQuoteRoute(
+        provider=prepared.market_data_provider,
+        source=market_data_source(prepared.market_data_provider),
+        status="ok",
+        opaque_binding={"host": prepared.endpoint[0], "port": prepared.endpoint[1]},
+    )
+    return route.isolation_key()
+
+
 def _earnings_key(prepared: PreparedQuery) -> tuple:
-    return (*prepared.endpoint, prepared.query["market"], prepared.query_date, prepared.market_data_provider)
+    return (_route_isolation_key(prepared), prepared.query["market"], prepared.query_date, prepared.market_data_provider)
 
 
 def _collect_earnings(prepared, results, gateways, requests, intervals, lock, closed, deadline, cancelled):
@@ -704,9 +788,9 @@ def _collect_earnings(prepared, results, gateways, requests, intervals, lock, cl
         if cancelled() or time.monotonic() >= deadline:
             return
         scan_at = _now()
-        if earnings_calendar_scan_date(key[2], scan_at) != key[3]:
+        if earnings_calendar_scan_date(key[1], scan_at) != key[2]:
             continue
-        request = {"market": key[2], "scan_date": key[3], "scan_at_utc": scan_at,
+        request = {"market": key[1], "scan_date": key[2], "scan_at_utc": scan_at,
                    "expirations_by_underlier": {code: sorted(values) for code, values in expirations.items()}}
         with lock:
             if closed[0]:
@@ -723,7 +807,7 @@ def _collect_earnings(prepared, results, gateways, requests, intervals, lock, cl
                 copied["events"] = [dict(event) for event in observation["events"]]
                 intervals[group].append(copied)
 
-        provider_by_name(key[4]).fetch_earnings_calendar(gateway=gateways[(key[4], *key[:2])], **request,
+        resolve_market_quote_port(provider=key[3]).fetch_earnings_calendar(gateway=gateways[key[0]], **request,
                                       deadline=deadline, cancelled=cancelled, on_interval=accept)
 
 

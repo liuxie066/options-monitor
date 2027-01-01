@@ -10,7 +10,7 @@ import sys
 from typing import Any, Callable, Mapping
 from src.application.runtime_trigger_context import resolve_tick_deadline, tick_subprocess_env
 from src.infrastructure.external_services import run_command
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 
 from domain.domain.candidate_defaults import (
     DEFAULT_SELL_CALL_WINDOW,
@@ -47,8 +47,13 @@ from src.application.watchlist_runtime_config import (
 from src.infrastructure.io_utils import atomic_write_json
 from src.application.payload_helpers import required_text
 from src.application.opend_utils import normalize_underlier
-from src.application.opend_market_snapshot_fetching import trading_calendar_dates
-from src.application.market_data_provider import resolve_market_data_provider, provider_by_name, market_data_source
+from domain.domain.performance.strategy_evaluation import trading_calendar_dates
+from src.application.provider_admission import (
+    market_data_source,
+    resolve_market_data_provider_name,
+    resolve_market_quote_port,
+)
+from src.ports.market_quote import MarketQuoteRoute
 from src.application.required_data_plan_identity import (
     build_required_data_expected_fetch_contract,
     required_data_plan_id,
@@ -110,21 +115,26 @@ def enrich_close_advice_required_data_plan(
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     plan = load_close_advice_required_data_plan(path=plan_path, expected_run_id=expected_run_id)
-    provider = provider_by_name(plan.get("market_data_provider", "opend"))
-    if gateway_factory is None:
-        gateway_factory = provider.open_quote_gateway
-    groups: dict[tuple[str, str, int, int], list[dict[str, Any]]] = {}
+    provider = str(plan.get("market_data_provider") or "opend").strip().lower()
+    quote_port = resolve_market_quote_port(provider=provider)
+    groups: dict[tuple[str, str, int, str, int], list[dict[str, Any]]] = {}
     for account in plan["accounts"].values():
         for requirement in account.get("requirements") or []:
             binding = requirement.get("fetch_binding") or {}
             if requirement.get("planning_status") != "ready" or not binding:
                 continue
+            b_host = str(binding.get("host") or "").strip()
+            b_port = int(binding["port"]) if binding.get("port") not in (None, "") else 0
+            b_route_key = str(binding.get("route_key") or "").strip()
             key = (
-                str(requirement["market"]), str(binding["host"]), int(binding["port"]),
+                str(requirement["market"]),
+                b_host,
+                b_port,
+                b_route_key,
                 date.fromisoformat(requirement["expiration"]).year,
             )
             groups.setdefault(key, []).append(requirement)
-    for (market, host, port, _year), requirements in groups.items():
+    for (market, host, port, route_key, _year), requirements in groups.items():
         start = date.fromisoformat(plan["as_of_market_dates"][market])
         end = max(date.fromisoformat(item["expiration"]) for item in requirements)
         calendar: dict[str, Any] = {
@@ -138,12 +148,30 @@ def enrich_close_advice_required_data_plan(
         try:
             check_fetch_control(deadline, cancelled)
             try:
-                gateway = gateway_factory(host=host, port=port)
+                if gateway_factory is not None:
+                    gateway = gateway_factory(host=host, port=port)
+                else:
+                    binding0 = requirements[0].get("fetch_binding") or {}
+                    route_source = str(binding0.get("source") or quote_port.source_name()).strip() or quote_port.source_name()
+                    opaque: dict[str, Any] = (
+                        {"host": host, "port": port}
+                        if (provider == "opend" or (host and port > 0))
+                        else {}
+                    )
+                    route = MarketQuoteRoute(
+                        provider=quote_port.provider_name,
+                        source=route_source,
+                        status="ok",
+                        route_key=(route_key or None),
+                        opaque_binding=opaque,
+                    )
+                    gateway = quote_port.open_session(route)
                 if end.year != start.year:
                     raise ValueError("calendar_cross_year_unsupported")
-                response = provider.get_trading_days_with_receipt(
+                receipt = quote_port.get_trading_days(
                     gateway, market=market, start=start.isoformat(), end=end.isoformat(), **controls,
                 )
+                response = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
                 dates = trading_calendar_dates(response, start=start, end=end)
                 calendar.update({
                     "trading_calendar_status": "ok",
@@ -165,7 +193,7 @@ def enrich_close_advice_required_data_plan(
                       "quote_rights_underlier": "UNKNOWN", "quote_rights_option": "UNKNOWN"}
             if gateway is not None:
                 try:
-                    response = provider.get_quote_rights(gateway, market=market, **controls)
+                    response = quote_port.get_quote_rights(gateway, market=market, **controls)
                     if isinstance(response, Mapping) and response.get("market") == market:
                         allowed = {"LV1", "LV2", "LV3", "BMP", "NO", "SF"}
                         rights["quote_rights_status"] = "ok" if response.get("status") == "ok" else "unavailable"
@@ -189,7 +217,7 @@ def enrich_close_advice_required_data_plan(
                     states_by_symbol[symbol] = None
                     try:
                         code = normalize_underlier(symbol).code
-                        state_rows = _provider_rows(provider.get_market_state(gateway, [code], **controls))
+                        state_rows = _provider_rows(quote_port.get_market_state(gateway, [code], **controls))
                         received = datetime.now(timezone.utc)
                         matching = [row for row in state_rows if str(row.get("code") or "") == code]
                         if len(matching) == 1:
@@ -576,7 +604,7 @@ def build_close_advice_required_data_plan(
 
     payload = {
         "schema_version": CLOSE_ADVICE_REQUIRED_DATA_PLAN_SCHEMA,
-        "market_data_provider": resolve_market_data_provider(base_config).name,
+        "market_data_provider": resolve_market_data_provider_name(base_config),
         "run_id": run_id_norm,
         "run_started_at_utc": _utc_iso(run_started_at_utc),
         "as_of_market_dates": {market: day.isoformat() for market, day in market_dates.items()},
@@ -593,11 +621,13 @@ def resolve_position_fetch_binding(
     roll_option_type: str | None = None,
 ) -> tuple[dict[str, Any] | None, str | None]:
     symbol_norm = canonical_symbol(symbol) or str(symbol or "").strip().upper()
+    provider = resolve_market_data_provider_name(base_config)
     for scope, config in (
         ("account", account_config),
         ("base", base_config),
     ):
         profiles = resolve_templates_config(dict(config))
+        matches: list[dict[str, Any]] = []
         for raw in resolve_watchlist_config(dict(config)):
             if not isinstance(raw, dict):
                 continue
@@ -609,8 +639,12 @@ def resolve_position_fetch_binding(
             candidate = canonical_symbol(resolved.get("symbol")) or str(
                 resolved.get("symbol") or ""
             ).strip().upper()
-            if candidate != symbol_norm:
-                continue
+            if candidate == symbol_norm:
+                matches.append(resolved)
+        if not matches:
+            continue
+        if provider == "opend":
+            resolved = matches[0]
             fetch_cfg = (
                 resolved.get("fetch")
                 if isinstance(resolved.get("fetch"), Mapping)
@@ -621,11 +655,10 @@ def resolve_position_fetch_binding(
             port = _positive_int(fetch_cfg.get("port"))
             if not (raw_source and host and port is not None):
                 return None, "required_data_symbol_config_missing"
-            provider = resolve_market_data_provider(base_config).name
             source = normalize_fetch_source(market_data_source(provider, raw_source))
-            if provider == "opend" and not is_futu_fetch_source(source):
+            if not is_futu_fetch_source(source):
                 return None, "required_data_symbol_source_unsupported"
-            binding_payload = {
+            binding_payload: dict[str, Any] = {
                 "source": source,
                 "host": host,
                 "port": port,
@@ -640,6 +673,45 @@ def resolve_position_fetch_binding(
                 side_cfg = resolved.get("sell_call" if roll_option_type == "call" else "sell_put")
                 binding["roll_max_dte"] = resolve_candidate_window(side_cfg, defaults=defaults).max_dte
             return binding, None
+
+        quote_port = resolve_market_quote_port(provider=provider)
+        resolved_bindings: list[tuple[dict[str, Any], dict[str, Any]]] = []
+        for resolved in matches:
+            route = quote_port.resolve_route(
+                {
+                    "market_data": {"provider": provider},
+                    "symbols": [dict(resolved)],
+                },
+                symbol=symbol_norm,
+            )
+            if not route.ok:
+                return (
+                    None,
+                    "required_data_route_conflict"
+                    if route.status == "conflict"
+                    else "required_data_symbol_config_missing",
+                )
+            source = normalize_fetch_source(route.source)
+            route_key = route.neutral_route_key()
+            binding_payload = {
+                "source": source,
+                "route_key": route_key,
+            }
+            resolved_bindings.append((binding_payload, resolved))
+        distinct_ids = {canonical_sha256(bp) for bp, _ in resolved_bindings}
+        if len(distinct_ids) > 1:
+            return None, "required_data_route_conflict"
+        binding_payload, resolved = resolved_bindings[0]
+        binding = {
+            **binding_payload,
+            "config_scope": scope,
+            "binding_id": canonical_sha256(binding_payload),
+        }
+        if roll_option_type in {"put", "call"}:
+            defaults = DEFAULT_SELL_CALL_WINDOW if roll_option_type == "call" else DEFAULT_SELL_PUT_WINDOW
+            side_cfg = resolved.get("sell_call" if roll_option_type == "call" else "sell_put")
+            binding["roll_max_dte"] = resolve_candidate_window(side_cfg, defaults=defaults).max_dte
+        return binding, None
     return None, "required_data_symbol_config_missing"
 
 

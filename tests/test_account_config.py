@@ -274,3 +274,220 @@ def test_parse_option_message_accepts_configured_account_labels() -> None:
 
     assert parse_account("成交 accountA账户", accounts=["accountA"]) == "accounta"
     assert parse_account("成交 lx", accounts=["accountA"]) is None
+
+
+@pytest.mark.parametrize("mode", ["market_opend_disabled", "fixture_provider"])
+def test_offline_broker_binding_projection_never_loads_market_plugin_or_leaks_non_opend_endpoint(
+    monkeypatch: pytest.MonkeyPatch, mode: str,
+) -> None:
+    from src.application import plugin_runtime
+    from src.application.account_config import resolve_account_broker_binding_sets
+
+    def forbid_require(plugin_id: str, *args, **kwargs):
+        pytest.fail(f"offline broker binding projection must not call require_plugin({plugin_id!r})")
+
+    monkeypatch.setattr(plugin_runtime, "require_plugin", forbid_require)
+    if mode == "market_opend_disabled":
+        orig_installed = plugin_runtime.plugin_installed
+        monkeypatch.setattr(
+            plugin_runtime,
+            "plugin_installed",
+            lambda pid: False if pid == "market-opend" else orig_installed(pid),
+        )
+    market_block = {"provider": "fixture"} if mode == "fixture_provider" else {"provider": "opend"}
+
+    # 1. Explicit cross-market union
+    us_cfg = {
+        "_generated": {"market": "us"},
+        "market_data": market_block,
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"host": "broker.local", "port": 11112, "account_id": "1001", "trd_env": "REAL"}}
+        },
+        "symbols": [{"symbol": "NVDA", "fetch": {"source": "fixture", "host": "non-opend.invalid", "port": 9999}}],
+    }
+    hk_cfg = {
+        "_generated": {"market": "hk"},
+        "market_data": market_block,
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"host": "broker.local", "port": 11112, "account_id": "1002", "trd_env": "REAL"}}
+        },
+        "symbols": [{"symbol": "0700.HK", "fetch": {"source": "fixture", "host": "non-opend.invalid", "port": 9999}}],
+    }
+    binding = resolve_account_broker_binding_sets([("us", us_cfg), ("hk", hk_cfg)])["lx"]
+    assert binding.ok is True
+    assert binding.required_account_ids == ("1001", "1002")
+    assert (binding.host, binding.port, binding.trd_env) == ("broker.local", 11112, "REAL")
+
+    # 2. Legacy single-Futu projection: ignores non-OpenD symbol endpoint (no endpoint leak!)
+    legacy_non_opend_only = {
+        "_generated": {"market": "us"},
+        "market_data": market_block,
+        "accounts": ["lx"],
+        "account_settings": {"lx": {"type": "futu", "futu": {"account_id": "1001"}}},
+        "symbols": [{"symbol": "NVDA", "fetch": {"source": "fixture", "host": "non-opend.invalid", "port": 9999}}],
+    }
+    leaked_check = resolve_account_broker_binding_sets([("us", legacy_non_opend_only)])["lx"]
+    assert leaked_check.ok is False
+    assert leaked_check.host is None and leaked_check.port is None
+
+    # 3. Legacy single-Futu projection from offline portfolio.futu still works offline
+    legacy_ok = {
+        "_generated": {"market": "us"},
+        "market_data": market_block,
+        "accounts": ["lx"],
+        "account_settings": {"lx": {"type": "futu", "futu": {"account_id": "1001"}}},
+        "portfolio": {"futu": {"host": "broker.legacy", "port": 11113}},
+        "symbols": [{"symbol": "NVDA", "fetch": {"source": "fixture", "host": "non-opend.invalid", "port": 9999}}],
+    }
+    legacy_binding = resolve_account_broker_binding_sets([("us", legacy_ok)])["lx"]
+    assert legacy_binding.ok is True
+    assert (legacy_binding.host, legacy_binding.port) == ("broker.legacy", 11113)
+    assert legacy_binding.members[0].authority_source == "legacy_single_futu_projection"
+
+    # 4. Multi-account shared endpoint conflict
+    conflict_cfg = {
+        "_generated": {"market": "us"},
+        "market_data": market_block,
+        "accounts": ["lx", "sy"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"host": "shared", "port": 11111, "account_id": "1001", "trd_env": "REAL"}},
+            "sy": {"type": "futu", "futu": {"host": "shared", "port": 11111, "account_id": "1002", "trd_env": "REAL"}},
+        },
+    }
+    conflicts = resolve_account_broker_binding_sets([("us", conflict_cfg)])
+    assert conflicts["lx"].status == "conflict"
+    assert conflicts["sy"].status == "conflict"
+
+
+def test_finding05_offline_projection_and_broker_settings_agree_on_non_opend_omitted_source(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Finding 05: omitted local fetch.source under non-OpenD provider must never leak into Futu broker settings."""
+    from src.application import plugin_runtime
+    from src.application.account_config import resolve_account_broker_binding_sets
+    from src.application.broker_identity import infer_futu_broker_settings_offline
+    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.application.provider_admission import (
+        open_broker_trade_history_port,
+        require_broker_portfolio_port,
+    )
+    from src.ports.errors import PortRouteUnavailableError
+
+    def _forbid_market_opend(plugin_id: str):
+        if plugin_id == "market-opend":
+            raise AssertionError("market-opend plugin must not be loaded by offline broker projection")
+        return orig_require(plugin_id)
+
+    orig_require = plugin_runtime.require_plugin
+    monkeypatch.setattr(plugin_runtime, "require_plugin", _forbid_market_opend)
+
+    cfg_omitted_source = {
+        "_resolved": {"market": "us"},
+        "market_data": {"provider": "fixture"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "123", "trd_env": "REAL"}},
+        },
+        "symbols": [
+            {"symbol": "NVDA", "fetch": {"host": "non-opend.invalid", "port": 9999}},
+        ],
+    }
+
+    binding = resolve_account_broker_binding_sets([("us", cfg_omitted_source)])["lx"]
+    inferred_offline = infer_futu_broker_settings_offline(cfg_omitted_source, account="lx")
+    inferred_portfolio = infer_futu_portfolio_settings(cfg_omitted_source, account="lx")
+
+    assert binding.ok is False
+    assert binding.host is None and binding.port is None
+    assert inferred_offline.get("host") is None and inferred_offline.get("port") is None
+    assert inferred_portfolio == inferred_offline
+
+    # Pre-connection admission must fail closed rather than falling back to localhost:11111 or non-opend.invalid
+    built: list[dict] = []
+    monkeypatch.setattr(
+        "src.infrastructure.futu_gateway.build_ready_futu_broker_gateway",
+        lambda **kw: built.append(kw) or (_ for _ in ()).throw(AssertionError("must not connect")),
+    )
+    with pytest.raises(PortRouteUnavailableError):
+        open_broker_trade_history_port(cfg_omitted_source, account="lx", broker_id="futu")
+    port = require_broker_portfolio_port(cfg_omitted_source, account="lx", broker_id="futu")
+    with pytest.raises(PortRouteUnavailableError):
+        port.fetch_daily_cash_flows(physical_account_id="123", environment="REAL", clearing_date="2026-12-29")
+    assert built == []
+
+    # Multi-Futu runtime without portfolio.futu must not borrow symbol fetch endpoint for incomplete account
+    cfg_multi_futu_no_portfolio = {
+        "_resolved": {"market": "us"},
+        "accounts": ["lx", "sy"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "123", "trd_env": "REAL"}},
+            "sy": {"type": "futu", "futu": {"account_id": "456", "trd_env": "REAL", "host": "sy.local", "port": 11112}},
+        },
+        "symbols": [{"symbol": "NVDA", "fetch": {"source": "opend", "host": "127.0.0.1", "port": 11111}}],
+    }
+    lx_multi = infer_futu_broker_settings_offline(cfg_multi_futu_no_portfolio, account="lx")
+    assert lx_multi.get("host") is None and lx_multi.get("port") is None
+    sy_multi = infer_futu_broker_settings_offline(cfg_multi_futu_no_portfolio, account="sy")
+    assert (sy_multi.get("host"), sy_multi.get("port")) == ("sy.local", 11112)
+
+    # Multi-Futu runtime WITH explicit shared portfolio.futu:
+    # - Physical-binding-required entrypoints (account_config, infer_futu_broker_settings_offline default,
+    #   provider_admission, agent_tools/withdrawals, assignment_cash_notification, wheel/capacity)
+    #   MUST fail closed on incomplete multi-Futu account `lx` with ZERO broker gateway construction.
+    # - Complete explicit account `sy` still resolves sy.local:11112.
+    # - Ordinary shared portfolio loading (`infer_futu_portfolio_settings`) retains legacy shared portfolio.futu.
+    cfg_multi_futu_shared = {
+        **cfg_multi_futu_no_portfolio,
+        "portfolio": {"futu": {"host": "shared.broker", "port": 11111}},
+    }
+    binding_lx_shared = resolve_account_broker_binding_sets([("us", cfg_multi_futu_shared)])["lx"]
+    binding_sy_shared = resolve_account_broker_binding_sets([("us", cfg_multi_futu_shared)])["sy"]
+    assert binding_lx_shared.ok is False and binding_lx_shared.host is None and binding_lx_shared.port is None
+    assert binding_sy_shared.ok is True and (binding_sy_shared.host, binding_sy_shared.port) == ("sy.local", 11112)
+
+    lx_strict = infer_futu_broker_settings_offline(cfg_multi_futu_shared, account="lx")
+    sy_strict = infer_futu_broker_settings_offline(cfg_multi_futu_shared, account="sy")
+    assert lx_strict.get("host") is None and lx_strict.get("port") is None
+    assert (sy_strict.get("host"), sy_strict.get("port")) == ("sy.local", 11112)
+
+    # Ordinary portfolio loading preserves explicit shared portfolio.futu while still preserving per-account overrides
+    lx_ordinary = infer_futu_portfolio_settings(cfg_multi_futu_shared, account="lx")
+    sy_ordinary = infer_futu_portfolio_settings(cfg_multi_futu_shared, account="sy")
+    assert (lx_ordinary.get("host"), lx_ordinary.get("port")) == ("shared.broker", 11111)
+    assert (sy_ordinary.get("host"), sy_ordinary.get("port")) == ("sy.local", 11112)
+
+    # Single-Futu runtime with explicit portfolio.futu inherits shared broker base everywhere
+    cfg_single_futu_shared = {
+        "_resolved": {"market": "us"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "123", "trd_env": "REAL"}},
+        },
+        "portfolio": {"futu": {"host": "shared.broker", "port": 11111}},
+    }
+    single_binding = resolve_account_broker_binding_sets([("us", cfg_single_futu_shared)])["lx"]
+    single_strict = infer_futu_broker_settings_offline(cfg_single_futu_shared, account="lx")
+    assert single_binding.ok is True and (single_binding.host, single_binding.port) == ("shared.broker", 11111)
+    assert (single_strict.get("host"), single_strict.get("port")) == ("shared.broker", 11111)
+
+    # Physical-binding-required entrypoints must NOT construct any broker gateway on multi-Futu conflict `lx`
+    built.clear()
+    with pytest.raises(PortRouteUnavailableError):
+        open_broker_trade_history_port(cfg_multi_futu_shared, account="lx", broker_id="futu")
+    port_conflict = require_broker_portfolio_port(cfg_multi_futu_shared, account="lx", broker_id="futu")
+    with pytest.raises(PortRouteUnavailableError):
+        port_conflict.fetch_daily_cash_flows(physical_account_id="123", environment="REAL", clearing_date="2026-12-29")
+    from src.application.agent_tools import withdrawals as withdrawal_tool
+    monkeypatch.setattr(withdrawal_tool, "load_runtime_config", lambda **_kw: (None, cfg_multi_futu_shared))
+    with pytest.raises(ValueError, match="host/port binding unavailable"):
+        withdrawal_tool.handle({
+            "account": "lx",
+            "record_id": "pm1",
+            "action": "settle",
+            "flow_ids": ["f1"],
+            "reason": "test",
+            "actor": "operator",
+        })
+    assert built == []

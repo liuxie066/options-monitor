@@ -170,9 +170,9 @@ def test_d1_real_planning_prefetch_seal_and_frozen_consumption(tmp_path, monkeyp
     fixture._patch_prefetch_sources(monkeypatch, watchlist=watchlist)
     fixture._silence_source_snapshot_events(monkeypatch)
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **kwargs: ({}, set()))
-    monkeypatch.setattr(prefetch, "prefetch_market_earnings_calendars", lambda **kwargs: {})
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 100.0)
-    monkeypatch.setattr(planning, "list_option_expirations", discover)
+    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **kwargs: {})
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", discover)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 8, 4))
     monkeypatch.setattr(prefetch, "fetch_symbol", fetch)
     root, path = frozen._workspace(tmp_path)
@@ -202,11 +202,11 @@ def test_d1_failed_directory_retains_blocked_rv_demand_without_widening_exact_fe
     from datetime import date
     from tests import test_required_data_fetch_planning as fixture
     from src.application import required_data_planning as planning, opend_utils
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 8, 4))
     def failed(*args, **kwargs):
         raise TimeoutError("directory timed out")
-    monkeypatch.setattr(planning, "list_option_expirations", failed)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", failed)
     plan = fixture._plan(
         tmp_path, wheel_put_cfg={"enabled": True, "min_dte": 7, "max_dte": 50,
                                   "requires_realized_volatility": True},

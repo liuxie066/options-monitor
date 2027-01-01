@@ -201,7 +201,7 @@ def test_close_advice_bounded_entry_keeps_provider_in_sealed_plan(monkeypatch, t
         assert requirement["trading_calendar_input_hash"]
     assert requirement["market_state_after_snapshot"] == "MORNING"
     assert requirement["market_state_received_at_utc"]
-    assert [name for name, _ in provider.calls] == ["open", "calendar", "state"]
+    assert [name for name, _ in provider.calls] == ["route", "open", "calendar", "state", "route"]
     assert provider.closed == [True]
 
 
@@ -242,7 +242,7 @@ def test_scenario_provider_failure_closes_without_opend_fallback(monkeypatch, tm
 def test_scenario_alternate_missing_route_never_uses_broker_endpoint(monkeypatch):
     provider = install(monkeypatch, ConsumerProvider())
     monkeypatch.setattr(provider, "resolve_quote_route", lambda config: SimpleNamespace(status="missing"))
-    monkeypatch.setattr(scenario, "infer_futu_portfolio_settings",
+    monkeypatch.setattr("src.application.broker_identity.infer_futu_broker_settings_offline",
                         lambda *a, **kw: pytest.fail("alternate used broker endpoint"))
     quotes, warnings = scenario._read_futu_quotes(["NVDA"],
         runtime_config={"market_data": {"provider": "fixture"}}, contexts={"lx": {}})

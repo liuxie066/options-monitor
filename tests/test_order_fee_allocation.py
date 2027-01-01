@@ -270,7 +270,7 @@ def test_cli_uses_existing_store_and_confirmation_gate(fixture, tmp_path, capsys
     def forbidden_provider(*args, **kwargs):
         calls.append("provider")
         raise AssertionError("no provider query allowed")
-    monkeypatch.setattr(trade_events, "OpenDHistoryDealClient", forbidden_provider)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", forbidden_provider)
     assert trade_events.main(["fees-allocate", "--request", str(file)]) == 0
     preview = json.loads(capsys.readouterr().out)
     assert preview["dry_run"] and calls == []

@@ -30,8 +30,16 @@ if str(repo_base) not in sys.path:
 from domain.domain.trade_account_identity import extract_primary_account_id
 from domain.domain.trade_execution import _futu_asset_type, _parse_futu_option_code, execution_source_status
 from src.application.config_loader import load_config
+from src.application.provider_admission import (
+    PluginUnavailableError,
+    open_broker_settlement_ports,
+    open_broker_trade_history_port,
+    open_broker_trade_push_port,
+    project_market_quote_route_offline,
+    require_market_quote_port,
+)
 from src.application.symbol_aliases import symbol_aliases_from_config
-from src.application.trades.futu_detail_lookup import enrich_trade_push_payload_with_account_id
+from src.ports.errors import PortAuthRequiredError, PortCancelledError
 from src.application.trades.account_mapping import resolve_trade_intake_config
 from src.application.trades.normalizer import normalize_trade_deal
 from src.application.trades.resolver import resolve_trade_deal
@@ -60,14 +68,8 @@ from src.application.trades.deal_identity import (
     broker_deal_key, broker_deal_key_from_payload, completed_ledger_execution_events,
     structured_deal_keys_from_ledger_event,
 )
-from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
 from src.application.trades.state_reconcile import (
     reconcile_trade_intake_state, reconciled_source_matches_deal,
-)
-from src.infrastructure.futu_trade_push import (
-    OpenDTradePushListener,
-    TradeIntakeAuthRequired,
-    TradeIntakeStartCancelled,
 )
 from src.application.trades.lifecycle_outbox import (
     MAX_ATTEMPTS,
@@ -81,6 +83,7 @@ from src.application.trades.lifecycle_runtime import (
     ensure_lifecycle_timing_after_intake,
     reconcile_due_lifecycle_cases_for_source,
 )
+from src.application.trades.settlement_attempts import CALLER_CONTROL_EXCEPTIONS
 from src.application.trades.settlement_observation import (
     build_settlement_observation_collector,
 )
@@ -119,7 +122,6 @@ from src.application.trades.inbox import (
     trade_inbox_summary,
 )
 from src.application.opend_fetch_config import opend_fetch_kwargs
-from src.application.futu_quote_routing import resolve_futu_quote_route
 from src.application.ledger.api import (
     open_position_ledger_from_runtime_config,
     open_trade_reconciliation_evidence_repo,
@@ -137,7 +139,6 @@ from src.application.trades.intake import (
 )
 from src.application.write_contract import attach_write_contract, write_control
 from src.infrastructure.io_utils import atomic_write_json, utc_now
-from src.infrastructure.futu_gateway import FutuGateway, build_futu_gateway
 
 
 TRADE_INTAKE_AUTH_REQUIRED_EXIT_CODE = 78
@@ -596,10 +597,20 @@ def _process_payload(
             and allow_external_lookup
             and (stored or {}).get("result_reason") == "broker_deal_status_missing"
         ):
-            lookup = enrich_trade_push_payload_with_account_id(
-                payload, host=host, port=port, futu_account_ids=futu_account_ids,
-                symbol_aliases=symbol_aliases_from_config(config),
+            lookup_port = open_broker_trade_history_port(
+                config,
+                broker_id="futu",
+                route_binding={"host": host, "port": port},
             )
+            try:
+                lookup = lookup_port.enrich_deal_account_identity(
+                    payload,
+                    cfg=config,
+                    physical_account_ids=futu_account_ids,
+                    symbol_aliases=symbol_aliases_from_config(config),
+                )
+            finally:
+                lookup_port.close()
             stored = _record_lookup_evidence(lookup) or stored
             conflict_result = _lookup_conflict_result(lookup, stored, recover_missing_status=True)
             if conflict_result is not None:
@@ -787,10 +798,20 @@ def _process_payload(
             if apply_changes:
                 # Keep state validation ahead of provider work; generic intake rechecks its own snapshot.
                 load_trade_intake_state(state_path)
-            lookup = enrich_trade_push_payload_with_account_id(
-                payload, host=host, port=port, futu_account_ids=futu_account_ids,
-                symbol_aliases=symbol_aliases_from_config(config),
+            lookup_port = open_broker_trade_history_port(
+                config,
+                broker_id="futu",
+                route_binding={"host": host, "port": port},
             )
+            try:
+                lookup = lookup_port.enrich_deal_account_identity(
+                    payload,
+                    cfg=config,
+                    physical_account_ids=futu_account_ids,
+                    symbol_aliases=symbol_aliases_from_config(config),
+                )
+            finally:
+                lookup_port.close()
             observed = _record_lookup_evidence(lookup)
             conflict_result = _lookup_conflict_result(lookup, observed)
             if conflict_result is not None:
@@ -2384,15 +2405,17 @@ def _run_listener_source_loop(
         snapshot_cache=lifecycle_delivery_snapshot_cache,
     )
     stop = stop_event or threading.Event()
-    quote_route = resolve_futu_quote_route(cfg)
+    quote_route = project_market_quote_route_offline(cfg) if settlement_observation_enabled else None
     quote_dependency_error = (
         None
-        if quote_route.ok
+        if (quote_route is None or quote_route.ok)
         else "; ".join(quote_route.errors)
         or f"canonical Futu quote route is {quote_route.status}"
     )
-    settlement_broker_gateway = None
-    settlement_quote_gateway = None
+    settlement_trade_history_port = None
+    settlement_portfolio_port = None
+    settlement_quote_port = None
+    settlement_quote_session = None
     settlement_collector = None
     checkpoint_seal_pending = True
     checkpoint_reason = "process_startup"
@@ -2419,31 +2442,54 @@ def _run_listener_source_loop(
             raise
         checkpoint_seal_pending = False
 
+    def _open_settlement_quote_session() -> Any:
+        nonlocal settlement_quote_session
+        if settlement_quote_session is not None:
+            return settlement_quote_session
+        if settlement_quote_port is None or quote_route is None or not quote_route.ok:
+            return None
+        opened = settlement_quote_port.open_session(
+            quote_route,
+            chain_cache=False,
+        )
+        settlement_quote_session = opened
+        return settlement_quote_session
+
     def _ensure_settlement_gateways() -> None:
-        nonlocal settlement_broker_gateway
-        nonlocal settlement_quote_gateway
+        nonlocal settlement_trade_history_port
+        nonlocal settlement_portfolio_port
+        nonlocal settlement_quote_port
+        nonlocal settlement_quote_session
+        nonlocal quote_dependency_error
         _persist_checkpoint_if_pending()
-        if settlement_broker_gateway is not None:
+        if settlement_trade_history_port is not None:
             return
         try:
-            settlement_broker_gateway = build_futu_gateway(
-                host=host,
-                port=port,
-                is_option_chain_cache_enabled=False,
+            settlement_trade_history_port, settlement_portfolio_port = open_broker_settlement_ports(
+                cfg,
+                account=str(source.get("account") or "") or None,
+                broker_id="futu",
+                route_binding={"host": host, "port": port},
+                eager_receipt_gateway=True,
             )
-            if quote_route.ok:
-                settlement_quote_gateway = build_futu_gateway(
-                    host=str(quote_route.host),
-                    port=int(quote_route.port or 0),
-                    is_option_chain_cache_enabled=False,
-                )
+            if quote_route is not None and quote_route.ok:
+                try:
+                    settlement_quote_port = require_market_quote_port(cfg)
+                except PluginUnavailableError as exc:
+                    quote_dependency_error = str(exc)
+                    settlement_quote_port = None
+                    settlement_quote_session = None
         except Exception:
-            if settlement_broker_gateway is not None:
-                settlement_broker_gateway.close()
-            if settlement_quote_gateway is not None:
-                settlement_quote_gateway.close()
-            settlement_broker_gateway = None
-            settlement_quote_gateway = None
+            if settlement_trade_history_port is not None:
+                settlement_trade_history_port.close()
+            if settlement_portfolio_port is not None:
+                settlement_portfolio_port.close()
+            if settlement_quote_session is not None:
+                settlement_quote_session.close()
+            settlement_trade_history_port = None
+            settlement_portfolio_port = None
+            settlement_quote_port = None
+            settlement_quote_session = None
             raise
 
     def _settlement_collector_factory():
@@ -2452,8 +2498,15 @@ def _run_listener_source_loop(
         if settlement_collector is None:
             settlement_collector = build_settlement_observation_collector(
                 repo=repo,
-                broker_gateway=settlement_broker_gateway,
-                quote_gateway=settlement_quote_gateway,
+                trade_history_port=settlement_trade_history_port,
+                portfolio_port=settlement_portfolio_port,
+                quote_port=settlement_quote_port,
+                quote_session=settlement_quote_session,
+                quote_session_opener=(
+                    _open_settlement_quote_session
+                    if (settlement_quote_port is not None and quote_route is not None and quote_route.ok)
+                    else None
+                ),
                 quote_dependency_error=quote_dependency_error,
                 futu_account_ids=list(
                     source.get("futu_account_ids") or []
@@ -2470,10 +2523,22 @@ def _run_listener_source_loop(
     }
 
     def _close_settlement_gateways() -> None:
-        if settlement_broker_gateway is not None:
-            settlement_broker_gateway.close()
-        if settlement_quote_gateway is not None:
-            settlement_quote_gateway.close()
+        nonlocal settlement_trade_history_port
+        nonlocal settlement_portfolio_port
+        nonlocal settlement_quote_port
+        nonlocal settlement_quote_session
+        nonlocal settlement_collector
+        if settlement_trade_history_port is not None:
+            settlement_trade_history_port.close()
+            settlement_trade_history_port = None
+        if settlement_portfolio_port is not None:
+            settlement_portfolio_port.close()
+            settlement_portfolio_port = None
+        if settlement_quote_session is not None:
+            settlement_quote_session.close()
+            settlement_quote_session = None
+        settlement_quote_port = None
+        settlement_collector = None
 
     def _process_payload_with_lifecycle_runtime(
         payload: dict[str, Any],
@@ -2509,7 +2574,13 @@ def _run_listener_source_loop(
                 repo,
                 payload=payload,
                 result=result,
-                quote_gateway=settlement_quote_gateway,
+                quote_port=settlement_quote_port,
+                quote_session=settlement_quote_session,
+                quote_session_opener=(
+                    _open_settlement_quote_session
+                    if (settlement_quote_port is not None and quote_route is not None and quote_route.ok)
+                    else None
+                ),
                 quote_dependency_error=quote_dependency_error,
                 now_ms=int(time.time() * 1000),
                 apply_changes=True,
@@ -2522,6 +2593,8 @@ def _run_listener_source_loop(
             )
             if timing is not None:
                 result["lifecycle_timing"] = timing
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
         except Exception as exc:
             result["lifecycle_timing"] = {
                 "status": "needs_review",
@@ -2714,10 +2787,20 @@ def _run_listener_source_loop(
     listener = None
     history_client = None
     try:
-        listener = OpenDTradePushListener(
-            host=host, port=port, on_deal=_on_deal, on_order_hint=_on_order_hint,
+        listener = open_broker_trade_push_port(
+            cfg,
+            account=str(source.get("account") or "") or None,
+            broker_id="futu",
+            route_binding={"host": host, "port": port},
+            on_deal=_on_deal,
+            on_order_hint=_on_order_hint,
         )
-        history_client = OpenDHistoryDealClient(host=host, port=port)
+        history_client = open_broker_trade_history_port(
+            cfg,
+            account=str(source.get("account") or "") or None,
+            broker_id="futu",
+            route_binding={"host": host, "port": port},
+        )
     except Exception:
         if listener is not None:
             listener.close()
@@ -2918,8 +3001,15 @@ def _run_listener_source_loop(
                                 reconcile_due_lifecycle_cases_for_source(
                                     repo,
                                     source=source,
-                                    broker_gateway=settlement_broker_gateway,
-                                    quote_gateway=settlement_quote_gateway,
+                                    trade_history_port=settlement_trade_history_port,
+                                    portfolio_port=settlement_portfolio_port,
+                                    quote_port=settlement_quote_port,
+                                    quote_session=settlement_quote_session,
+                                    quote_session_opener=(
+                                        _open_settlement_quote_session
+                                        if (settlement_quote_port is not None and quote_route is not None and quote_route.ok)
+                                        else None
+                                    ),
                                     quote_dependency_error=quote_dependency_error,
                                     trd_env="REAL",
                                     now_ms=int(time.time() * 1000),
@@ -2975,6 +3065,8 @@ def _run_listener_source_loop(
                             checkpoint_reason = (
                                 "prior_seal_persist_failed"
                             )
+                    except CALLER_CONTROL_EXCEPTIONS:
+                        raise
                     except Exception as exc:
                         if checkpoint_completed:
                             checkpoint_seal_pending = True
@@ -3023,7 +3115,7 @@ def _run_listener_source_loop(
                                 status_state["last_order_hint_probe"] = {
                                     "futu_account_id": physical,
                                     **history_client.probe_order_hint(
-                                        futu_account_id=physical, order_id=order_id,
+                                        physical_account_id=physical, order_id=order_id,
                                     ),
                                 }
                                 successful_order_probes.add(physical)
@@ -3055,7 +3147,14 @@ def _run_listener_source_loop(
                                 process_lock=process_lock,
                                 inbox_path=inbox_path,
                                 checkpoint_path=backfill_checkpoint_path,
-                                history_deals_fn=history_client.fetch,
+                                history_deals_fn=lambda **kw: history_client.fetch_history_deals(
+                                    physical_account_ids=kw.get("futu_account_ids")
+                                    or kw.get("physical_account_ids")
+                                    or [],
+                                    lookback_hours=kw["lookback_hours"],
+                                    now=kw.get("now"),
+                                    targeted_deals=kw.get("targeted_deals"),
+                                ),
                                 enqueue_fee_target_fn=_enqueue_fee_target,
                             )
                         except Exception as exc:
@@ -3101,9 +3200,13 @@ def _run_listener_source_loop(
                 if last_history_activity is not None and now_mono - last_history_activity >= _QUERY_IDLE_SECONDS:
                     history_client.close()
                     last_history_activity = None
-                for gateway in (settlement_broker_gateway, settlement_quote_gateway):
-                    if isinstance(gateway, FutuGateway):
-                        gateway.release_idle_queries(idle_before=now_mono - _QUERY_IDLE_SECONDS)
+                for resource in (
+                    settlement_trade_history_port,
+                    settlement_portfolio_port,
+                    settlement_quote_session,
+                ):
+                    if resource is not None:
+                        resource.release_idle(idle_before=now_mono - _QUERY_IDLE_SECONDS)
                 if last_heartbeat_monotonic is None or now_mono - last_heartbeat_monotonic >= 60:
                     _refresh_lifecycle_delivery_status(
                         status_state,
@@ -3131,7 +3234,7 @@ def _run_listener_source_loop(
             _write_listener_status(status_path, status_state, status="stopped", stage="keyboard_interrupt", restart_count=restart_count,
                                    listener_connection_state="stopped")
             return 0
-        except TradeIntakeStartCancelled:
+        except PortCancelledError:
             listener.close()
             history_client.close()
             _close_settlement_gateways()
@@ -3144,7 +3247,7 @@ def _run_listener_source_loop(
                 restart_count=restart_count,
             )
             return 0
-        except TradeIntakeAuthRequired as exc:
+        except PortAuthRequiredError as exc:
             listener.close()
             history_client.close()
             _close_settlement_gateways()

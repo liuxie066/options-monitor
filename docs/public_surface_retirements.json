@@ -2530,6 +2530,41 @@
       "module": "src/application/plugin_runtime.py",
       "name": "source_plugin_store",
       "reason": "Retired external .om-source-plugins store path helper from v3 runtime after consolidating all seven official capabilities into OM core built-ins."
+    },
+    {
+      "module": "src/infrastructure/futu_dataframe.py",
+      "name": "*",
+      "reason": "Retired vendor-named DataFrame converter after moving generic lazy DataFrame record conversion to src/infrastructure/tabular_records.py::dataframe_records and migrating all production and test callers."
+    },
+    {
+      "module": "src/application/market_data_provider.py",
+      "name": "*",
+      "reason": "Retired dispersed market-data plugin resolution facade after introducing pure-leaf src/ports (MarketQuotePort and OptionChainPort) and single business admission in src/application/provider_admission.py."
+    },
+    {
+      "module": "src/application/broker_provider.py",
+      "name": "*",
+      "reason": "Retired dispersed broker portfolio resolution facade after introducing pure-leaf src/ports/broker_portfolio.py (BrokerPortfolioPort) and single business admission in src/application/provider_admission.py."
+    },
+    {
+      "module": "src/interfaces/cli/trade_events.py",
+      "name": "OpenDHistoryDealClient",
+      "reason": "Retired direct vendor history-deal client lazy export from CLI module; trade_events now opens BrokerTradeHistoryPort via src/application/provider_admission.py."
+    },
+    {
+      "module": "src/interfaces/cli/option_positions.py",
+      "name": "build_ready_futu_broker_gateway",
+      "reason": "Retired direct vendor broker gateway lazy export from CLI module; option_positions_lifecycle now assembles neutral ports via src/application/provider_admission.py."
+    },
+    {
+      "module": "src/interfaces/cli/option_positions.py",
+      "name": "build_ready_futu_quote_gateway",
+      "reason": "Retired direct vendor quote gateway lazy export from CLI module; option_positions_lifecycle now opens MarketQuoteSession via src/application/provider_admission.py."
+    },
+    {
+      "module": "src/interfaces/cli/option_positions.py",
+      "name": "resolve_futu_quote_route",
+      "reason": "Retired direct vendor quote-route lazy export from CLI module; option_positions_lifecycle now resolves MarketQuoteRoute via src/application/provider_admission.py."
     }
   ]
 }

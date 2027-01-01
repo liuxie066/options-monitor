@@ -26,14 +26,12 @@ def _stub_discovery(monkeypatch, expirations, *, spot=470.0) -> None:
     import src.application.required_data_planning as mod
 
     monkeypatch.setattr(
-        mod,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         # a fresh list per call, as the replaced inline lambdas returned
         lambda *args, **kwargs: list(expirations),
     )
     monkeypatch.setattr(
-        mod,
-        "get_underlier_spot",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
         lambda *args, **kwargs: spot,
     )
 
@@ -296,7 +294,7 @@ def test_required_data_plan_fails_closed_when_trading_date_cannot_be_resolved(
     def fail_expiration_provider(*args, **kwargs):
         pytest.fail("expiration provider accessed without a trading date")
 
-    monkeypatch.setattr(mod, "list_option_expirations", fail_expiration_provider)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", fail_expiration_provider)
     monkeypatch.setattr(
         opend_utils,
         "get_trading_date",
@@ -605,8 +603,8 @@ def test_fetch_plan_forwards_opend_discovery_rate_limits(monkeypatch, tmp_path: 
         expiration_calls.append(dict(kwargs))
         return ["2026-05-29"]
 
-    monkeypatch.setattr(mod, "get_underlier_spot", _get_underlier_spot)
-    monkeypatch.setattr(mod, "list_option_expirations", _list_option_expirations)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", _get_underlier_spot)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", _list_option_expirations)
 
     _plan(
         tmp_path,
@@ -984,8 +982,8 @@ def test_required_data_plan_preserves_discovery_failure_type(
             raise discovery_value
         return discovery_value
 
-    monkeypatch.setattr(mod, "get_underlier_spot", lambda *args, **kwargs: 100.0)
-    monkeypatch.setattr(mod, "list_option_expirations", discover)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", discover)
     monkeypatch.setattr(
         opend_utils,
         "get_trading_date",
@@ -1050,8 +1048,8 @@ def test_required_data_plan_memoizes_discovery_by_physical_binding(
             pytest.fail("cached discovery re-read the trading date")
         return date(2026, 7, 30)
 
-    monkeypatch.setattr(mod, "get_underlier_spot", lambda *args, **kwargs: 100.0)
-    monkeypatch.setattr(mod, "list_option_expirations", discover)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", discover)
     monkeypatch.setattr(
         opend_utils,
         "get_trading_date",
@@ -1090,15 +1088,14 @@ def test_required_data_plan_memoizes_missing_spot_by_binding_and_date(
         spot_calls.append(symbol)
         return None
 
-    monkeypatch.setattr(mod, "get_underlier_spot", observe_spot)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", observe_spot)
     monkeypatch.setattr(
         opend_utils,
         "get_trading_date",
         lambda _market: date(2026, 7, 30),
     )
     monkeypatch.setattr(
-        mod,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: ["2026-08-21"],
     )
     expiration_cache: dict[tuple[object, ...], object] = {}
@@ -1170,13 +1167,11 @@ def test_required_data_plan_consumes_typed_unavailable_prefill_without_io(
         lambda _market: pytest.fail("planning identity re-read the clock"),
     )
     monkeypatch.setattr(
-        mod,
-        "get_underlier_spot",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
         lambda *_args, **_kwargs: pytest.fail("cached observation refetched spot"),
     )
     monkeypatch.setattr(
-        mod,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: ["2026-05-15"],
     )
 
@@ -1208,8 +1203,8 @@ def test_required_data_plan_rejects_cached_discovery_date_drift_without_io(
         pytest.fail("invalid cached discovery triggered external or clock I/O")
 
     monkeypatch.setattr(opend_utils, "get_trading_date", fail_io)
-    monkeypatch.setattr(mod, "get_underlier_spot", fail_io)
-    monkeypatch.setattr(mod, "list_option_expirations", fail_io)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", fail_io)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", fail_io)
     cache = {
         (
             "NVDA",
@@ -1259,13 +1254,11 @@ def _patch_position_plan_sources(
 
     expirations = ["2026-08-07", "2026-08-21", "2026-09-18"]
     monkeypatch.setattr(
-        mod,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: expirations,
     )
     monkeypatch.setattr(
-        mod,
-        "get_underlier_spot",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
         lambda *args, **kwargs: spot_reference,
     )
     monkeypatch.setattr(
@@ -1504,8 +1497,7 @@ def test_successful_discovery_without_trading_date_rejects_position_dte(
 
     _patch_position_plan_sources(monkeypatch)
     monkeypatch.setattr(
-        mod,
-        "discover_option_expirations",
+        "src.application.opend_symbol_chain_fetching.discover_option_expirations",
         lambda *args, **kwargs: OptionExpirationDiscoveryResult(
             outcome="success_rows",
             reason_code=None,
@@ -1579,8 +1571,7 @@ def test_failed_discovery_without_trading_date_preserves_failure_outcome(
 
     _patch_position_plan_sources(monkeypatch)
     monkeypatch.setattr(
-        mod,
-        "discover_option_expirations",
+        "src.application.opend_symbol_chain_fetching.discover_option_expirations",
         lambda *args, **kwargs: OptionExpirationDiscoveryResult(
             outcome="provider_error",
             reason_code="expiration_discovery_failed",
@@ -1643,10 +1634,9 @@ def test_malformed_ready_position_requirement_fails_before_provider_access(
     def fail_provider_access(*args, **kwargs):
         pytest.fail("provider/cache access occurred before planning validation")
 
-    monkeypatch.setattr(mod, "get_underlier_spot", fail_provider_access)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", fail_provider_access)
     monkeypatch.setattr(
-        mod,
-        "discover_option_expirations",
+        "src.application.opend_symbol_chain_fetching.discover_option_expirations",
         fail_provider_access,
     )
     malformed = {

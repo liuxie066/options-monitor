@@ -549,3 +549,288 @@ def test_reserve_and_correction_use_only_retained_pm_cash_flow_get(tmp_path):
     assert len(calls) == 2
     assert all(method == "GET" and url.endswith("/api/v1/cash-flows?account=lx") and body is None
                for method, url, body in calls)
+
+
+@pytest.mark.parametrize(
+    "extra_row",
+    [
+        {"acc_id": "456", "trd_env": "REAL", "currency": "CNH", "hk_cash": 90000, "us_cash": 0, "cn_cash": 0, "fund_assets": 0, "pending_asset": 0},
+        {"acc_id": "123", "trd_env": "SIMULATE", "currency": "CNH", "hk_cash": 90000, "us_cash": 0, "cn_cash": 0, "fund_assets": 0, "pending_asset": 0},
+        {"acc_id": "123", "trd_env": "REAL", "currency": "CNH", "hk_cash": 90000, "us_cash": 0, "cn_cash": 0, "fund_assets": 0, "pending_asset": 0},
+    ],
+    ids=["foreign_account", "wrong_env", "duplicate_row"],
+)
+def test_manual_settle_rejects_mixed_or_duplicate_raw_balance_before_filtering(
+    tmp_path, monkeypatch, extra_row
+):
+    """Finding 01: manual settle via real BrokerPortfolioPort rejects mixed/duplicate raw rows in preview & confirm."""
+    from src.application import withdrawal_correction as corr_mod
+    from src.application.provider_admission import require_broker_portfolio_port
+
+    path = tmp_path / "mixed-balance.db"
+    observe(path)
+    valid_row = {
+        "acc_id": "123", "trd_env": "REAL", "currency": "CNH",
+        "hk_cash": 90000, "us_cash": 0, "cn_cash": 0, "fund_assets": 0, "pending_asset": 0,
+    }
+    balance_rows = [dict(valid_row), dict(extra_row)]
+
+    class _TransportGateway:
+        def get_cash_flows(self, **kwargs):
+            return [FLOW] if kwargs["clearing_date"] == FLOW["clearing_date"] else []
+
+        def get_account_balance(self, **kwargs):
+            assert kwargs.get("refresh_cache") is True
+            return list(balance_rows)
+
+        def close(self):
+            pass
+
+    port = require_broker_portfolio_port(CFG, account="lx", broker_id="futu", gateway=_TransportGateway())
+    correct_calls = []
+    save_calls = []
+    orig_correct = corr_mod.correct
+    orig_save = corr_mod.save_state
+    monkeypatch.setattr(corr_mod, "correct", lambda *a, **kw: correct_calls.append(1) or orig_correct(*a, **kw))
+    monkeypatch.setattr(corr_mod, "save_state", lambda *a, **kw: save_calls.append(1) or orig_save(*a, **kw))
+
+    # 1. First preview with mixed raw rows MUST fail before correct()/save_state()
+    with pytest.raises(ValueError, match="current funds unavailable"):
+        correction(
+            cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=port,
+            record_id="pm1", action="settle", flow_ids=["flow1"],
+            reason="bank receipt", actor="operator", path=path, client=pm([SOURCE]), now=NOW,
+        )
+    assert correct_calls == [] and save_calls == []
+
+    # 2. Valid single row previews cleanly, then appending extra row on confirm MUST fail before save_state()
+    balance_rows[:] = [dict(valid_row)]
+    preview = correction(
+        cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=port,
+        record_id="pm1", action="settle", flow_ids=["flow1"],
+        reason="bank receipt", actor="operator", path=path, client=pm([SOURCE]), now=NOW,
+    )
+    assert preview["applied"] is False and save_calls == []
+
+    balance_rows[:] = [dict(valid_row), dict(extra_row)]
+    with pytest.raises(ValueError, match="current funds unavailable"):
+        correction(
+            cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=port,
+            record_id="pm1", action="settle", flow_ids=["flow1"],
+            reason="bank receipt", actor="operator",
+            expected_hash=preview["preview_hash"], operation_id="op-mixed-confirm",
+            path=path, client=pm([SOURCE]), now=NOW,
+        )
+    assert save_calls == []
+
+    # 3. Valid single row confirms, replays idempotently, and cancel/restore never query balance
+    balance_rows[:] = [dict(valid_row)]
+    applied = correction(
+        cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=port,
+        record_id="pm1", action="settle", flow_ids=["flow1"],
+        reason="bank receipt", actor="operator",
+        expected_hash=preview["preview_hash"], operation_id="op-valid-confirm",
+        path=path, client=pm([SOURCE]), now=NOW,
+    )
+    assert applied["applied"] is True and len(save_calls) == 1
+    assert correction(
+        cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=port,
+        record_id="pm1", action="settle", flow_ids=["flow1"],
+        reason="bank receipt", actor="operator",
+        expected_hash=preview["preview_hash"], operation_id="op-valid-confirm",
+        path=path, client=pm([SOURCE]), now=NOW,
+    ) == applied
+
+    # Restore never queries balance
+    balance_calls = []
+    class _NoBalanceGateway(_TransportGateway):
+        def get_account_balance(self, **kwargs):
+            balance_calls.append(kwargs)
+            raise AssertionError("restore/cancel must not query balance")
+
+    no_bal_port = require_broker_portfolio_port(CFG, account="lx", broker_id="futu", gateway=_NoBalanceGateway())
+    restored = correction(
+        cfg=CFG, account="lx", account_id="123", environment="REAL", gateway=no_bal_port,
+        record_id="pm1", action="restore", flow_ids=[],
+        reason="rollback", actor="operator", path=path, client=pm([SOURCE]), now=NOW,
+    )
+    assert restored["applied"] is False and balance_calls == []
+
+
+def test_auto_withdrawal_production_chain_uses_portfolio_port_and_rejects_foreign_account_id_alias(
+    tmp_path, monkeypatch
+):
+    """Finding 09: fetch_futu_portfolio_context routes auto-withdrawal through BrokerPortfolioPort."""
+    from src.application import futu_portfolio_context as fpc
+
+    db_path = tmp_path / "auto-port.db"
+    observe(db_path)
+    events: list[str] = []
+
+    class _AutoGateway:
+        def __init__(self, flow_rows):
+            self._flow_rows = flow_rows
+            self.closed = False
+
+        def get_account_balance(self, **kwargs):
+            events.append("balance")
+            return [{
+                "acc_id": "123", "trd_env": "REAL", "currency": "CNH",
+                "hk_cash": 90000, "us_cash": 0, "cn_cash": 0, "fund_assets": 0, "pending_asset": 0,
+            }]
+
+        def get_cash_flows(self, **kwargs):
+            events.append(f"flows:{kwargs['clearing_date']}")
+            return [r for r in self._flow_rows if r["clearing_date"] == kwargs["clearing_date"]]
+
+        def get_positions(self, **kwargs):
+            events.append("positions")
+            return []
+
+        def close(self):
+            self.closed = True
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    monkeypatch.setattr(service, "database_path", lambda: db_path)
+    monkeypatch.setattr(service, "resolve_portfolio_management_client", lambda *a, **kw: pm([SOURCE]))
+    monkeypatch.setattr(service, "datetime", _FakeDatetime)
+    observed_summaries: list[dict] = []
+    orig_observe = service.observe
+    monkeypatch.setattr(
+        service,
+        "observe",
+        lambda *a, **kw: observed_summaries.append(res := orig_observe(*a, **kw)) or res,
+    )
+
+    # Case A: foreign account_id alias without acc_id MUST be rejected by port (flow_complete=False, no second balance refresh)
+    foreign_alias_flow = {
+        "cashflow_id": "flow1", "account_id": "999", "trd_env": "REAL",
+        "clearing_date": "2026-11-26", "cashflow_type": "BANK_TRANSFER_OUT",
+        "currency": "HKD", "cashflow_amount": -10000,
+    }
+    gw_foreign = _AutoGateway([foreign_alias_flow])
+    monkeypatch.setattr(fpc, "build_ready_futu_broker_gateway", lambda **_kw: gw_foreign)
+    ctx_foreign = fpc.fetch_futu_portfolio_context(
+        cfg=CFG, account="lx", write_cache=False, exchange_rate_observation=None,
+    )
+    assert observed_summaries[-1]["flow_complete"] is False
+    assert ctx_foreign["withdrawal_reserve"]["reserved_by_currency"] == {"HKD": 10000}
+    assert events.count("balance") == 1  # empty/failed flows -> NO second refresh
+    assert gw_foreign.closed is True
+
+    # Case B: matching flow triggers second fresh balance read BEFORE reconcile
+    events.clear()
+    gw_match = _AutoGateway([FLOW])
+    monkeypatch.setattr(fpc, "build_ready_futu_broker_gateway", lambda **_kw: gw_match)
+    ctx_match = fpc.fetch_futu_portfolio_context(
+        cfg=CFG, account="lx", write_cache=False, persist_withdrawals=True, exchange_rate_observation=None,
+    )
+    assert observed_summaries[-1]["flow_complete"] is True
+    assert ctx_match["withdrawal_reserve"]["reserved_by_currency"] == {}
+    assert events.count("balance") == 2  # initial balance + refresh_withdrawal_funds before reconcile
+    assert gw_match.closed is True
+
+
+def test_finding09_auto_withdrawal_fresh_balance_rejects_foreign_and_conflicting_aliases(
+    tmp_path, monkeypatch
+):
+    """Finding 09 R2: auto fresh balance validates all explicit account/env aliases on selected row."""
+    from src.application import futu_portfolio_context as fpc
+
+    class _FakeDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return NOW
+
+    class _BalanceAliasGateway:
+        def __init__(self, balance_rows):
+            self._balance_rows = balance_rows
+            self.closed = False
+            self.balance_calls = 0
+
+        def get_account_balance(self, **kwargs):
+            self.balance_calls += 1
+            return list(self._balance_rows)
+
+        def get_cash_flows(self, **kwargs):
+            return [FLOW] if kwargs["clearing_date"] == FLOW["clearing_date"] else []
+
+        def get_positions(self, **kwargs):
+            return []
+
+        def close(self):
+            self.closed = True
+
+    base_cash = {
+        "currency": "CNH",
+        "hk_cash": 90000,
+        "us_cash": 0,
+        "cn_cash": 0,
+        "fund_assets": 0,
+        "pending_asset": 0,
+    }
+    bad_rows = [
+        # Exact R2 counterexample: foreign futu_account_id + foreign environment aliases only
+        [{**base_cash, "futu_account_id": "999", "environment": "SIMULATE"}],
+        # Foreign environment alias with matching acc_id
+        [{**base_cash, "acc_id": "123", "environment": "SIMULATE"}],
+        # Intra-row conflicting account aliases
+        [{**base_cash, "acc_id": "123", "futu_account_id": "999", "trd_env": "REAL"}],
+        # Intra-row conflicting environment aliases
+        [{**base_cash, "acc_id": "123", "trd_env": "REAL", "environment": "SIMULATE"}],
+    ]
+
+    for rows in bad_rows:
+        # 1. Direct auto-mode fetch_futu_fresh_cash_balance(require_unmixed_raw=False) MUST fail closed
+        with pytest.raises(ValueError, match="mismatch|conflict|unavailable"):
+            fpc.fetch_futu_fresh_cash_balance(
+                _BalanceAliasGateway(rows),
+                cfg=CFG,
+                account="lx",
+                physical_account_id="123",
+                environment="REAL",
+                require_unmixed_raw=False,
+            )
+
+        # 2. Full auto-withdrawal production path MUST keep pending reserve held (NOT settled)
+        db_path = tmp_path / f"auto-bad-{bad_rows.index(rows)}.db"
+        observe(db_path)
+        monkeypatch.setattr(service, "database_path", lambda: db_path)
+        monkeypatch.setattr(service, "resolve_portfolio_management_client", lambda *a, **kw: pm([SOURCE]))
+        monkeypatch.setattr(service, "datetime", _FakeDatetime)
+        gw = _BalanceAliasGateway(rows)
+        monkeypatch.setattr(fpc, "build_ready_futu_broker_gateway", lambda **_kw: gw)
+        ctx = fpc.fetch_futu_portfolio_context(
+            cfg=CFG, account="lx", write_cache=False, persist_withdrawals=True, exchange_rate_observation=None,
+        )
+        assert ctx["withdrawal_reserve"]["reserved_by_currency"] == {"HKD": 10000}
+        assert gw.closed is True
+
+    # 3. Auto mode still filters multi-row balance payloads when matching row is clean, while manual mode rejects mixed raw
+    mixed_rows = [
+        {**base_cash, "futu_account_id": "999", "environment": "REAL", "hk_cash": 1},
+        {**base_cash, "futu_account_id": "123", "environment": "REAL", "hk_cash": 90000},
+    ]
+    auto_ok = fpc.fetch_futu_fresh_cash_balance(
+        _BalanceAliasGateway(mixed_rows),
+        cfg=CFG,
+        account="lx",
+        physical_account_id="123",
+        environment="REAL",
+        require_unmixed_raw=False,
+    )
+    assert auto_ok["cash_balance_reliable"] is True
+    assert auto_ok["portfolio_context"]["cash_by_currency"]["HKD"] == 90000.0
+    with pytest.raises(ValueError, match="unmixed|single|unavailable"):
+        fpc.fetch_futu_fresh_cash_balance(
+            _BalanceAliasGateway(mixed_rows),
+            cfg=CFG,
+            account="lx",
+            physical_account_id="123",
+            environment="REAL",
+            require_unmixed_raw=True,
+        )

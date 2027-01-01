@@ -1657,9 +1657,10 @@ def test_ensure_required_data_rejects_partial_payload_with_usable_rows(
 
 def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp_path: Path) -> None:
     from src.application.required_data_fetching import RequiredDataFetchRequest
+    import src.application.opend_symbol_fetching as osf
     import src.application.required_data_fetching as mod
 
-    old_fetch = mod.fetch_symbol_request
+    old_fetch = osf.fetch_symbol_request
     old_save = mod.save_outputs
     captured: dict[str, object] = {}
     try:
@@ -1671,7 +1672,7 @@ def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp
         def _fake_save_outputs(base, symbol, payload, *, output_root=None):  # type: ignore[no-untyped-def]
             return Path(base) / "raw.json", Path(base) / "parsed.csv"
 
-        mod.fetch_symbol_request = _fake_fetch_symbol_request  # type: ignore[assignment]
+        osf.fetch_symbol_request = _fake_fetch_symbol_request  # type: ignore[assignment]
         mod.save_outputs = _fake_save_outputs  # type: ignore[assignment]
         mod.fetch_required_data_opend(
             base=tmp_path,
@@ -1682,7 +1683,7 @@ def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp
             ),
         )
     finally:
-        mod.fetch_symbol_request = old_fetch  # type: ignore[assignment]
+        osf.fetch_symbol_request = old_fetch  # type: ignore[assignment]
         mod.save_outputs = old_save  # type: ignore[assignment]
 
     assert captured["symbol"] == "FUTU"
@@ -1691,9 +1692,10 @@ def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp
 
 def test_fetch_required_data_opend_forwards_side_strike_windows(tmp_path: Path) -> None:
     from src.application.required_data_fetching import RequiredDataFetchRequest
+    import src.application.opend_symbol_fetching as osf
     import src.application.required_data_fetching as mod
 
-    old_fetch = mod.fetch_symbol_request
+    old_fetch = osf.fetch_symbol_request
     old_save = mod.save_outputs
     captured: dict[str, object] = {}
     try:
@@ -1705,7 +1707,7 @@ def test_fetch_required_data_opend_forwards_side_strike_windows(tmp_path: Path) 
         def _fake_save_outputs(base, symbol, payload, *, output_root=None):  # type: ignore[no-untyped-def]
             return Path(base) / "raw.json", Path(base) / "parsed.csv"
 
-        mod.fetch_symbol_request = _fake_fetch_symbol_request  # type: ignore[assignment]
+        osf.fetch_symbol_request = _fake_fetch_symbol_request  # type: ignore[assignment]
         mod.save_outputs = _fake_save_outputs  # type: ignore[assignment]
         mod.fetch_required_data_opend(
             base=tmp_path,
@@ -1720,7 +1722,7 @@ def test_fetch_required_data_opend_forwards_side_strike_windows(tmp_path: Path) 
             ),
         )
     finally:
-        mod.fetch_symbol_request = old_fetch  # type: ignore[assignment]
+        osf.fetch_symbol_request = old_fetch  # type: ignore[assignment]
         mod.save_outputs = old_save  # type: ignore[assignment]
 
     assert captured["symbol"] == "0700.HK"
@@ -2183,8 +2185,8 @@ def test_tcom_shared_required_data_is_account_order_invariant(
     import src.application.required_data_planning as planning
     import src.application.required_data_steps as steps
 
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 43.07)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 7, 22))
     monkeypatch.setattr(chain_fetching, "get_trading_date", lambda market: date(2026, 7, 22))
 
@@ -2283,8 +2285,8 @@ def test_tcom_concurrent_plan_construction_is_account_invariant(
     import src.application.required_data_planning as planning
     from src.application.tick_account_execution import run_account_outcomes
 
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 43.07)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 7, 22))
     monkeypatch.setattr(chain_fetching, "get_trading_date", lambda market: date(2026, 7, 22))
 

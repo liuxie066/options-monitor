@@ -37,7 +37,7 @@ if TYPE_CHECKING:
         show_trade_event_review,
     )
     from src.application.write_contract import attach_write_contract
-    from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
+    from src.application.provider_admission import open_broker_trade_history_port
     from src.interfaces.cli.ledger_write_safety import (
         guard_ledger_write as _guard_write,
         resolve_cli_write_control as _resolve_write_control,
@@ -67,7 +67,7 @@ _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
     "prepare_confirmed_order_fee_allocation": ("src.application.ledger.api", "prepare_confirmed_order_fee_allocation"),
     "resolve_account_broker_binding_sets": ("src.application.account_config", "resolve_account_broker_binding_sets"),
     "load_runtime_config": ("src.application.agent_tool_config", "load_runtime_config"),
-    "OpenDHistoryDealClient": ("src.infrastructure.futu_history_deals", "OpenDHistoryDealClient"),
+    "open_broker_trade_history_port": ("src.application.provider_admission", "open_broker_trade_history_port"),
     "sync_order_fees": ("src.application.trades.order_fee_sync", "sync_order_fees"),
     "apply_repair_trade_event": ("src.application.trades.review", "apply_repair_trade_event"),
     "collect_futu_environment_evidence": ("src.application.trades.review", "collect_futu_environment_evidence"),
@@ -485,7 +485,12 @@ def _run_fee_sync(
             * 1000
         )
     )
-    client = OpenDHistoryDealClient(host=binding.host, port=binding.port)
+    client = open_broker_trade_history_port(
+        cfg,
+        account=account,
+        broker_id="futu",
+        route_binding={"host": binding.host, "port": binding.port},
+    )
     try:
         receipt = sync_order_fees(
             repo,

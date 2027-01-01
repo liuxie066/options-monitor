@@ -33,7 +33,8 @@ from .writer import _finish_trade_event_decision_projection
 from .read_only_evidence import open_trade_reconciliation_evidence_repo
 from .repository_wheel_policy import effective_wheel_window
 from .combo_membership import resolve_combo_group_membership
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
+from src.application.account_config import resolve_futu_account_ids
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
 from domain.domain.strategy_membership import (resolve_trade_attribution, resolve_option_strategy_membership,
     trade_attribution_conflict_execution_keys)
 from domain.domain.symbol_identity import canonical_symbol, symbol_market

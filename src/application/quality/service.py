@@ -68,10 +68,33 @@ from src.application.quality.runtime_status_facade import read_runtime_status, t
 from src.application.runtime_config_freshness import infer_runtime_config_market
 from src.infrastructure.quality.artifact_repository import QualityArtifactRepository
 from src.infrastructure.quality.control_state_repository import QualityControlStateRepository
-from src.application.quality.opend_position_adapter import (
-    OpenDOptionPositionAdapter,
-    OpenDOptionSnapshot,
-)
+from src.application.provider_admission import require_broker_portfolio_port
+from src.ports.broker_portfolio import BrokerOptionPositionSnapshot
+
+
+class _PortOptionPositionAdapter:
+    """Default BrokerPortfolioPort-backed option snapshot fetcher."""
+
+    def fetch(
+        self,
+        *,
+        cfg: dict[str, Any],
+        account: str,
+        market: str,
+        calendar_start: date | None = None,
+        calendar_end: date | None = None,
+    ) -> BrokerOptionPositionSnapshot:
+        port = require_broker_portfolio_port(cfg, account=account)
+        try:
+            return port.fetch_option_positions_snapshot(
+                cfg=cfg,
+                account=account,
+                market=market,
+                calendar_start=calendar_start,
+                calendar_end=calendar_end,
+            )
+        finally:
+            port.close()
 
 
 _ROOT = Path(__file__).resolve().parents[3]
@@ -244,7 +267,7 @@ class OMQualityService:
         *,
         artifact_repository: QualityArtifactRepository | None = None,
         control_repository: QualityControlStateRepository | None = None,
-        opend_adapter: OpenDOptionPositionAdapter | None = None,
+        opend_adapter: Any | None = None,
         runtime_status_fn: Callable[[str, dict[str, Any]], dict[str, Any]] = read_runtime_status,
         instance_id: str | None = None,
         now_fn: Callable[[], datetime] | None = None,
@@ -258,7 +281,7 @@ class OMQualityService:
         self.control_repository = control_repository or QualityControlStateRepository(
             default_quality_control_path()
         )
-        self.opend_adapter = opend_adapter or OpenDOptionPositionAdapter()
+        self.opend_adapter = opend_adapter or _PortOptionPositionAdapter()
         self.runtime_status_fn = runtime_status_fn
         self.instance_id = (
             instance_id
@@ -1418,7 +1441,7 @@ def check_post_trade_positions(*, repo: Any, cfg: dict[str, Any], account: str,
         reader = open_trade_reconciliation_evidence_repo(path)
         before = reader.read_trade_receipt_evidence()
         verify_trade_receipt_projection(before)
-        snapshot = (adapter or OpenDOptionPositionAdapter()).fetch(cfg=cfg, account=account, market=market)
+        snapshot = (adapter or _PortOptionPositionAdapter()).fetch(cfg=cfg, account=account, market=market)
         after = reader.read_trade_receipt_evidence()
         from domain.domain.symbol_identity import symbol_market
         def in_scope(row: dict[str, Any]) -> bool:

@@ -53,7 +53,7 @@ def _backoff_clock(monkeypatch, *, stop_when):
 
 
 def _run(tmp_path: Path, monkeypatch, listener_type, *, reconnect_sec: int = 5, stop_event=None) -> int:
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", listener_type)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", listener_type)
     return auto_intake._run_listener_source_loop(
         source=_source(tmp_path, reconnect_sec=reconnect_sec),
         repo=object(),
@@ -160,9 +160,9 @@ def test_real_listener_login_evidence_selects_existing_restart_policy(
         return write_status(*args, **kwargs)
 
     monkeypatch.setattr(OpenDTradePushListener, "_build_default_context", build_context)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(auto_intake, "_write_listener_status", record_status)
-    monkeypatch.setattr(auto_intake, "build_futu_gateway", lambda **_kwargs: pytest.fail("unexpected provider"))
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", lambda **_kwargs: pytest.fail("unexpected provider"))
     rc = _run(tmp_path, monkeypatch, OpenDTradePushListener, stop_event=stop)
 
     assert len(contexts) == 1 and contexts[0].closed == 1
@@ -361,9 +361,9 @@ def test_multi_source_blocked_auth_status_cannot_report_success(tmp_path: Path, 
             assert release_auth.wait(3)
         return original_status(*args, **kwargs)
 
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(auto_intake, "_write_listener_status", write_status)
-    monkeypatch.setattr(auto_intake, "build_futu_gateway", lambda **_: pytest.fail("unexpected provider"))
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", lambda **_: pytest.fail("unexpected provider"))
     monkeypatch.setattr(auto_intake, "run_history_backfill", lambda **_: pytest.fail("unexpected backfill"))
 
     def run_source(source, stop_event):
@@ -720,8 +720,8 @@ def test_order_hints_coalesce_to_one_probe_and_deal_backfill(tmp_path: Path, mon
                 "applied_count": 0, "skipped_duplicate_count": 0,
                 "failed_count": 0, "unresolved_count": 0}
 
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Listener)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", Client)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", Client)
     monkeypatch.setattr(auto_intake, "run_history_backfill", backfill)
     source = _source(tmp_path)
     source.update(
@@ -796,8 +796,8 @@ def test_order_hint_query_failure_retries_without_fabricated_deal(tmp_path: Path
                 "applied_count": 0, "skipped_duplicate_count": 0,
                 "failed_count": 0, "unresolved_count": 0}
 
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Listener)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", Client)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", Client)
     monkeypatch.setattr(auto_intake, "run_history_backfill", backfill)
     source = _source(tmp_path)
     source.update(
@@ -851,8 +851,8 @@ def test_order_hint_cancellation_skips_deal_query(tmp_path: Path, monkeypatch) -
         def close(self):
             pass
 
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Listener)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", Client)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", Client)
     monkeypatch.setattr(auto_intake, "run_history_backfill",
                         lambda **_kwargs: pytest.fail("cancelled backfill must not run"))
     source = _source(tmp_path)
@@ -910,8 +910,8 @@ def test_generation_is_published_before_startup_recovery(tmp_path, monkeypatch, 
             pass
 
     monkeypatch.setattr(auto_intake, "_reconcile_source_completion", recover)
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Client)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", Client)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Client)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", Client)
     assert auto_intake._run_listener_source_loop(
         source=source, repo=object(), cfg={"market": market}, cfg_path=tmp_path / "config.json",
         runtime_root=tmp_path, runtime_root_source="test", intake_cfg={"enabled": True, "mode": "auto", "account_mapping": {}},
@@ -1018,7 +1018,7 @@ def test_idle_history_worker_released_without_restarting_push(tmp_path, monkeypa
 
     monkeypatch.setattr(history, "build_futu_gateway", gateway)
     monkeypatch.setattr(history, "_query_history_deals", lambda **kw: ([], {}))
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", lambda **kw: SimpleNamespace(
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", lambda **kw: SimpleNamespace(
         start=lambda **kw: events.append(("push_start", clock[0])),
         check_health=lambda: None, close=lambda: events.append(("push_stop", clock[0])),
     ))
@@ -1028,7 +1028,7 @@ def test_idle_history_worker_released_without_restarting_push(tmp_path, monkeypa
         return {"ok": True}
 
     def fees(**kwargs):
-        kwargs["provider"].fetch(futu_account_ids=["123"], lookback_hours=1)
+        kwargs["provider"].fetch_history_deals(physical_account_ids=["123"], lookback_hours=1)
         return {}, []
 
     monkeypatch.setattr(auto_intake, "run_history_backfill", backfill)
@@ -1098,18 +1098,15 @@ def test_idle_settlement_gateways_release_between_heartbeats(tmp_path, monkeypat
             pass
 
     monkeypatch.setattr(
-        auto_intake,
-        "build_futu_gateway",
+        "src.infrastructure.futu_gateway.build_futu_gateway",
         lambda **kw: FakeGateway(client=None, backend=SimpleNamespace(), host=kw["host"], port=kw["port"]),
     )
     monkeypatch.setattr(
-        auto_intake,
-        "OpenDTradePushListener",
+        "src.infrastructure.futu_trade_push.OpenDTradePushListener",
         lambda **kw: SimpleNamespace(start=lambda **kw: None, check_health=lambda: None, close=lambda: None),
     )
     monkeypatch.setattr(
-        auto_intake,
-        "OpenDHistoryDealClient",
+        "src.infrastructure.futu_history_deals.OpenDHistoryDealClient",
         lambda **kw: SimpleNamespace(close=lambda: None),
     )
     wakeups = []

@@ -56,9 +56,9 @@ def _loop(tmp_path, monkeypatch, *, payload=None, client=None, apply_changes=Tru
                 stop.set()
         def close(self):
             pass
-    monkeypatch.setattr(auto_intake, "OpenDTradePushListener", Listener)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", lambda **kwargs: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(auto_intake, "enrich_trade_push_payload_with_account_id", lambda raw, **kwargs: raw)
+    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", lambda **kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", lambda raw, **kwargs: raw)
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *args, **kwargs: None)
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", lambda *args, **kwargs: {})
     monkeypatch.setattr(auto_intake, "resolve_portfolio_management_client", lambda *args, **kwargs: client, raising=False)

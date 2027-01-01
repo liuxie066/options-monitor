@@ -5,6 +5,7 @@ from typing import Any, Iterable, Mapping
 
 from domain.domain.fetch_source import is_futu_fetch_source, resolve_symbol_fetch_source
 from domain.domain.symbol_identity import resolve_symbol_identity
+from src.application.config_primitives import runtime_config_market
 from src.application.config_profiles import apply_profiles
 from src.application.config_sections import resolve_templates_config, resolve_watchlist_config
 
@@ -34,13 +35,6 @@ class ResolvedFutuQuoteRoute:
     @property
     def ok(self) -> bool:
         return self.status == "ok"
-
-
-def runtime_config_market(config: Mapping[str, Any], *, fallback: str | None = None) -> str:
-    generated = config.get("_generated")
-    raw = generated.get("market") if isinstance(generated, Mapping) else None
-    value = str(raw or config.get("market") or fallback or "").strip().upper()
-    return value
 
 
 def normalize_futu_quote_endpoint(fetch: Mapping[str, Any]) -> tuple[str, int]:

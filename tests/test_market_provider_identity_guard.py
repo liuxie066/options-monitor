@@ -5,7 +5,6 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.application import market_data_provider as providers
 from src.application.tick_guard_flow import TickGuardRequest, run_tick_guard_flow
 from test_market_data_provider import RecordingProvider, install, no_live_io  # noqa: F401
 
@@ -101,8 +100,8 @@ def test_tick_calendar_routes_selected_provider_without_opend(monkeypatch, compl
         provider.get_trading_days_with_receipt = lambda gateway, **kw: {
             "retcode": 0, "coverage_complete": True, "pagination_complete": True,
             "page_count": 1, "rows": []}
-    monkeypatch.setattr(tick, "resolve_futu_quote_route", lambda *a, **kw: pytest.fail("OpenD calendar route"))
-    monkeypatch.setattr(tick, "trading_day_via_futu", lambda **kw: pytest.fail("OpenD calendar read"))
+    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda *a, **kw: pytest.fail("OpenD calendar route"))
+    monkeypatch.setattr("src.infrastructure.external_services.trading_day_via_futu", lambda **kw: pytest.fail("OpenD calendar read"))
     result = tick._is_trading_day_guard_for_market(_config("fixture", "longbridge"), "US")
     assert result == ((not closed) if complete else None, "US")
     assert [name for name, _ in provider.calls][:2] == ["route", "open"]

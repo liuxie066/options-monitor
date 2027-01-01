@@ -114,9 +114,12 @@ def readiness(monkeypatch, tmp_path):
 
     monkeypatch.setattr(gateway, "build_ready_futu_quote_gateway", remember_ready)
     pool = ThreadLocalFutuGatewayPool()
+    from test_market_data_provider import _FixtureOptionChainPort, _FixtureQuotePort
     monkeypatch.setattr(prefetch, "_gateway_pool", pool)
-    monkeypatch.setattr(prefetch, "provider_by_name", lambda _name: provider)
-    monkeypatch.setattr(roll_quote_refresh, "resolve_market_data_provider", lambda _config: provider)
+    monkeypatch.setattr(prefetch, "resolve_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(provider))
+    monkeypatch.setattr(prefetch, "require_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(provider))
+    monkeypatch.setattr(prefetch, "resolve_option_chain_port", lambda *_a, **_kw: _FixtureOptionChainPort(provider))
+    monkeypatch.setattr(roll_quote_refresh, "resolve_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(provider))
     monkeypatch.setattr(prefetch.state_repo, "append_source_snapshot_event", lambda *args, **kwargs: None)
     fetches = []
 
@@ -251,7 +254,7 @@ def test_warmup_cold_gateway_inherits_earlier_stop_and_original_cancel(readiness
         return SimpleNamespace(opend_call_count=0, rate_gate_wait_sec=0,
                                expiration_statuses={"2026-12-18": "cache"})
 
-    monkeypatch.setattr(prefetch, "fetch_option_chains", cached_chain)
+    monkeypatch.setattr("src.application.option_chain_fetching.fetch_option_chains", cached_chain)
     cancelled = threading.Event().is_set
     caller_deadline = time.monotonic() + (30 if earlier == "worker" else 10)
     stop = (datetime.now(timezone.utc) + timedelta(seconds=10 if earlier == "worker" else 30)).isoformat()

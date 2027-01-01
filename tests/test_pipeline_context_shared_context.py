@@ -54,6 +54,7 @@ def _load_portfolio_ctx(
     portfolio_source: str = "auto",
 ):
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     logs: list[str] = []
     root = Path(tmp_path).resolve()
@@ -78,6 +79,7 @@ def _load_portfolio_ctx(
 
 def test_build_pipeline_context_uses_futu_account_source(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     captured: dict[str, object] = {}
     old_load_portfolio_context = pc.load_portfolio_context
@@ -145,6 +147,7 @@ def test_build_pipeline_context_keeps_account_context_for_underwriting(
     option_payload: dict,
 ) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_load_portfolio_context = pc.load_portfolio_context
     old_load_option_positions_context = pc.load_option_positions_context
@@ -190,6 +193,7 @@ def test_build_pipeline_context_keeps_account_context_for_underwriting(
 
 def test_shared_context_reuses_fetch_calls_across_accounts(tmp_path: Path, monkeypatch) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     shared_portfolio = {
         "as_of_utc": "2026-04-14T00:00:00+00:00",
@@ -219,7 +223,7 @@ def test_shared_context_reuses_fetch_calls_across_accounts(tmp_path: Path, monke
         context["decision_state_fingerprint"] = fingerprints[account]
     counts = {"portfolio": 0, "option": 0}
     old_is_fresh = pc.is_fresh
-    old_fetch_futu_portfolio_context = pc.fetch_futu_portfolio_context
+    old_fetch_futu_portfolio_context = futu_pc.fetch_futu_portfolio_context
     old_open_position_ledger = pc.open_position_ledger
     old_load_option_position_records = pc._load_option_position_records
     old_build_option_positions_context = pc.build_option_positions_context
@@ -229,7 +233,7 @@ def test_shared_context_reuses_fetch_calls_across_accounts(tmp_path: Path, monke
 
     try:
         pc.is_fresh = lambda path, ttl_sec: Path(path).exists()  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **kwargs: (counts.__setitem__("portfolio", counts["portfolio"] + 1) or dict(shared_portfolio["by_account"][kwargs["account"]]))  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **kwargs: (counts.__setitem__("portfolio", counts["portfolio"] + 1) or dict(shared_portfolio["by_account"][kwargs["account"]]))  # type: ignore[assignment]
         pc.open_position_ledger = lambda *_a, **_k: object()  # type: ignore[assignment]
         pc._load_option_position_records = lambda *_a, **_k: (object(), [])  # type: ignore[assignment]
         pc._load_option_position_exchange_rates = lambda **_kwargs: {"rates": {"USDCNY": 7.2}}  # type: ignore[assignment]
@@ -311,7 +315,7 @@ def test_shared_context_reuses_fetch_calls_across_accounts(tmp_path: Path, monke
         assert any("option_positions_context source=shared_slice account=sy" in x for x in logs)
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch_futu_portfolio_context  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch_futu_portfolio_context  # type: ignore[assignment]
         pc.open_position_ledger = old_open_position_ledger  # type: ignore[assignment]
         pc._load_option_position_records = old_load_option_position_records  # type: ignore[assignment]
         pc.build_option_positions_context = old_build_option_positions_context  # type: ignore[assignment]
@@ -373,6 +377,7 @@ def test_option_context_rejects_foreign_account_cache_before_adapter(
     tmp_path: Path,
 ) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     monkeypatch.setattr(
         pc,
@@ -421,10 +426,11 @@ def test_option_context_rejects_foreign_account_cache_before_adapter(
 
 def test_load_portfolio_context_auto_prefers_futu_when_available(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: {  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: {  # type: ignore[assignment]
             "as_of_utc": "2026-04-14T00:00:00+00:00",
             "filters": {"broker": "富途", "account": "lx"},
             "cash_by_currency": {"CNY": 120000.0},
@@ -439,15 +445,16 @@ def test_load_portfolio_context_auto_prefers_futu_when_available(tmp_path: Path)
         assert out["context_source"] == "futu_direct"
         assert any("portfolio_context source=futu_direct account=lx" in x for x in logs)
     finally:
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_auto_skips_fresh_holdings_cache_and_uses_futu(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
         pc.is_fresh = lambda *_a, **_k: True  # type: ignore[assignment]
 
@@ -464,7 +471,7 @@ def test_load_portfolio_context_auto_skips_fresh_holdings_cache_and_uses_futu(tm
             return None
 
         pc.load_cached_json = _load_cached  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: {  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: {  # type: ignore[assignment]
             "as_of_utc": "2026-04-14T00:01:00+00:00",
             "filters": {"broker": "富途", "account": "lx"},
             "cash_by_currency": {"CNY": 120000.0},
@@ -481,16 +488,17 @@ def test_load_portfolio_context_auto_skips_fresh_holdings_cache_and_uses_futu(tm
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
         pc.load_cached_json = old_load_cached_json  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_auto_does_not_fall_back_when_futu_unavailable(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
 
     try:
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("opend down"))  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("opend down"))  # type: ignore[assignment]
 
         out, logs = _load_portfolio_ctx(tmp_path, )
         assert out["cash_snapshot"]["status"] == "unknown"
@@ -498,15 +506,16 @@ def test_load_portfolio_context_auto_does_not_fall_back_when_futu_unavailable(tm
         assert not out.get("cash_by_currency")
         assert any("opend down" in line for line in logs)
     finally:
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_auto_ignores_local_holdings_cache_when_futu_fails(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
         pc.is_fresh = lambda path, ttl_sec: Path(path).name == "portfolio_context.json"  # type: ignore[assignment]
 
@@ -523,7 +532,7 @@ def test_load_portfolio_context_auto_ignores_local_holdings_cache_when_futu_fail
             return None
 
         pc.load_cached_json = _load_cached  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("opend down"))  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("opend down"))  # type: ignore[assignment]
 
         out, logs = _load_portfolio_ctx(tmp_path)
         assert out["cash_snapshot"]["status"] == "unknown"
@@ -533,15 +542,16 @@ def test_load_portfolio_context_auto_ignores_local_holdings_cache_when_futu_fail
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
         pc.load_cached_json = old_load_cached_json  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_filters_account(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
         shared_ctx = {
             "as_of_utc": "2026-04-14T00:00:00+00:00",
@@ -565,7 +575,7 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_filters_a
             return None
 
         pc.load_cached_json = _load_cached  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: _portfolio_ctx("sy", usd_cash=1500.0, shares=200)  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: _portfolio_ctx("sy", usd_cash=1500.0, shares=200)  # type: ignore[assignment]
 
         runtime_cfg = {
             "accounts": ["sy"],
@@ -584,15 +594,16 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_filters_a
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
         pc.load_cached_json = old_load_cached_json  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_stock_account(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
         pc.is_fresh = lambda path, ttl_sec: Path(path).name == "portfolio_context.json"  # type: ignore[assignment]
 
@@ -605,7 +616,7 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_stock_acc
             return None
 
         pc.load_cached_json = _load_cached  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: _portfolio_ctx("sy", usd_cash=1500.0, shares=200)  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: _portfolio_ctx("sy", usd_cash=1500.0, shares=200)  # type: ignore[assignment]
 
         runtime_cfg = {
             "accounts": ["sy"],
@@ -624,15 +635,16 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_stock_acc
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
         pc.load_cached_json = old_load_cached_json  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
 
 
 def test_load_portfolio_context_futu_refreshes_matching_cache_for_withdrawals(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
+    import src.application.futu_portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
-    old_fetch = pc.fetch_futu_portfolio_context
+    old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
         pc.is_fresh = lambda path, ttl_sec: Path(path).name == "portfolio_context.json"  # type: ignore[assignment]
 
@@ -666,7 +678,7 @@ def test_load_portfolio_context_futu_refreshes_matching_cache_for_withdrawals(tm
             return None
 
         pc.load_cached_json = _load_cached  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = lambda **_kwargs: _load_cached(Path("portfolio_context.json"))  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = lambda **_kwargs: _load_cached(Path("portfolio_context.json"))  # type: ignore[assignment]
 
         runtime_cfg = {
             "accounts": ["user1"],
@@ -685,4 +697,4 @@ def test_load_portfolio_context_futu_refreshes_matching_cache_for_withdrawals(tm
     finally:
         pc.is_fresh = old_is_fresh  # type: ignore[assignment]
         pc.load_cached_json = old_load_cached_json  # type: ignore[assignment]
-        pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]
+        futu_pc.fetch_futu_portfolio_context = old_fetch  # type: ignore[assignment]

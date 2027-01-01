@@ -149,8 +149,8 @@ def test_option_candidates_rechecks_only_when_decision_clock_changes(tmp_path, m
         option_candidates, "_prepare",
         lambda query, _context, now: option_candidates.PreparedQuery(query, config, {}, ("local", 1), now.date()),
     )
-    monkeypatch.setattr(option_candidates, "build_ready_futu_quote_gateway", lambda **_: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(option_candidates, "fetch_symbol_request", lambda _request: {"rows": [], "meta": {}})
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", lambda _request: {"rows": [], "meta": {}})
     monkeypatch.setattr(option_candidates, "_collect_earnings", lambda *args: clock.__setitem__(0, NOW + timedelta(seconds=elapsed)))
     evaluate = option_candidates._evaluate
 

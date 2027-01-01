@@ -21,17 +21,19 @@ from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from domain.domain.trade_contract_identity import contract_key, contract_share_quantity, require_option_multiplier
 from src.application.account_config import build_account_runtime_config, resolve_account_broker, resolve_configured_accounts
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.market_data_provider import resolve_market_data_provider
-from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.application.provider_admission import (
+    rate_limited_market_call,
+    resolve_market_quote_port,
+    resolve_option_chain_port,
+)
+from src.ports.option_chain import SymbolOptionChainRequest
 from src.application.opend_fetch_config import opend_fetch_kwargs
-from src.application.opend_symbol_fetching import FetchSymbolRequest
 from src.application.opend_utils import normalize_underlier
 from src.application.position_advice_inputs import read_advice_holdings as _read_holdings
 from src.application.position_advice_evidence import current_position_advice_evidence
 from src.application.opening_quote_evidence import OPENING_QUOTE_MAX_AGE_SECONDS
 from src.application.position_advice_inputs import select_ledger_positions
 from src.application.portfolio_context_service import load_account_portfolio_context, portfolio_position_snapshot_errors
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.position_advice_plugin import (
     PositionAdviceUnavailableError, position_advice_plugin_status, require_position_advice_plugin,
 )
@@ -120,7 +122,8 @@ def _current_requirement(*, provider: Any, gateway: Any, symbol: str, market: st
     code = normalize_underlier(symbol).code
 
     def limited(call: Callable[[], Any]) -> Any:
-        return rate_limited_opend_call(base_dir=runtime_root, endpoint="market_snapshot",
+        return rate_limited_market_call(base_dir=runtime_root, endpoint="market_snapshot",
+            provider=getattr(provider, "provider_name", "opend"),
             max_wait_sec=float(limits.get("snapshot_max_wait_sec", 30)),
             window_sec=float(limits.get("snapshot_window_sec", 30)),
             max_calls=int(limits.get("snapshot_max_calls", 60)), call=call,
@@ -548,7 +551,6 @@ def _covered_stock_evidence(*, records: list[dict[str, Any]], position: dict[str
         portfolio = load_account_portfolio_context(runtime_config=config, account=account,
             market=broker, portfolio_source="futu", write_cache=False,
             state_dir=runtime_root / "output_accounts" / account / "state", log=lambda _: None,
-            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             exchange_rate_observation={}, required_position_asset_types=("stock",))
     except (OSError, RuntimeError, ValueError) as exc:
         return {"status": "unavailable", "reason_codes": ["stock_coverage_observation_unavailable"],
@@ -675,13 +677,15 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
             return result
     gateway = None
     try:
-        provider = resolve_market_data_provider(cfg)
-        route = provider.resolve_quote_route(cfg, market=market, symbol=position["symbol"])
-        if not route.ok or not route.host or not route.port:
+        quote_port = resolve_market_quote_port(cfg)
+        chain_port = resolve_option_chain_port(cfg)
+        provider_name = quote_port.provider_name
+        route = quote_port.resolve_route(cfg, market=market, symbol=position["symbol"])
+        if not route.ok:
             result["reason_codes"] = ["quote_route_unavailable"]
             return result
         limits = opend_fetch_kwargs(cfg)
-        observation = provider.get_underlier_observation(position["symbol"], host=route.host, port=route.port,
+        observation = quote_port.get_underlier_observation(position["symbol"], route=route,
             base_dir=runtime_root, deadline=stop, cancelled=is_cancelled,
             **{key: value for key, value in limits.items() if key.startswith("snapshot_")})
         check_run(stop, is_cancelled)
@@ -698,23 +702,47 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
         if not covered_call and request.get("min_new_strike", 0) >= spot:
             raise ValueError("min_new_strike must be below the current spot for an OTM replacement")
         check_run(stop, is_cancelled)
-        gateway = provider.open_quote_gateway(host=route.host, port=route.port,
-            is_option_chain_cache_enabled=True, deadline=stop, cancelled=is_cancelled)
+        gateway = quote_port.open_session(route,
+            chain_cache=True, deadline=stop, cancelled=is_cancelled)
         old_dte = (expiry - today).days
         replacement_filter = {"option_type": option_type,
             "min_strike": position["strike"] if covered_call else request.get("min_new_strike"),
             "max_strike": request.get("max_new_strike") if covered_call else min(position["strike"], spot),
             "min_dte": old_dte, "max_dte": (max_expiry - today).days}
-        fetch_request = FetchSymbolRequest(symbol=position["symbol"], host=route.host, port=route.port,
-            market_data_provider=provider.name, base_dir=runtime_root, gateway=gateway, option_types=option_type,
-            underlier_observation=observation.to_dict(), fetch_spot_if_missing=False, trading_date=today.isoformat(),
-            min_dte=old_dte, max_dte=(max_expiry - today).days, include_realized_volatility=False,
-            deadline=stop, cancelled=is_cancelled, chain_cache=True, freshness_policy="force_refresh", **limits,
-            query_filters=[{"option_type": option_type, "min_strike": position["strike"], "max_strike": position["strike"],
-                "min_dte": old_dte, "max_dte": old_dte}, replacement_filter])
-        bundle = provider.fetch_symbol_request(fetch_request)
+        fetch_request = SymbolOptionChainRequest(
+            symbol=position["symbol"],
+            market_data_provider=provider_name,
+            route=route,
+            payload={
+                "base_dir": runtime_root,
+                "gateway": gateway,
+                "option_types": option_type,
+                "underlier_observation": observation.to_dict(),
+                "fetch_spot_if_missing": False,
+                "trading_date": today.isoformat(),
+                "min_dte": old_dte,
+                "max_dte": (max_expiry - today).days,
+                "include_realized_volatility": False,
+                "deadline": stop,
+                "cancelled": is_cancelled,
+                "chain_cache": True,
+                "freshness_policy": "force_refresh",
+                **limits,
+                "query_filters": [
+                    {
+                        "option_type": option_type,
+                        "min_strike": position["strike"],
+                        "max_strike": position["strike"],
+                        "min_dte": old_dte,
+                        "max_dte": old_dte,
+                    },
+                    replacement_filter,
+                ],
+            },
+        )
+        bundle = chain_port.fetch_symbol_chain(fetch_request)
         check_run(stop, is_cancelled)
-        requirement = _current_requirement(provider=provider, gateway=gateway, symbol=position["symbol"], market=market,
+        requirement = _current_requirement(provider=quote_port, gateway=gateway, symbol=position["symbol"], market=market,
             runtime_root=runtime_root, limits=limits, clock=clock, deadline=stop, cancelled=is_cancelled)
         evaluated_at = clock()
         result["evaluated_at_utc"] = evaluated_at.isoformat()
@@ -732,7 +760,7 @@ def _roll_candidates(payload: Mapping[str, Any], *, config: dict[str, Any], conf
             full_cycle_history=roll_histories.get(position.get("lot_id")))
         check_run(stop, is_cancelled)
         result["reason_codes"] = list(dict.fromkeys(result["reason_codes"]))
-        result["source"] = {"ledger": "canonical_position_lot", "lot_id": request["lot_id"], "market_data_provider": provider.name,
+        result["source"] = {"ledger": "canonical_position_lot", "lot_id": request["lot_id"], "market_data_provider": provider_name,
             "spot_observed_at_utc": observation.observed_at_utc, "effective_max_new_expiration": max_expiry.isoformat(),
             ("max_new_strike" if covered_call else "min_new_strike"):
                 request.get("max_new_strike" if covered_call else "min_new_strike")}

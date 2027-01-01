@@ -45,7 +45,7 @@ from src.application.required_data_plan_identity import (
 from src.application.required_data_snapshot import (
     resolve_frozen_required_data_csv_bytes,
 )
-from src.application.market_data_provider import market_data_source
+from src.application.provider_admission import market_data_source
 from src.application.required_data_snapshot import assert_required_data_source
 from src.application.close_advice_quote_cache import quote_cache_metadata_path, validate_quote_cache_metadata
 

@@ -592,7 +592,8 @@ def test_lazy_pandas_modules_do_not_eagerly_import_pandas() -> None:
 
     for module in (
         "src.infrastructure.io_utils",
-        "src.infrastructure.futu_dataframe",
+        "src.infrastructure.tabular_records",
+        "src.application.short_vol_metrics",
         "src.application.numeric_helpers",
         "src.application.opend_fetch_config",
         "src.application.option_chain_fetching",

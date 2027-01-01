@@ -48,7 +48,7 @@ def _verified_source(base: Path, path: Path, account: str, market: str) -> dict[
     cfg = load_published_account_run_config(base=base, run_id=run_id, account=account,
         state_path=account_run_config_path(base=base, run_id=run_id, account=account),
         account_config_sha256=manifest["account_config_sha256"])
-    from src.application.futu_quote_routing import runtime_config_market
+    from src.application.config_primitives import runtime_config_market
     if runtime_config_market(cfg) != market:
         raise ValueError("source_market_mismatch")
     scope = account_decision_scope(cfg, account=account)

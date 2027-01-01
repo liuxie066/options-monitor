@@ -9,15 +9,18 @@ domain rules, external adapters, and local state repositories.
 | Layer | Path | Owns |
 |---|---|---|
 | Interfaces | `src/interfaces/` | Native CLI (`./om`) and Inbound Bot request/response adaptation |
-| Application | `src/application/` | Use-case orchestration, config assembly, pipeline execution, notification flow |
+| Application | `src/application/` | Use-case orchestration, config assembly, pipeline execution, notification flow, single provider admission (`src/application/provider_admission.py`), and offline broker identity (`src/application/broker_identity.py`) |
+| Ports | `src/ports/` | Pure-leaf stdlib-only provider `Protocol` contracts, neutral DTOs, and unified `PortError` hierarchy (zero internal or SDK dependencies) |
 | Domain | `domain/domain/` | Deterministic strategy, scheduler, notification, position, and schema decisions |
-| Infrastructure | `src/infrastructure/` | OpenD/Futu, Feishu, WeChat ClawBot, exchange-rate and subprocess adapters |
+| Infrastructure | `src/infrastructure/` | Neutral `fetch_control` / `tabular_records` plus OpenD/Futu, Longbridge, Feishu, WeChat ClawBot, exchange-rate and subprocess adapters |
 | Storage | `domain/storage/` | Local path conventions and repository-style reads/writes for run state and reports |
 
 Rules:
 
 - `domain/domain` must not import `src` or `scripts`.
 - `src/application` must not import `scripts`.
+- `src/ports` must remain a pure leaf with stdlib-only imports and zero vendor-specific identifiers.
+- Provider plugin admission (`market-opend`, `broker-futu`, `broker-longbridge`) enters exclusively through `src/application/provider_admission.py` (with `src/application/opend_upgrade_receipt.py` reserved as the explicit OpenD upgrade operational exception).
 - `scripts/` is reserved for operational wrappers, release helpers, diagnostics,
   and one-off tools that delegate into `src` or `domain`.
 - Public behavior should enter through native `./om` (`--version`, `--schema`, `--json`, documented in root `SKILL.md`), or
@@ -26,16 +29,21 @@ Rules:
 ## Optional capabilities and providers
 
 OM keeps strategy, ledger, evidence qualification and risk calculations in core.
-External capabilities enter through three boundaries:
+External capabilities enter through neutral port contracts in `src/ports/` and
+unified business admission in `src/application/provider_admission.py` (plus
+offline identity projection in `src/application/broker_identity.py`), alongside
+the PM boundary:
 
 ```mermaid
 flowchart LR
-  OM[OM application] --> MD[market_data_provider]
-  OM --> BP[broker_provider]
+  OM[OM application] --> Ports[src/ports protocols]
+  OM --> PA[src/application/provider_admission.py]
+  OM --> BI[src/application/broker_identity.py]
   OM --> PM[portfolio_management]
-  MD --> OpenD[OpenD market data]
-  BP --> Futu[Futu holdings and cash]
-  BP --> LB[Longbridge holdings and cash]
+  PA --> Ports
+  PA --> OpenD[OpenD market data]
+  PA --> Futu[Futu holdings, cash and trades]
+  PA --> LB[Longbridge holdings and cash]
   PM --> PKG[built-in src.application.plugins.pm]
   PKG --> HTTP[PM HTTP service]
 ```

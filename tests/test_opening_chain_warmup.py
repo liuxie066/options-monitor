@@ -333,7 +333,7 @@ def test_broad_cache_remains_day_scoped_and_preserves_all_strikes(tmp_path):
         gateway = provider.open_quote_gateway()
         try:
             result = fetch_option_chains(
-                gateway=gateway, retry_call=mod.retry_futu_gateway_call,
+                gateway=gateway, retry_call=mod.retry_quote_call,
                 request=OptionChainFetchRequest(
                     symbol="ALFA", underlier_code="US.ALFA", expirations=[EXPIRATIONS[0]],
                     base_dir=tmp_path, asof_date=(TRADING_DATE + timedelta(days=1)).isoformat(),

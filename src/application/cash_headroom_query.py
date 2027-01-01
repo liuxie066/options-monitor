@@ -33,7 +33,6 @@ from src.infrastructure.exchange_rates import (
     get_exchange_rates_or_fetch_latest,
 )
 from src.application.positions.context_builder import build_context as build_option_positions_context
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.ledger.api import list_position_lot_snapshots, read_position_query_ledger
 from src.application.portfolio_context_service import load_account_portfolio_context, cash_snapshot_is_usable, withdrawal_reserve_is_usable
 
@@ -385,7 +384,6 @@ def query_sell_put_cash(
             log=lambda _message: None,
             runtime_config=runtime_cfg,
             portfolio_source=None,
-            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             exchange_rate_observation=exchange_rate_payload,
             exchange_rate_cache_path=fx_cache_path,
             load_json_fn=load_json,

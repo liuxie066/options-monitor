@@ -16,7 +16,8 @@ from domain.domain.wheel_call_allocation import parse_wheel_call_allocations
 from src.application.agent_tool_config import DEFAULT_CONFIGS, load_runtime_config, repo_base
 from src.application.runtime_config_freshness import RUNTIME_MARKETS, ensure_runtime_config_freshness
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
+from src.application.account_config import resolve_futu_account_ids
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
 from src.application.ledger.api import (
     apply_trade_attribution as apply_trade_attribution,
     build_trade_attribution_view as build_trade_attribution_view,
@@ -33,7 +34,7 @@ from src.infrastructure.signed_cursor import (
     decode_cursor as decode_evidence_cursor,
     encode_cursor as encode_evidence_cursor,
 )
-from src.application.futu_quote_routing import runtime_config_market
+from src.application.config_primitives import runtime_config_market
 from src.application.write_contract import write_control
 from domain.domain.symbol_identity import resolve_symbol_identity, symbol_market
 from src.application.wheel.candidate_snapshot import load_wheel_scan_recommendation_evidence

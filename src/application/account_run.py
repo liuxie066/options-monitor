@@ -28,7 +28,6 @@ from src.application.config_sections import (
 )
 from src.application.close_advice_runner import run_close_advice
 from src.application.roll_quote_refresh import refresh_roll_quote_evidence
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.portfolio_context_service import load_account_portfolio_context
 from src.application.prepared_portfolio_context import (
     PreparedPortfolioContextError,
@@ -39,7 +38,7 @@ from src.application.prepared_option_positions_context import (
     load_prepared_option_positions_context,
 )
 from src.infrastructure.external_services import run_pipeline_script
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 from src.application.runtime_trigger_context import tick_subprocess_env
 from src.infrastructure.io_utils import utc_now
 from src.application.multi_tick.misc import (
@@ -214,7 +213,6 @@ def _refresh_roll_portfolio_context(
             log=lambda _: None,
             runtime_config=dict(config),
             portfolio_source=str(source),
-            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             load_json_fn=lambda _: None,
             write_cache=False,
             required_position_asset_types=("stock",),

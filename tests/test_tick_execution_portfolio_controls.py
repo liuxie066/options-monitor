@@ -138,7 +138,15 @@ def test_other_broker_keeps_its_existing_signature_and_rejects_cancelled_data(
             cancelled.set()
         return longbridge_fixtures.observation()
 
-    monkeypatch.setattr(service, "resolve_broker_portfolio_provider", lambda *_args, **_kwargs: provider)
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        service,
+        "require_broker_portfolio_port",
+        lambda *_args, **_kwargs: SimpleNamespace(
+            broker_id="longbridge",
+            fetch_portfolio_context=lambda **params: provider(**params),
+        ),
+    )
 
     def run():
         return service.load_account_portfolio_context(

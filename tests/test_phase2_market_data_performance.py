@@ -250,10 +250,10 @@ def test_prefetch_reuses_worker_and_quote_gateways_across_waves(tmp_path, monkey
         chain_fetching, "build_ready_futu_quote_gateway",
         lambda **_kwargs: pytest.fail("prefetch should open expiration gateways through its pool"),
     )
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *_args, **_kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
     monkeypatch.setattr(prefetch, "resolve_watchlist_config", lambda _cfg: watchlist)
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **_kwargs: ({}, set()))
-    monkeypatch.setattr(prefetch, "prefetch_market_earnings_calendars", lambda **_kwargs: {})
+    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
     monkeypatch.setattr(prefetch, "fetch_symbol", fake_fetch)
     prefetch_fixtures._patch_success_finalizer(monkeypatch)
     prefetch_fixtures._silence_source_snapshot_events(monkeypatch)
@@ -300,11 +300,11 @@ def test_concurrent_prefetch_cleanup_leaves_peer_gateway_open(tmp_path, monkeypa
         return prefetch_fixtures._strict_success_rows_for_fetch(symbol, kwargs)
 
     monkeypatch.setattr(futu_gateway, "build_ready_futu_quote_gateway", make_gateway)
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *_args, **_kwargs: prefetch_fixtures._upcoming_expirations())
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *_args, **_kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: prefetch_fixtures._upcoming_expirations())
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
     monkeypatch.setattr(prefetch, "resolve_watchlist_config", lambda _cfg: watchlist)
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **_kwargs: ({}, set()))
-    monkeypatch.setattr(prefetch, "prefetch_market_earnings_calendars", lambda **_kwargs: {})
+    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
     monkeypatch.setattr(prefetch, "fetch_symbol", fetch)
     prefetch_fixtures._patch_success_finalizer(monkeypatch)
     prefetch_fixtures._silence_source_snapshot_events(monkeypatch)

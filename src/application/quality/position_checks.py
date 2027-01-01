@@ -29,7 +29,7 @@ from src.application.quality.model import (
     utc_iso,
 )
 from src.application.trades.lifecycle import PENDING_STATUSES
-from src.application.quality.opend_position_adapter import OpenDOptionSnapshot
+from src.ports.broker_portfolio import BrokerOptionPositionSnapshot
 from domain.domain.position_snapshot import position_snapshot_scope_errors
 
 
@@ -432,7 +432,7 @@ def _pending_lifecycle_coverage(
 
 
 def _snapshot_source_errors(
-    snapshot: OpenDOptionSnapshot, *, account: str, market: str, now: datetime,
+    snapshot: BrokerOptionPositionSnapshot, *, account: str, market: str, now: datetime,
 ) -> list[str]:
     errors: list[str] = []
     if not snapshot.complete or not snapshot.refresh_cache:
@@ -463,7 +463,7 @@ def _snapshot_source_errors(
     return sorted(set(errors))
 
 
-def _comparison_rows(snapshot: OpenDOptionSnapshot) -> list[dict[str, Any]]:
+def _comparison_rows(snapshot: BrokerOptionPositionSnapshot) -> list[dict[str, Any]]:
     if not snapshot.snapshot_input:
         return snapshot.rows
     rows: list[dict[str, Any]] = []
@@ -483,7 +483,7 @@ def _comparison_rows(snapshot: OpenDOptionSnapshot) -> list[dict[str, Any]]:
 
 def build_position_dataset(
     *,
-    snapshot: OpenDOptionSnapshot,
+    snapshot: BrokerOptionPositionSnapshot,
     local_lots: list[dict[str, Any]],
     account: str,
     market: str,
@@ -816,7 +816,7 @@ def build_position_dataset(
 
 def build_opend_runtime_check(
     *,
-    snapshot: OpenDOptionSnapshot,
+    snapshot: BrokerOptionPositionSnapshot,
     observed_at_utc: str,
 ) -> dict[str, Any]:
     errors = _snapshot_source_errors(

@@ -55,22 +55,33 @@ def correction(*, cfg, account, account_id, environment, gateway=None, gateway_f
             flow_map[fid] = row
         funds = None
         if action == "settle":
-            funds = gateway.get_account_balance(acc_id=account_id, trd_env=environment,
-                                               currency="CNH", refresh_cache=True)
-            if hasattr(funds, "to_dict"):
-                funds = funds.to_dict("records")
-            if not isinstance(funds, list) or len(funds) != 1:
+            from src.application.portfolio_context_service import evaluate_account_cash_snapshot
+            from src.application.provider_admission import require_broker_portfolio_port
+
+            if hasattr(gateway, "fetch_fresh_cash_balance"):
+                fresh = gateway.fetch_fresh_cash_balance(
+                    cfg=cfg,
+                    account=account,
+                    physical_account_id=str(account_id),
+                    environment=environment,
+                    currency="CNH",
+                    observed_at=now.isoformat(),
+                )
+            else:
+                port = require_broker_portfolio_port(cfg, account=account, broker_id="futu", gateway=gateway)
+                fresh = port.fetch_fresh_cash_balance(
+                    cfg=cfg,
+                    account=account,
+                    physical_account_id=str(account_id),
+                    environment=environment,
+                    currency="CNH",
+                    observed_at=now.isoformat(),
+                )
+            funds = list(fresh["balance_rows"])
+            if len(funds) != 1:
                 raise ValueError("current funds unavailable")
             pending_cash_component(funds)
-            from src.application.futu_portfolio_context import build_futu_portfolio_context
-            from src.application.portfolio_context_service import evaluate_account_cash_snapshot
-
-            context = build_futu_portfolio_context(
-                balance_rows=funds, position_rows=[], account=account,
-                cash_source_observed_at=now.isoformat(), futu_account_id=str(account_id),
-                broker_account_identifiers={str(account_id)},
-                trd_env=environment, capacity_market=str(cfg.get("_resolved", {}).get("market", "us")),
-            )
+            context = fresh["portfolio_context"]
             verdict = evaluate_account_cash_snapshot(context, config=cfg, account=account, evaluated_at=now)
             if verdict["status"] != "fresh":
                 raise ValueError("current funds qualification unavailable")

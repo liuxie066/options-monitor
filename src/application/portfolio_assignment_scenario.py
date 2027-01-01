@@ -44,14 +44,14 @@ from src.application.portfolio_context_service import (
     portfolio_position_snapshot_errors,
     withdrawal_reserve_is_usable,
 )
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context, infer_futu_portfolio_settings
-from src.application.market_data_provider import (
-    resolve_market_data_provider,
-    resolve_quote_route as resolve_futu_quote_route,
-    open_quote_gateway as build_ready_futu_quote_gateway,
-    get_underlier_observations as get_underlier_observations_opend,
-    get_stock_valuation_quote,
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
+from src.application.provider_admission import (
+    project_market_quote_route_offline,
+    require_broker_portfolio_port,
+    resolve_market_data_provider_name,
+    resolve_market_quote_port,
 )
+from src.ports.market_quote import MarketQuoteRoute
 from src.application.opend_fetch_config import DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT, resolve_opend_fetch_limits
 from src.application.opend_utils import normalize_underlier
 from src.infrastructure.exchange_rates import (
@@ -407,13 +407,12 @@ def _read_futu_quotes(
 
     if not codes:
         return [], []
-    provider = resolve_market_data_provider(runtime_config)
-    # Keep the default module patchpoints' original call signatures.
-    provider_kwargs = {} if provider.name == "opend" else {"market_data_provider": provider.name}
-    route = resolve_futu_quote_route(runtime_config)
+    quote_port = resolve_market_quote_port(runtime_config)
+    provider_name = quote_port.provider_name
+    route = quote_port.resolve_route(runtime_config)
     if route.status == "missing":
-        if provider.name != "opend":
-            return [], [f"{provider.name} quote route unavailable"]
+        if provider_name != "opend":
+            return [], [f"{provider_name} quote route unavailable"]
         endpoints = {
             (str(settings.get("host") or "").strip(), str(settings.get("port") or "").strip())
             for account in contexts
@@ -424,9 +423,13 @@ def _read_futu_quotes(
         host, port = next(iter(endpoints))
         if not host or not port:
             return [], ["Futu quote route unavailable: account endpoint is missing"]
-    elif route.ok:
-        host, port = route.host, route.port
-    else:
+        route = MarketQuoteRoute(
+            provider=provider_name,
+            source=quote_port.source_name(),
+            status="ok",
+            opaque_binding={"host": str(host), "port": int(port)},
+        )
+    elif not route.ok:
         return [], [f"Futu quote route unavailable: {', '.join(route.errors)}"]
     underliers = {}
     warnings: list[str] = []
@@ -451,18 +454,19 @@ def _read_futu_quotes(
     fetch_limits = resolve_opend_fetch_limits(dict(runtime_config))
     now_ms = lambda: int(datetime.now(timezone.utc).timestamp() * 1000)
     try:
-        gateway = build_ready_futu_quote_gateway(
-            host=str(host), port=int(port), is_option_chain_cache_enabled=False, **provider_kwargs
-        )
+        gateway = quote_port.open_session(route, chain_cache=False)
         observations = {}
         for market in {item.market for item in underliers.values()}:
-            observations.update(get_underlier_observations_opend(
+            observations.update(quote_port.get_underlier_observations(
                 gateway, [item.code for item in underliers.values() if item.market == market],
                 market=market, base_dir=repo_base(), snapshot_limit=fetch_limits.market_snapshot,
-                snapshot_batch_size=DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT, **provider_kwargs,
+                snapshot_batch_size=DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT,
             ))
         quote_source_default = (
-            "futu_opend_market_snapshot" if provider.name == "opend" else f"{provider.name}_market_snapshot"
+            "futu_opend_market_snapshot" if provider_name == "opend" else f"{provider_name}_market_snapshot"
+        )
+        daily_close_source = (
+            "futu_opend_daily_close" if provider_name == "opend" else f"{provider_name}_daily_close"
         )
         for code, underlier in underliers.items():
             observed = observations.get(underlier.code)
@@ -472,11 +476,11 @@ def _read_futu_quotes(
                 if observed is None:
                     raise ValueError("underlier_observation_missing")
                 stage = "valuation_quote"
-                snapshot = get_stock_valuation_quote(
+                snapshot = quote_port.get_stock_valuation_quote(
                     gateway, symbol=code, underlier=underlier, observation=observed,
                     base_dir=repo_base(), calendar_cache=calendars,
                     history_limit=fetch_limits.history_kline, now_ms=now_ms,
-                    quote_rights_cache=quote_rights_cache, allow_intraday_live_book_mid=True, **provider_kwargs,
+                    quote_rights_cache=quote_rights_cache, allow_intraday_live_book_mid=True,
                 )
                 stage = "revalidation"
                 eval_ms = now_ms()
@@ -524,7 +528,7 @@ def _read_futu_quotes(
                 }
             quote = _valuation_quote(
                 code, underlier.currency, price, rate, observed_at, underlier.market, calendar=calendar,
-                source=("futu_opend_daily_close" if market_evidence else quote_source_default),
+                source=(daily_close_source if market_evidence else quote_source_default),
             )
             quote["quote_observed_at_ms"] = snapshot["quote_observed_at_ms"]
             quote["quote_observation"] = snapshot["quote_observation"]
@@ -778,10 +782,11 @@ def recover_position_sizing_quotes(
             or pm_freshness.get("trust_status") != "trusted"
         ):
             return context
-    provider = resolve_market_data_provider(runtime_config)
-    quote_source = "futu_opend_market_snapshot" if provider.name == "opend" else f"{provider.name}_market_snapshot"
-    direct_sources = {quote_source, "futu_opend_daily_close"}
-    route = resolve_futu_quote_route(runtime_config)
+    provider_name = resolve_market_data_provider_name(runtime_config)
+    quote_source = "futu_opend_market_snapshot" if provider_name == "opend" else f"{provider_name}_market_snapshot"
+    daily_close_source = "futu_opend_daily_close" if provider_name == "opend" else f"{provider_name}_daily_close"
+    direct_sources = {quote_source, daily_close_source}
+    route = project_market_quote_route_offline(runtime_config)
     if not route.ok:
         return context
 
@@ -869,9 +874,9 @@ def recover_position_sizing_quotes(
         recovered = _try_recover_symbol_quote(
             code=code,
             quotes=quotes,
-            provider_name=provider.name,
-            route_host=route.host,
-            route_port=route.port,
+            provider_name=provider_name,
+            route_host=route.opaque_binding.get("host"),
+            route_port=route.opaque_binding.get("port"),
             quote_source=quote_source,
             fx_rates=fx_rates,
             now_utc=now,
@@ -981,9 +986,9 @@ def recover_position_sizing_quotes(
         recovered = _try_recover_symbol_quote(
             code=code,
             quotes=quotes,
-            provider_name=provider.name,
-            route_host=route.host,
-            route_port=route.port,
+            provider_name=provider_name,
+            route_host=route.opaque_binding.get("host"),
+            route_port=route.opaque_binding.get("port"),
             quote_source=quote_source,
             fx_rates=fx_rates,
             now_utc=now,
@@ -1017,9 +1022,9 @@ def recover_position_sizing_quotes(
             _try_recover_symbol_quote(
                 code=code,
                 quotes=quotes,
-                provider_name=provider.name,
-                route_host=route.host,
-                route_port=route.port,
+                provider_name=provider_name,
+                route_host=route.opaque_binding.get("host"),
+                route_port=route.opaque_binding.get("port"),
                 quote_source=quote_source,
                 fx_rates=fx_rates,
                 now_utc=now,
@@ -1396,7 +1401,10 @@ def query_portfolio_assignment_scenario(
                 runtime_config=runtime_config, market="富途" if provider == "futu" else provider,
                 portfolio_source=provider,
                 state_dir=runtime_root / "output_accounts" / account / "state",
-                log=lambda _: None, fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
+                log=lambda _: None,
+                fetch_futu_portfolio_context_fn=lambda **kw: require_broker_portfolio_port(
+                    runtime_config, account=account, broker_id="futu",
+                ).fetch_portfolio_context(**kw),
                 exchange_rate_cache_path=runtime_root / "output_shared" / "state" / "rate_cache.json",
                 write_cache=False, required_position_asset_types=("stock",),
                 account=account,

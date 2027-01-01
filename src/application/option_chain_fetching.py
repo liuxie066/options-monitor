@@ -20,8 +20,9 @@ from src.application.opend_fetch_config import (
 )
 from src.application.opend_normalize import normalize_opend_option_type
 from src.infrastructure.io_utils import atomic_write_json
-from src.infrastructure.futu_dataframe import futu_dataframe_records
-from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
+from src.infrastructure.tabular_records import dataframe_records
+from src.infrastructure.futu_gateway import FutuGateway
+from src.infrastructure.fetch_control import check_fetch_control
 
 
 FreshnessPolicy = Literal["cache_first", "refresh_missing", "force_refresh"]
@@ -433,7 +434,7 @@ def _split_option_chain_window(
     if not {"strike_time", "code"}.issubset(frame.columns):
         raise ValueError("option chain window lacks expiration identity")
     dates = frame["strike_time"].map(normalize_expiration_ymd)
-    rows = futu_dataframe_records(frame)
+    rows = dataframe_records(frame)
     _validate_query_chain_rows(rows, None)
     if frame["code"].duplicated().any() or not dates.between(expirations[0], expirations[-1]).all():
         raise ValueError("option chain window contains conflicting rows")
@@ -671,7 +672,7 @@ def fetch_option_chains(
         try:
             if shard is None:
                 chain_frame = _chain_value_to_frame(chain)
-                chain_rows = futu_dataframe_records(chain_frame)
+                chain_rows = dataframe_records(chain_frame)
             else:
                 chain_frame, chain_rows = shard
             if local_cache is not None:

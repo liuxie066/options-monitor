@@ -6,7 +6,7 @@ from typing import Any, Callable
 
 from src.application.option_chain_fetching import FileRateLimiter
 from src.infrastructure.opend_retcodes import classify_opend_error
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 
 
 def opend_endpoint_limiter_state_path(base_dir: Path, endpoint: str) -> Path:

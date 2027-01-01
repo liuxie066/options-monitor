@@ -20,8 +20,9 @@ from src.application.opend_fetch_config import (
 from src.application.opend_utils import normalize_underlier
 from src.application.option_chain_fetching import classify_option_chain_error
 from src.application.plugin_runtime import PluginUnavailableError
-from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call, check_fetch_control
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.infrastructure.fetch_control import check_fetch_control
+from src.infrastructure.tabular_records import dataframe_records
 from src.infrastructure.opend_retcodes import classify_opend_error
 
 
@@ -159,7 +160,7 @@ def _capture_snapshot_provider_response(result, receipts, provider_responses):
     response = {"batch_receipt_index": len(receipts) - 1, "rows": None, "capture_error": None}
     provider_responses.append(response)
     try:
-        response["rows"] = [] if result is None else futu_dataframe_records(result)
+        response["rows"] = [] if result is None else dataframe_records(result)
     except Exception as exc:
         # Capturing extra provider fields must not change the quote owner's result.
         response["capture_error"] = type(exc).__name__
@@ -620,7 +621,7 @@ def _provider_rows_by_code(
         rows = [dict(item) for item in value if isinstance(item, dict)]
     elif hasattr(value, "to_dict"):
         try:
-            raw_rows = futu_dataframe_records(value)
+            raw_rows = dataframe_records(value)
         except TypeError:
             raw_rows = value.to_dict("records")
         if isinstance(raw_rows, list):
@@ -1056,7 +1057,7 @@ def keep_snapshot_record_columns(snap: Any, keep_columns: list[str]) -> tuple[li
         return [], []
     records: list[dict[str, Any]] = []
     try:
-        records = [dict(rec) for rec in futu_dataframe_records(snap[keep]) if isinstance(rec, dict)]
+        records = [dict(rec) for rec in dataframe_records(snap[keep]) if isinstance(rec, dict)]
     except Exception:
         try:
             for row in snap.to_dict("records"):
