@@ -2714,7 +2714,7 @@ def service_status_from_profile(
                 try:
                     require_inbound_channel(channel, bot_config_path)
                     if channel == "feishu":
-                        from src.infrastructure.feishu_ws_client import is_feishu_ws_sdk_available
+                        from src.application.channels.feishu_transport import is_feishu_ws_sdk_available
                         if not is_feishu_ws_sdk_available():
                             raise AgentToolError(code="CHANNEL_DEPENDENCY_MISSING", message="Feishu WebSocket SDK is missing")
                     service["channel_readiness"] = {"ok": True, "channel": channel}

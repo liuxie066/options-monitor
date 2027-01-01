@@ -140,7 +140,7 @@ PM（`pm`）与富途券商（`broker-futu`）、OpenD 行情（`market-opend`�
 
 ## 可选消息渠道
 
-飞书（`feishu`）与微信（`wechat`）传输实现均已随 OM 内置（`src/application/plugins/feishu/` 与 `src/application/plugins/wechat/`），默认关闭且冷启动零 SDK 导入。Feishu Bitable 数据集成独立于消息通道。
+飞书（`feishu`）与微信（`wechat`）传输实现均已随 OM 内置（`src/adapters/feishu/` 与 `src/adapters/wechat/`），默认关闭且冷启动零 SDK 导入。Feishu Bitable 数据集成独立于消息通道。
 
 - **微信（`wechat`）**：仅用 Python 标准库，无额外第三方 SDK 依赖。
 - **飞书 REST 通知**：仅用 Python 标准库，不需要安装 `lark-oapi`。

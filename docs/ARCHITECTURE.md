@@ -11,7 +11,7 @@ domain rules, external adapters, and local state repositories.
 | Interfaces | `src/interfaces/` | Native CLI (`./om`) and Inbound Bot request/response adaptation |
 | Application | `src/application/` | Use-case orchestration, config assembly, pipeline execution, notification flow, single provider admission (`src/application/provider_admission.py`), and offline broker identity (`src/application/broker_identity.py`) |
 | Ports | `src/ports/` | Pure-leaf stdlib-only provider `Protocol` contracts, neutral DTOs, and unified `PortError` hierarchy (zero internal or SDK dependencies) |
-| Adapters | `src/adapters/` | Consolidated vendor provider/broker adapters (`src/adapters/futu/` with independent `market_opend` and `broker_futu` built-in entries, and `src/adapters/longbridge/` with bilateral zero cross-import) |
+| Adapters | `src/adapters/` | Consolidated external adapters (`src/adapters/futu/` with independent `market_opend` and `broker_futu` built-in entries, `src/adapters/longbridge/` with bilateral zero cross-import, and `src/adapters/{feishu,wechat,pm}/` lazy-loaded transports) |
 | Domain | `domain/domain/` | Deterministic strategy, scheduler, notification, position, and schema decisions |
 | Infrastructure | `src/infrastructure/` | Neutral `fetch_control`, `tabular_records`, `external_services` (generic subprocess utilities), Feishu, WeChat ClawBot, and exchange-rate adapters |
 | Storage | `domain/storage/` | Local path conventions and repository-style reads/writes for run state and reports |
@@ -21,7 +21,7 @@ Rules:
 - `domain/domain` must not import `src` or `scripts`.
 - `src/application` must not import `scripts`.
 - `src/ports` must remain a pure leaf with stdlib-only imports and zero vendor-specific identifiers.
-- Provider plugin admission (`market-opend`, `broker-futu`, `broker-longbridge`) and all core-to-`src/adapters/*` imports enter exclusively through `src/application/provider_admission.py` (with `src/application/opend_upgrade_receipt.py` narrowed to `market-opend` only). Core modules outside `src/adapters/` may not import vendor SDKs (`futu`, `longbridge`), except `plugin_runtime.py::validate_longbridge_sdk` for `longbridge` distribution validation. `src/adapters/futu/` and `src/adapters/longbridge/` maintain strict bilateral zero cross-import isolation.
+- Provider plugin admission (`market-opend`, `broker-futu`, `broker-longbridge`) and all core-to-`src/adapters/*` imports enter exclusively through `src/application/provider_admission.py` (with `src/application/opend_upgrade_receipt.py` narrowed to `market-opend` only); `feishu`, `wechat`, and `pm` enter lazily through `src/application/channels/plugins.py` and `src/application/plugin_runtime.py`. Core modules outside `src/adapters/` may not import vendor SDKs (`futu`, `longbridge`, `lark_oapi`), except `plugin_runtime.py::validate_longbridge_sdk` for `longbridge` and `plugin_runtime.py::validate_feishu_sdk` for `lark_oapi`. `src/adapters/futu/` and `src/adapters/longbridge/` maintain strict bilateral zero cross-import isolation.
 - `scripts/` is reserved for operational wrappers, release helpers, diagnostics,
   and one-off tools that delegate into `src` or `domain`.
 - Public behavior should enter through native `./om` (`--version`, `--schema`, `--json`, documented in root `SKILL.md`), or
@@ -45,7 +45,7 @@ flowchart LR
   PA --> OpenD[OpenD market data]
   PA --> Futu[Futu holdings, cash and trades]
   PA --> LB[Longbridge holdings and cash]
-  PM --> PKG[built-in src.application.plugins.pm]
+  PM --> PKG[built-in src.adapters.pm]
   PKG --> HTTP[PM HTTP service]
 ```
 
@@ -72,7 +72,7 @@ flowchart LR
   market analysis and historical evidence readers remain available. Generic identity comes from `risk_capacity.broker_capacity_binding`;
   existing OpenD v1 identity and historical candidate snapshots remain valid.
 - PM transport lives in the built-in lazy-loaded module under
-  `src/application/plugins/pm`; core owns its shared exceptions and evidence
+  `src/adapters/pm`; core owns its shared exceptions and evidence
   validators in `portfolio_management_contract.py`. Disabled PM never loads the
   module. Missing or damaged built-in capability reports `PORTFOLIO_MANAGEMENT_UNAVAILABLE`;
   OM help, tool schema and unrelated capabilities remain importable.
@@ -84,9 +84,9 @@ Futu v1/v2/v3 semantics; a Longbridge ID is never stored as `futu_account_id`.
 All seven official capabilities (`pm`, `position-advice`, `feishu`, `wechat`,
 `market-opend`, `broker-futu`, `broker-longbridge`) are consolidated as in-tree
 built-in lazy-loaded modules in `src/application/plugin_runtime.py::PLUGIN_CATALOG`
-(schema 3), with implementations under `domain/domain/position_advice/`,
-`src/application/plugins/` (`pm`, `feishu`, `wechat`), and `src/adapters/`
-(`src/adapters/futu/market_opend`, `src/adapters/futu/broker_futu`, `src/adapters/longbridge`). External plugin wheel publication, `om-plugins.json`,
+(schema 3), with implementations under `domain/domain/position_advice/` and `src/adapters/`
+(`src/adapters/pm`, `src/adapters/feishu`, `src/adapters/wechat`,
+`src/adapters/futu/market_opend`, `src/adapters/futu/broker_futu`, `src/adapters/longbridge`). External plugin wheel publication, `om-plugins.json`,
 `om plugins install/uninstall`, and custom `sys.meta_path` alias finders have been
 retired. `builtin_plugin_available` checks every relative path component and known
 submodule with `is_symlink()` before resolving (preventing out-of-tree symlink

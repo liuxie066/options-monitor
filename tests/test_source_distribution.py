@@ -23,7 +23,7 @@ PRODUCT_FILES = {
     "deploy/logrotate/options-monitor.conf.in", "services/systemd/example.service",
     "requirements/runtime.txt", "requirements/server.txt", "requirements/feishu.txt", "requirements/longbridge.txt",
     "constraints/runtime.txt", "constraints/server.txt",
-    "src/application/plugins/feishu/__init__.py",
+    "src/adapters/feishu/__init__.py",
     "docs/INSTALL.md", "docs/TOOL_REFERENCE.md", "docs/future_user_guide.md",
     "docs/DECISION_HISTORY.md", "docs/DECISION_HISTORY_PRD.md",
     "docs/architecture/data-storage-runtime-source-inventory.v1.json",

@@ -5420,7 +5420,8 @@ def integral_manual_trade_flow(tmp_path: Path, request: pytest.FixtureRequest):
     from src.application.positions import workflows
     from src.application.secret_store import INBOUND_OPERATION_HMAC_KEY, use_secret_provider
     from src.application.secret_store import runtime as secret_runtime
-    from src.infrastructure import feishu_bot, private_storage
+    from src.application.channels import feishu_transport
+    from src.infrastructure import private_storage
     from src.infrastructure.secret_store import factory as secret_factory
     from src.infrastructure.secret_store.memory import InMemorySecretProvider
 
@@ -5505,7 +5506,7 @@ def integral_manual_trade_flow(tmp_path: Path, request: pytest.FixtureRequest):
     monkeypatch.setattr(multiplier_cache, "refresh_via_opend", deny("OpenD multiplier refresh"))
     monkeypatch.setattr(multiplier_cache, "load_cache", deny("multiplier cache read"))
     for name in ("reply_message", "send_message", "send_post_message"):
-        monkeypatch.setattr(feishu_bot, name, deny(f"Feishu {name}"))
+        monkeypatch.setattr(feishu_transport, name, deny(f"Feishu {name}"))
     monkeypatch.setattr(notification_delivery_adapter, "send_feishu_app_message", deny("notification send"))
 
     real_load = agent_tool_config.load_runtime_config

@@ -5,18 +5,13 @@ from time import monotonic
 from typing import Any, Callable
 
 from src.application.channels.plugins import load_channel_plugin
+from src.application.channels.wechat_clawbot.contracts import (
+    DEFAULT_ILINK_BASE_URL,
+    HttpJsonFn,
+    ILINK_CHANNEL_VERSION,
+    WechatClawbotError,
+)
 from src.infrastructure.fetch_control import _FetchControlTimeout, check_fetch_control
-
-
-DEFAULT_ILINK_BASE_URL = "https://ilinkai.weixin.qq.com"
-HttpJsonFn = Callable[..., dict[str, Any]]
-ILINK_CHANNEL_VERSION = "1.0.0"
-
-
-class WechatClawbotError(RuntimeError):
-    def __init__(self, message: str, *, request_attempted: bool = False):
-        super().__init__(message)
-        self.request_attempted = request_attempted
 
 
 def http_json(
@@ -57,3 +52,13 @@ class WechatClawbotClient:
         return load_channel_plugin("wechat_clawbot", module="ilink_client").WechatClawbotClient(
             bot_token=bot_token, base_url=base_url, timeout=timeout, http_json_fn=http_json_fn,
         )
+
+
+__all__ = [
+    "DEFAULT_ILINK_BASE_URL",
+    "HttpJsonFn",
+    "ILINK_CHANNEL_VERSION",
+    "WechatClawbotClient",
+    "WechatClawbotError",
+    "http_json",
+]

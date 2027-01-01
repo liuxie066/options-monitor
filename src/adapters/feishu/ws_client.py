@@ -1,37 +1,20 @@
+"""Feishu SDK connectivity and event payload adaptation; loaded lazily on demand."""
 from __future__ import annotations
 
 import logging
 from typing import Any, Callable
 
-from src.application.channels.plugins import channel_plugin_installed, load_channel_plugin
-
-
 FeishuWsEventCallback = Callable[[dict[str, Any]], None]
-LOG = logging.getLogger("src.application.plugins.feishu.ws_client")
+LOG = logging.getLogger(__name__)
 
 
 def is_feishu_ws_sdk_available() -> bool:
-    if not channel_plugin_installed("feishu"):
-        return False
+    """Check whether the optional lark-oapi SDK can be imported."""
     try:
-        load_channel_plugin("feishu")
         import lark_oapi  # noqa: F401
     except Exception:
         return False
     return True
-
-
-def start_feishu_ws_client(
-    *,
-    app_id: str,
-    app_secret: str,
-    on_event: FeishuWsEventCallback,
-    log_level: str = "info",
-) -> None:
-    return load_channel_plugin("feishu", module="ws_client").start_feishu_ws_client(
-        app_id=app_id, app_secret=app_secret, on_event=on_event, log_level=log_level,
-        event_to_payload_fn=feishu_event_model_to_payload,
-    )
 
 
 def feishu_event_model_to_payload(event: Any) -> dict[str, Any]:
@@ -112,10 +95,49 @@ def feishu_event_model_to_payload(event: Any) -> dict[str, Any]:
     }
 
 
+def start_feishu_ws_client(
+    *,
+    app_id: str,
+    app_secret: str,
+    on_event: FeishuWsEventCallback,
+    event_to_payload_fn: Callable[[Any], dict[str, Any]] = feishu_event_model_to_payload,
+    log_level: str = "info",
+) -> None:
+    try:
+        import lark_oapi as lark
+        from lark_oapi.core.enum import LogLevel
+    except Exception as exc:
+        raise RuntimeError(
+            "lark-oapi is required for Feishu long-connection inbound; "
+            "install with requirements/feishu.txt -c constraints/server.txt"
+        ) from exc
+
+    def _on_message(event: Any) -> None:
+        try:
+            on_event(event_to_payload_fn(event))
+        except Exception:
+            LOG.exception("failed to enqueue Feishu WebSocket event")
+
+    builder = (
+        lark.EventDispatcherHandler.builder("", "")
+        .register_p2_im_message_receive_v1(_on_message)
+    )
+    register_card = getattr(builder, "register_p2_card_action_trigger", None)
+    if callable(register_card):
+        builder = register_card(_on_message)
+    handler = builder.build()
+    client = lark.ws.Client(
+        app_id=app_id,
+        app_secret=app_secret,
+        event_handler=handler,
+        log_level=getattr(LogLevel, str(log_level or "").strip().upper(), LogLevel.INFO),
+    )
+    client.start()
+
+
 def _getattr(value: Any, name: str) -> Any:
     return getattr(value, name, None) if value is not None else None
 
 
 def _text(value: Any) -> str:
     return str(value or "").strip()
-

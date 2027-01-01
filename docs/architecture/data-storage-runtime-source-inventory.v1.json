@@ -199,6 +199,14 @@
       ],
       "classifiers": [
         {
+          "path_glob": "src/adapters/**",
+          "owner": "channel_transport_adapters",
+          "operation": "encode_decode",
+          "history_dimension": "channel_transport_payloads",
+          "path_class": "compatibility_adapter",
+          "later_phase": "phase_5"
+        },
+        {
           "path_glob": "src/application/**",
           "owner": "application_data_adapters",
           "operation": "encode_decode",

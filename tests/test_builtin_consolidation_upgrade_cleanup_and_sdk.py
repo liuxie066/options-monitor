@@ -36,6 +36,13 @@ from src.application.plugin_runtime import (
 REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
+def _active_test_venv_dir() -> Path:
+    repo_venv = REPO_ROOT / ".venv"
+    if (repo_venv / "bin" / "python").is_file():
+        return repo_venv
+    return Path(sys.prefix)
+
+
 def _legacy_identity(path: Path) -> str:
     return hashlib.sha256(str(path.resolve()).encode("utf-8")).hexdigest()[:24]
 
@@ -102,7 +109,7 @@ def test_builtin_plugin_available_guards_symlinks_and_allows_symlinked_release_r
         encoding="utf-8",
     )
     (real_release / "VERSION").write_text("4.6.125\n", encoding="utf-8")
-    feishu_dir = real_release / "src/application/plugins/feishu"
+    feishu_dir = real_release / "src/adapters/feishu"
     feishu_dir.mkdir(parents=True)
     (feishu_dir / "__init__.py").write_text("", encoding="utf-8")
     (feishu_dir / "bot.py").write_text("", encoding="utf-8")
@@ -762,7 +769,7 @@ def test_r1_04_rollback_allows_preinstalled_unused_sdk_while_upgrade_enforces_le
             ignore=shutil.ignore_patterns("__pycache__", "*.pyc"),
         )
     (target / "VERSION").write_text("4.6.125\n", encoding="utf-8")
-    (target / ".venv").symlink_to(REPO_ROOT / ".venv", target_is_directory=True)
+    (target / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
 
     # New upgrade build (allow_extra_optional_sdks=False) MUST fail closed when lark-oapi is unexpectedly installed.
     with pytest.raises(RuntimeError, match="lark-oapi unexpectedly installed"):
@@ -1038,7 +1045,7 @@ def test_r2_02_rollback_refuses_unknown_corrupt_empty_v2_missing_market_and_mode
         (rel / "src/application/bot/runtime.py").write_text("# python bot\n", encoding="utf-8")
         (rel / "VERSION").write_text(f"{ver}\n", encoding="utf-8")
     _write_schema3_runtime(curr_rel)
-    (bad_target / ".venv").symlink_to(REPO_ROOT / ".venv", target_is_directory=True)
+    (bad_target / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
 
     if bad_kind == "unknown_no_catalog":
         pass
@@ -1183,7 +1190,7 @@ def test_r2_02_rollback_preserves_evidenced_healthy_v2_and_legacy_builtin_releas
         ),
         encoding="utf-8",
     )
-    (old_v2 / ".venv").symlink_to(REPO_ROOT / ".venv", target_is_directory=True)
+    (old_v2 / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
     current_v2 = tmp_path / "current_v2"
     current_v2.symlink_to(curr_v2, target_is_directory=True)
     rt_v2 = tmp_path / "rt_v2"
@@ -1556,7 +1563,7 @@ def test_r4_02_rollback_accepts_authentic_v460_to_v467_legacy_original_and_healt
         ),
         encoding="utf-8",
     )
-    (old_v1 / ".venv").symlink_to(REPO_ROOT / ".venv", target_is_directory=True)
+    (old_v1 / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
     current_v1 = tmp_path / "current_v1"
     current_v1.symlink_to(curr_v1, target_is_directory=True)
     rt_v1 = tmp_path / "rt_v1"
@@ -2419,11 +2426,12 @@ def test_s8_03_relative_mine_yaml_current_previous_dir_and_no_current_ambiguity(
     end_idx = install_sh_text.index("\n}\n", start_idx) + 3
     fn_text = install_sh_text[start_idx:end_idx]
 
-    # Link a lightweight release tree pointing to REPO_ROOT's src, domain, .venv for isolated cold-start run.
+    # Link a lightweight release tree pointing to REPO_ROOT's src, domain and active venv for isolated cold-start run.
     live_release = tmp_path / "live_release"
     live_release.mkdir()
-    for name in ("src", "domain", ".venv"):
+    for name in ("src", "domain"):
         (live_release / name).symlink_to(REPO_ROOT / name, target_is_directory=True)
+    (live_release / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
 
     run_script = (
         f"set -e\n"
@@ -3501,3 +3509,196 @@ def test_s9_03b_yaml_uses_longbridge_filters_allowed_markets_before_market_type_
                 "config_authoring": {"source": "yaml", "config_yaml": str(shared_bad_us), "markets": ["us", "hk"]},
             },
         )
+
+
+def test_wu4_bidirectional_old_and_new_schema3_layouts_validate_independently(tmp_path: Path) -> None:
+    """WU-4: Both old schema-3 layout (src/application/plugins/{pm,feishu,wechat}) and new WU-4
+    schema-3 layout (src/adapters/{pm,feishu,wechat}) classify as v3_builtin and validate through
+    each target release's own isolated interpreter (-I -B): strict default allow_extra_optional_sdks=False
+    on forward upgrade matching real test-env SDKs, and allow_extra_optional_sdks=True on rollback.
+    Corrupt releases missing plugin_runtime.py are rejected with exact modern-marker reason and path.
+    """
+    from src.application.plugin_runtime import classify_release_generation
+
+    def _populate_minimal_v3_release(root: Path, *, version: str, legacy_plugin_tree: bool) -> None:
+        (root / "src/application").mkdir(parents=True, exist_ok=True)
+        (root / "VERSION").write_text(f"{version}\n", encoding="utf-8")
+        (root / "src/__init__.py").write_text("", encoding="utf-8")
+        (root / "src/application/__init__.py").write_text("", encoding="utf-8")
+        (root / "requirements").mkdir(parents=True, exist_ok=True)
+        shutil.copy2(REPO_ROOT / "requirements/longbridge.txt", root / "requirements/longbridge.txt")
+        pr_text = (REPO_ROOT / "src/application/plugin_runtime.py").read_text(encoding="utf-8")
+        if legacy_plugin_tree:
+            pr_text = (
+                pr_text.replace('"module": "src.adapters.pm"', '"module": "src.application.plugins.pm"')
+                .replace('"module": "src.adapters.feishu"', '"module": "src.application.plugins.feishu"')
+                .replace('"module": "src.adapters.wechat"', '"module": "src.application.plugins.wechat"')
+            )
+            pkg_base = root / "src/application/plugins"
+            (pkg_base / "__init__.py").parent.mkdir(parents=True, exist_ok=True)
+            (pkg_base / "__init__.py").write_text("", encoding="utf-8")
+        else:
+            pkg_base = root / "src/adapters"
+        (root / "src/application/plugin_runtime.py").write_text(pr_text, encoding="utf-8")
+
+        # Shared adapter/domain stubs matching validate_plugin_import expectations
+        for rel, body in (
+            ("domain/__init__.py", ""),
+            ("domain/domain/__init__.py", ""),
+            (
+                "domain/domain/position_advice/__init__.py",
+                "def evaluate_close_advice(*a, **kw): return {}\n"
+                "def format_close_advice_reason(*a, **kw): return ''\n",
+            ),
+            ("src/adapters/__init__.py", ""),
+            ("src/adapters/futu/__init__.py", ""),
+            (
+                "src/adapters/futu/market_opend/__init__.py",
+                "class OpenDMarketDataProvider: pass\n"
+                "class OpenDMarketQuoteAdapter: pass\n"
+                "class OpenDOptionChainAdapter: pass\n",
+            ),
+            ("src/adapters/futu/market_opend/upgrade.py", "def run_upgrade(*a, **kw): return {}\n"),
+            (
+                "src/adapters/futu/broker_futu/__init__.py",
+                "def resolve_portfolio_provider(*a, **kw): return None\n"
+                "def build_ready_broker_gateway(*a, **kw): return None\n",
+            ),
+            (
+                "src/adapters/longbridge/__init__.py",
+                "from .gateway import LongbridgeGateway\n"
+                "def resolve_portfolio_provider(*a, **kw): return None\n",
+            ),
+            ("src/adapters/longbridge/gateway.py", "class LongbridgeGateway: pass\n"),
+            ("src/adapters/longbridge/portfolio_context.py", "def fetch_longbridge_portfolio_context(*a, **kw): return {}\n"),
+        ):
+            p = root / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        for rel, body in (
+            ("pm/__init__.py", "from .client import PortfolioManagementClient\n"),
+            ("pm/client.py", "class PortfolioManagementClient: pass\n"),
+            ("feishu/__init__.py", ""),
+            ("feishu/bot.py", "def send_message(*a, **kw): return {}\n"),
+            ("feishu/ws_client.py", "def start_feishu_ws_client(*a, **kw): return None\n"),
+            ("wechat/__init__.py", ""),
+            ("wechat/ilink_client.py", "class WechatClawbotClient: pass\n"),
+        ):
+            p = pkg_base / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(body, encoding="utf-8")
+
+        # Point release's .venv at active test venv (read-only symlink)
+        (root / ".venv").symlink_to(_active_test_venv_dir(), target_is_directory=True)
+
+    old_v3 = tmp_path / "releases" / "4.6.130"
+    new_v3 = tmp_path / "releases" / "4.6.131"
+    _populate_minimal_v3_release(old_v3, version="4.6.130", legacy_plugin_tree=True)
+    _populate_minimal_v3_release(new_v3, version="4.6.131", legacy_plugin_tree=False)
+
+    # 1) Both directions classify strictly as v3_builtin
+    assert classify_release_generation(old_v3)[:2] == ("v3_builtin", 3)
+    assert classify_release_generation(new_v3)[:2] == ("v3_builtin", 3)
+    service_upgrade._validate_v3_upgrade_target_generation(old_v3)
+    service_upgrade._validate_v3_upgrade_target_generation(new_v3)
+
+    # 2a) Forward upgrade (old v3 -> WU-4 v3): default strict allow_extra_optional_sdks=False
+    #     with SDK selection matching the real target release interpreter (no weakening or skip).
+    probe_proc = subprocess.run(
+        [
+            str(new_v3 / ".venv/bin/python"),
+            "-I",
+            "-B",
+            "-c",
+            (
+                "import importlib.metadata as m, json\n"
+                "def has(d):\n"
+                "    try:\n"
+                "        m.distribution(d)\n"
+                "        return True\n"
+                "    except m.PackageNotFoundError:\n"
+                "        return False\n"
+                "print(json.dumps({'feishu': has('lark-oapi'), 'longbridge': has('longbridge')}))\n"
+            ),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    target_sdks = json.loads(probe_proc.stdout)
+    has_feishu_sdk = bool(target_sdks["feishu"])
+    has_longbridge_sdk = bool(target_sdks["longbridge"])
+    ops_fwd: list[dict] = []
+    service_upgrade._validate_builtin_and_sdk_runtime(
+        target_dir=new_v3,
+        include_feishu=has_feishu_sdk,
+        include_longbridge=has_longbridge_sdk,
+        run_cmd=subprocess.run,
+        operations=ops_fwd,
+    )
+    assert ops_fwd and ops_fwd[-1]["ok"] is True, ("upgrade_to_wu4", ops_fwd)
+    assert ops_fwd[-1]["command"][0] == str(new_v3 / ".venv/bin/python")
+    assert ops_fwd[-1]["command"][1:3] == ["-I", "-B"]
+    assert ops_fwd[-1]["command"][6:9] == [
+        json.dumps(has_feishu_sdk),
+        json.dumps(has_longbridge_sdk),
+        "false",
+    ]
+    if has_feishu_sdk:
+        with pytest.raises(RuntimeError, match="lark-oapi unexpectedly installed"):
+            service_upgrade._validate_builtin_and_sdk_runtime(
+                target_dir=new_v3,
+                include_feishu=False,
+                include_longbridge=has_longbridge_sdk,
+                run_cmd=subprocess.run,
+                operations=[],
+            )
+
+    # 2b) Rollback (WU-4 v3 -> old v3): separate allow_extra_optional_sdks=True semantics
+    #     permitting legally pre-installed optional SDKs while enforcing all 7 old-layout built-ins.
+    ops_rb: list[dict] = []
+    service_upgrade._validate_builtin_and_sdk_runtime(
+        target_dir=old_v3,
+        include_feishu=False,
+        include_longbridge=False,
+        run_cmd=subprocess.run,
+        operations=ops_rb,
+        allow_extra_optional_sdks=True,
+    )
+    assert ops_rb and ops_rb[-1]["ok"] is True, ("rollback_to_old_v3", ops_rb)
+    assert ops_rb[-1]["command"][0] == str(old_v3 / ".venv/bin/python")
+    assert ops_rb[-1]["command"][1:3] == ["-I", "-B"]
+    assert ops_rb[-1]["command"][6:9] == ["false", "false", "true"]
+
+    # 3) Corrupt release rejection with legacy_builtin positive control:
+    #    First prove a standalone top-level evaluate_close_advice without markers classifies as legacy_builtin;
+    #    then add each single marker independently and assert rejection cites the modern-marker reason and exact marker.
+    standalone_legacy_close_advice = (
+        "def evaluate_close_advice(inp):\n"
+        "    return {'recommendation': 'hold'}\n"
+    )
+    legacy_ctrl = tmp_path / "releases" / "legacy_positive_control"
+    (legacy_ctrl / "domain/domain").mkdir(parents=True)
+    (legacy_ctrl / "domain/domain/close_advice.py").write_text(
+        standalone_legacy_close_advice,
+        encoding="utf-8",
+    )
+    assert classify_release_generation(legacy_ctrl) == ("legacy_builtin", None, {})
+
+    for marker in ("src/application/plugins", "src/adapters"):
+        corrupt = tmp_path / "releases" / f"corrupt_{marker.replace('/', '_')}"
+        (corrupt / "domain/domain").mkdir(parents=True)
+        (corrupt / "domain/domain/close_advice.py").write_text(
+            standalone_legacy_close_advice,
+            encoding="utf-8",
+        )
+        (corrupt / marker).mkdir(parents=True)
+        with pytest.raises(ValueError) as exc_info:
+            classify_release_generation(corrupt)
+        err_msg = str(exc_info.value)
+        assert "missing src/application/plugin_runtime.py" in err_msg, err_msg
+        assert "containing plugin-era/modern capability markers:" in err_msg, err_msg
+        assert err_msg.endswith(f": {marker}"), err_msg
+        assert "cannot determine release generation" not in err_msg, err_msg

@@ -72,13 +72,16 @@ from src.infrastructure.feishu_bitable import (
     FeishuRateLimitError,
     FeishuTransientError,
 )
+from src.application.channels.feishu_transport import (
+    add_message_reaction,
+    is_feishu_ws_sdk_available,
+    reply_message,
+    start_feishu_ws_client,
+)
 from src.infrastructure.feishu_bot import (
     FEISHU_REPLY_TOO_LARGE,
-    add_message_reaction,
     permanent_failure_allows_fallback,
-    reply_message,
 )
-from src.infrastructure.feishu_ws_client import is_feishu_ws_sdk_available, start_feishu_ws_client
 from src.application.payload_helpers import as_dict as _dict
 from src.application.payload_helpers import first_text as _first_text
 from src.application.channels.reply_decision import public_inbound_summary as _public_inbound_summary
@@ -339,7 +342,7 @@ def handle_feishu_ws_event(
     raw_header = payload.get("header") if isinstance(payload, dict) and isinstance(payload.get("header"), dict) else {}
     raw_event_type = str(raw_header.get("event_type") or (payload.get("type") if isinstance(payload, dict) else "") or "").strip()
     if raw_event_type == "card.action.trigger" and settings.app_id and settings.app_secret:
-        from src.infrastructure.feishu_bot import patch_message as _feishu_patch_message
+        from src.application.channels.feishu_transport import patch_message as _feishu_patch_message
 
         def _ws_patch_card(**kwargs: Any) -> dict[str, Any]:
             return _feishu_patch_message(

@@ -13,7 +13,7 @@ import pytest
 
 from src.application.bot import host_store
 from src.application.inbound import feishu_ws
-from src.infrastructure import feishu_bot
+from src.application.channels import feishu_transport
 from tests.test_feishu_reply_recovery import recovery, _wait, _request
 
 
@@ -151,9 +151,9 @@ def test_guard_rechecks_after_token_wait_and_prevents_post(recovery, clock, monk
     def token_wait(app_id, app_secret, fn):
         clock["at"] += timedelta(seconds=2)
         return fn("synthetic-token")
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", token_wait)
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", token_wait)
     def transport(**kwargs):
-        return feishu_bot.reply_message(**kwargs, http_json_fn=lambda *a, **kw: posts.append((a, kw)))
+        return feishu_transport.reply_message(**kwargs, http_json_fn=lambda *a, **kw: posts.append((a, kw)))
     out = feishu_ws._retry_pending_feishu_reply(settings=settings, reply_fn=transport)
     assert not out["ok"] and posts == []
     row = store.list_replies()[0]
@@ -205,8 +205,8 @@ def test_prior_unknown_card_does_not_start_new_fallback_identity(recovery, clock
 
 def test_reply_http_attempts_are_owned_by_outbox(monkeypatch):
     calls = []
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda a, b, fn: fn("synthetic-token"))
-    feishu_bot.reply_message(app_id="synthetic", app_secret="synthetic", message_id="synthetic",
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda a, b, fn: fn("synthetic-token"))
+    feishu_transport.reply_message(app_id="synthetic", app_secret="synthetic", message_id="synthetic",
                             text="合成", http_json_fn=lambda *a, **kw: calls.append(kw) or {"code": 0})
     assert calls[0]["retry_max_attempts"] == 1
 

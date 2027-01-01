@@ -35,7 +35,7 @@ from src.application.llm_provider_registry import provider_catalog_payload
 from src.application.notification_delivery_route import notifications_enabled
 from src.application.portfolio_management import portfolio_management_enabled
 from src.application.settings import build_effective_env
-from src.infrastructure.portfolio_management_client import DEFAULT_SERVICE_URL
+from src.application.portfolio_management_contract import DEFAULT_SERVICE_URL
 from src.interfaces.cli.cli_runtime import (
     ensure_write_contract_fields,
     explicit_env_file,

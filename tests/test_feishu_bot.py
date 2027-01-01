@@ -5,6 +5,7 @@ import json
 
 import pytest
 
+from src.application.channels import feishu_transport
 from src.infrastructure import feishu_bot
 from tests.notification_format_assertions import assert_mobile_flat_markdown
 
@@ -24,7 +25,7 @@ def _post_request_body_bytes(markdown: str, *, uuid: str | None = None) -> int:
 
 
 def _send_post_message(open_id: str, markdown: str, http_json_fn, *, uuid: str | None = None) -> dict:
-    return feishu_bot.send_post_message(
+    return feishu_transport.send_post_message(
         app_id="app_1", app_secret="secret_1", open_id=open_id,
         markdown=markdown, uuid=uuid, http_json_fn=http_json_fn,
     )
@@ -47,7 +48,7 @@ def test_reply_message_sends_card_json_v2_and_serializes_content_once(
         },
     }
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append(
@@ -61,7 +62,7 @@ def test_reply_message_sends_card_json_v2_and_serializes_content_once(
         )
         return {"code": 0, "data": {"message_id": "om_reply"}}
 
-    out = feishu_bot.reply_message(
+    out = feishu_transport.reply_message(
         app_id="app_1",
         app_secret="secret_1",
         message_id="msg/1",
@@ -85,9 +86,9 @@ def test_reply_message_sends_card_json_v2_and_serializes_content_once(
 
 def test_reply_text_message_remains_backward_compatible(monkeypatch: pytest.MonkeyPatch) -> None:
     payloads: list[dict] = []
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
 
-    feishu_bot.reply_text_message(
+    feishu_transport.reply_text_message(
         app_id="app_1",
         app_secret="secret_1",
         message_id="msg_1",
@@ -119,9 +120,9 @@ def test_send_message_sends_proactive_card_with_uuid_and_retry_logging(
             ]
         },
     }
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda _app_id, _app_secret, fn: fn("tenant_token"))
 
-    out = feishu_bot.send_message(
+    out = feishu_transport.send_message(
         app_id="app_1",
         app_secret="secret_1",
         open_id="ou_1",
@@ -158,7 +159,7 @@ def test_send_message_rejects_oversized_card_before_token_or_http(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        feishu_bot,
+        feishu_transport,
         "with_tenant_token_retry",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not request token")),
     )
@@ -176,7 +177,7 @@ def test_send_message_rejects_oversized_card_before_token_or_http(
     }
 
     with pytest.raises(feishu_bot.FeishuPermanentError) as exc_info:
-        feishu_bot.send_message(
+        feishu_transport.send_message(
             app_id="app_1",
             app_secret="secret_1",
             open_id="ou_1",
@@ -193,7 +194,7 @@ def test_reply_message_rejects_request_over_local_budget_without_http(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
-        feishu_bot,
+        feishu_transport,
         "with_tenant_token_retry",
         lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not request token")),
     )
@@ -211,7 +212,7 @@ def test_reply_message_rejects_request_over_local_budget_without_http(
     }
 
     with pytest.raises(feishu_bot.FeishuPermanentError) as raised:
-        feishu_bot.reply_message(
+        feishu_transport.reply_message(
             app_id="app_1",
             app_secret="secret_1",
             message_id="msg_1",
@@ -233,13 +234,13 @@ def test_add_message_reaction_posts_feishu_reaction_payload(monkeypatch: pytest.
         token_calls.append({"app_id": app_id, "app_secret": app_secret, **kwargs})
         return fn("tenant_token")
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", _with_token)
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", _with_token)
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"method": method, "url": url, "payload": payload, "headers": headers, "kwargs": kwargs})
         return {"code": 0, "data": {"reaction_id": "r_1"}}
 
-    out = feishu_bot.add_message_reaction(
+    out = feishu_transport.add_message_reaction(
         app_id="app_1",
         app_secret="secret_1",
         message_id="msg/1",
@@ -277,7 +278,7 @@ def test_add_message_reaction_preserves_official_mixed_case_emoji(
     payloads: list[dict] = []
 
     monkeypatch.setattr(
-        feishu_bot,
+        feishu_transport,
         "with_tenant_token_retry",
         lambda _app_id, _app_secret, fn, **_kwargs: fn("tenant_token"),
     )
@@ -293,7 +294,7 @@ def test_add_message_reaction_preserves_official_mixed_case_emoji(
         payloads.append(payload)
         return {"code": 0}
 
-    feishu_bot.add_message_reaction(
+    feishu_transport.add_message_reaction(
         app_id="app_1",
         app_secret="secret_1",
         message_id="msg_1",
@@ -306,23 +307,23 @@ def test_add_message_reaction_preserves_official_mixed_case_emoji(
 
 def test_add_message_reaction_requires_message_and_emoji() -> None:
     with pytest.raises(ValueError, match="message_id is required"):
-        feishu_bot.add_message_reaction(app_id="app_1", app_secret="secret_1", message_id="", emoji_type="SMILE")
+        feishu_transport.add_message_reaction(app_id="app_1", app_secret="secret_1", message_id="", emoji_type="SMILE")
 
     with pytest.raises(ValueError, match="emoji_type is required"):
-        feishu_bot.add_message_reaction(app_id="app_1", app_secret="secret_1", message_id="msg_1", emoji_type="")
+        feishu_transport.add_message_reaction(app_id="app_1", app_secret="secret_1", message_id="msg_1", emoji_type="")
 
 
 def test_send_text_message_passes_uuid_and_enables_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"method": method, "url": url, "payload": payload, "headers": headers, "kwargs": kwargs})
         return {"code": 0, "data": {"message_id": "om_1"}}
 
     logs: list[dict] = []
-    out = feishu_bot.send_text_message(
+    out = feishu_transport.send_text_message(
         app_id="app_1",
         app_secret="secret_1",
         open_id="ou_1",
@@ -342,13 +343,13 @@ def test_send_text_message_passes_uuid_and_enables_retry(monkeypatch: pytest.Mon
 def test_send_text_message_without_uuid_disables_ambiguous_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"payload": payload, "kwargs": kwargs})
         return {"code": 0, "data": {"message_id": "om_1"}}
 
-    feishu_bot.send_text_message(
+    feishu_transport.send_text_message(
         app_id="app_1",
         app_secret="secret_1",
         open_id="ou_1",
@@ -364,7 +365,7 @@ def test_send_post_message_posts_md_paragraphs_without_title(monkeypatch: pytest
     calls: list[dict] = []
     markdown = '# 决策简报\n\n> 中文 "quote" 🙂\n\n- **NVDA**\n  - 合约: 1'
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"method": method, "url": url, "payload": payload, "headers": headers, "kwargs": kwargs})
@@ -398,7 +399,7 @@ def test_send_post_message_maps_zero_width_spacer_lines_to_paragraph_breaks(
     calls: list[dict] = []
     markdown = "# OM · 决策简报 · lx\n\u200b\n状态｜扫描完成\n\u200b\n**1｜NVDA｜CSP**\n指标｜权利金 $5.25"
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"payload": payload})
@@ -426,7 +427,7 @@ def test_send_post_message_maps_zero_width_spacer_lines_to_paragraph_breaks(
 def test_send_post_message_without_uuid_disables_ambiguous_retry(monkeypatch: pytest.MonkeyPatch) -> None:
     calls: list[dict] = []
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"payload": payload, "kwargs": kwargs})
@@ -441,7 +442,7 @@ def test_send_post_message_without_uuid_disables_ambiguous_retry(monkeypatch: py
 @pytest.mark.parametrize("open_id", ["", "   ", None])
 def test_send_post_message_requires_open_id(open_id: object) -> None:
     with pytest.raises(ValueError, match="open_id is required"):
-        feishu_bot.send_post_message(
+        feishu_transport.send_post_message(
             app_id="app_1",
             app_secret="secret_1",
             open_id=open_id,  # type: ignore[arg-type]
@@ -452,7 +453,7 @@ def test_send_post_message_requires_open_id(open_id: object) -> None:
 @pytest.mark.parametrize("markdown", ["", "   ", None])
 def test_send_post_message_requires_markdown(markdown: object) -> None:
     with pytest.raises(ValueError, match="markdown is required"):
-        feishu_bot.send_post_message(
+        feishu_transport.send_post_message(
             app_id="app_1",
             app_secret="secret_1",
             open_id="ou_1",
@@ -470,7 +471,7 @@ def test_send_post_message_rejects_oversized_final_request_before_token_or_http(
     markdown = ("中🙂\"\n" * feishu_bot.FEISHU_POST_REQUEST_BUDGET_BYTES).strip()
 
     monkeypatch.setattr(
-        feishu_bot,
+        feishu_transport,
         "with_tenant_token_retry",
         lambda *args, **kwargs: token_calls.append((args, kwargs)),
     )
@@ -501,7 +502,7 @@ def test_send_post_message_measures_full_outer_request_and_sends_under_budget(
     calls: list[dict] = []
     markdown = ("中🙂\"\n" * 1000).strip()
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         calls.append({"payload": payload, "kwargs": kwargs})
@@ -537,7 +538,7 @@ def test_send_post_message_enforces_exact_final_request_boundary(
         http_calls.append(payload)
         return {"code": 0, "data": {"message_id": "om_1"}}
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", _with_token)
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", _with_token)
 
     _send_post_message("ou_1", exact_markdown, _http_json, uuid=uuid)
     with pytest.raises(feishu_bot.FeishuPermanentError):
@@ -680,7 +681,7 @@ def test_real_notification_renderers_preserve_content_and_visible_blank_paragrap
         assert_mobile_flat_markdown(message)
 
     payloads: list[dict] = []
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
+    monkeypatch.setattr(feishu_transport, "with_tenant_token_retry", lambda app_id, app_secret, fn: fn("tenant_token"))
 
     def _http_json(method: str, url: str, payload: dict, headers: dict, **kwargs) -> dict:
         payloads.append(payload)

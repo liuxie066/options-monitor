@@ -62,8 +62,8 @@ def _make_builtin_release(release_dir: Path) -> None:
         ignore=shutil.ignore_patterns("__pycache__"),
     )
     shutil.copytree(
-        ROOT / "src/application/plugins",
-        release_dir / "src/application/plugins",
+        ROOT / "src/adapters",
+        release_dir / "src/adapters",
         dirs_exist_ok=True,
         ignore=shutil.ignore_patterns("__pycache__"),
     )

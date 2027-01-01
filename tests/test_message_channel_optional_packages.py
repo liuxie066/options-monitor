@@ -10,10 +10,10 @@ import pytest
 
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGES = ("src.application.plugins.feishu", "src.application.plugins.wechat")
+PACKAGES = ("src.adapters.feishu", "src.adapters.wechat")
 BLOCKED_PLUGIN_IDS = {
-    "src.application.plugins.feishu": "feishu",
-    "src.application.plugins.wechat": "wechat",
+    "src.adapters.feishu": "feishu",
+    "src.adapters.wechat": "wechat",
 }
 
 
@@ -78,8 +78,8 @@ def test_installed_distributions_have_isolated_wheels_and_lazy_facades():
 from importlib.metadata import PackageNotFoundError, distribution
 from src.application.plugin_runtime import PLUGINS, plugin_installed
 for plugin_id, retired_dist, module in (
-    ("feishu", "om-feishu-channel-plugin", "src.application.plugins.feishu"),
-    ("wechat", "om-wechat-channel-plugin", "src.application.plugins.wechat"),
+    ("feishu", "om-feishu-channel-plugin", "src.adapters.feishu"),
+    ("wechat", "om-wechat-channel-plugin", "src.adapters.wechat"),
 ):
     assert PLUGINS[plugin_id]["delivery"] == "builtin"
     assert PLUGINS[plugin_id]["module"] == module
@@ -91,16 +91,16 @@ for plugin_id, retired_dist, module in (
     else:
         raise AssertionError("retired external plugin distribution still installed: " + retired_dist)
     assert module not in sys.modules
-from src.infrastructure.feishu_bot import send_message, FEISHU_SEND_TOO_LARGE
-from src.infrastructure.feishu_ws_client import start_feishu_ws_client
+from src.application.channels.feishu_transport import send_message, start_feishu_ws_client
+from src.infrastructure.feishu_bot import FEISHU_SEND_TOO_LARGE
 from src.application.channels.wechat_clawbot.ilink_client import (
     DEFAULT_ILINK_BASE_URL, WechatClawbotClient, WechatClawbotError,
 )
 assert callable(send_message) and callable(start_feishu_ws_client)
 assert callable(WechatClawbotClient) and issubclass(WechatClawbotError, RuntimeError)
 assert DEFAULT_ILINK_BASE_URL and FEISHU_SEND_TOO_LARGE
-assert "src.application.plugins.feishu" not in sys.modules
-assert "src.application.plugins.wechat" not in sys.modules
+assert "src.adapters.feishu" not in sys.modules
+assert "src.adapters.wechat" not in sys.modules
 ''')
 
 
@@ -113,8 +113,11 @@ assert "src.application.plugins.wechat" not in sys.modules
 def test_absent_transport_fails_explicitly_before_network(channel, plugin_id, call):
     _run(f'''
 from src.application.agent_tool_contracts import AgentToolError
-from src.infrastructure.feishu_bot import send_text_message
-from src.infrastructure.feishu_ws_client import start_feishu_ws_client, is_feishu_ws_sdk_available
+from src.application.channels.feishu_transport import (
+    is_feishu_ws_sdk_available,
+    send_text_message,
+    start_feishu_ws_client,
+)
 from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient, http_json
 assert is_feishu_ws_sdk_available() is False
 try:
@@ -125,8 +128,8 @@ except AgentToolError as exc:
     assert "om plugins list" in exc.hint
 else:
     raise AssertionError("absent transport was accepted")
-assert "src.application.plugins.feishu" not in sys.modules
-assert "src.application.plugins.wechat" not in sys.modules
+assert "src.adapters.feishu" not in sys.modules
+assert "src.adapters.wechat" not in sys.modules
 ''', blocked=PACKAGES)
 
 
@@ -162,15 +165,15 @@ with TemporaryDirectory() as directory:
     assert message in str(state["state"])
     assert query_daily_brief_receipts(base=base, account="lx", market="US", query={})
 assert feishu_bitable.safe_float("12.5") == 12.5
-assert "src.application.plugins.feishu" not in sys.modules
-assert "src.application.plugins.wechat" not in sys.modules
+assert "src.adapters.feishu" not in sys.modules
+assert "src.adapters.wechat" not in sys.modules
 assert "lark_oapi" not in sys.modules
 ''', blocked=blocked)
 
 
 def test_sdk_presence_without_message_plugin_is_unavailable():
     _run('''
-from src.infrastructure.feishu_ws_client import is_feishu_ws_sdk_available
+from src.application.channels.feishu_transport import is_feishu_ws_sdk_available
 assert original_find_spec("lark_oapi") is not None
 assert is_feishu_ws_sdk_available() is False
 assert "lark_oapi" not in sys.modules
@@ -181,14 +184,14 @@ assert "lark_oapi" not in sys.modules
 def test_selected_transport_does_not_require_other_channel(channel):
     if channel == "feishu":
         code = '''
-from src.infrastructure import feishu_bot
-feishu_bot.with_tenant_token_retry = lambda app, secret, send: send("fixture-token")
-assert feishu_bot.send_text_message(
+from src.application.channels import feishu_transport
+feishu_transport.with_tenant_token_retry = lambda app, secret, send: send("fixture-token")
+assert feishu_transport.send_text_message(
     app_id="fixture", app_secret="fixture", open_id="fixture", text="fixture",
     http_json_fn=lambda *args, **kwargs: {"code": 0},
 ) == {"code": 0}
-assert "src.application.plugins.feishu.bot" in sys.modules
-assert "src.application.plugins.wechat" not in sys.modules
+assert "src.adapters.feishu.bot" in sys.modules
+assert "src.adapters.wechat" not in sys.modules
 '''
         blocked = (PACKAGES[1],)
     else:
@@ -196,8 +199,8 @@ assert "src.application.plugins.wechat" not in sys.modules
 from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient
 client = WechatClawbotClient(bot_token="fixture", http_json_fn=lambda *args, **kwargs: {"ret": 0})
 assert client.send_text_message(to_user_id="fixture", context_token="fixture", text="fixture") == {"ret": 0}
-assert "src.application.plugins.wechat.ilink_client" in sys.modules
-assert "src.application.plugins.feishu" not in sys.modules
+assert "src.adapters.wechat.ilink_client" in sys.modules
+assert "src.adapters.feishu" not in sys.modules
 '''
         blocked = (PACKAGES[0],)
     _run(code, blocked=blocked)
@@ -205,7 +208,7 @@ assert "src.application.plugins.feishu" not in sys.modules
 
 def test_installed_feishu_without_sdk_reports_missing_connector_dependency():
     _run('''
-from src.infrastructure.feishu_ws_client import is_feishu_ws_sdk_available, start_feishu_ws_client
+from src.application.channels.feishu_transport import is_feishu_ws_sdk_available, start_feishu_ws_client
 assert is_feishu_ws_sdk_available() is False
 try:
     start_feishu_ws_client(app_id="fixture", app_secret="fixture", on_event=lambda payload: None)

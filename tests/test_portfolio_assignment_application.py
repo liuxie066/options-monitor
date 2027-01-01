@@ -576,7 +576,7 @@ def test_query_preserves_futu_baseline_when_portfolio_source_is_down(monkeypatch
 
 def test_case_variant_extra_pm_holding_is_rejected_and_degrades_scenario(monkeypatch):
     from src.application.portfolio_management import PORTFOLIO_MANAGEMENT_INCOMPATIBLE
-    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from src.adapters.pm import PortfolioManagementClient
     from tests.test_portfolio_management_client import _non_futu_receipt
 
     receipt = _non_futu_receipt()
@@ -603,7 +603,7 @@ def test_pm_read_failure_survives_client_preparation_and_position_sizing(monkeyp
     from domain.domain.short_vol_assessment import portfolio_concentration_fields
     from src.application.short_vol_risk_context import build_portfolio_risk_context
     from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
-    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from src.adapters.pm import PortfolioManagementClient
 
     _patch_positions(monkeypatch, [], holdings_enabled=True)
     receipt = _valuation_response()
@@ -646,7 +646,7 @@ def test_pm_read_failure_survives_client_preparation_and_position_sizing(monkeyp
 
 
 def test_scoped_old_pm_input_error_is_source_failure() -> None:
-    from src.infrastructure.portfolio_management_client import PortfolioManagementHTTPError
+    from src.application.portfolio_management_contract import PortfolioManagementHTTPError
 
     class OldClient:
         def read_valuation_evidence(self, **_kwargs):
@@ -2071,7 +2071,7 @@ def test_application_default_passes_explicit_scope_to_injected_client():
 
 
 def test_default_scope_http_input_error_uses_evidence_error_mapping():
-    from src.infrastructure.portfolio_management_client import PortfolioManagementHTTPError
+    from src.application.portfolio_management_contract import PortfolioManagementHTTPError
     def fail(**kwargs):
         assert kwargs["holdings_scope"] == "non_futu"
         raise PortfolioManagementHTTPError("synthetic v1 input rejection", status=422, error_code="INPUT_ERROR")
@@ -2083,7 +2083,7 @@ def test_default_scope_http_input_error_uses_evidence_error_mapping():
 
 def test_pm_non_futu_source_sqlite_accepted_and_feishu_rejected_end_to_end(monkeypatch):
     from src.application.portfolio_management import PORTFOLIO_MANAGEMENT_INCOMPATIBLE
-    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from src.adapters.pm import PortfolioManagementClient
     from tests.test_portfolio_management_client import _non_futu_receipt
 
     sqlite_receipt = _non_futu_receipt()

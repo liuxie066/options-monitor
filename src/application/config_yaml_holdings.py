@@ -37,11 +37,13 @@ def _probe_holdings(config: dict[str, Any], *, service_url: str | None = None) -
         raise ValueError("OM configured accounts are unavailable")
     client = None
     if service_url is not None:
-        from src.application.portfolio_management import portfolio_management_enabled
-        from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+        from src.application.portfolio_management import (
+            portfolio_management_enabled,
+            resolve_portfolio_management_client,
+        )
         if not portfolio_management_enabled(config):
             raise ValueError("portfolio_management.enabled is false")
-        client = PortfolioManagementClient(service_url=service_url)
+        client = resolve_portfolio_management_client(config, service_url=service_url)
     evidence = read_portfolio_valuation_evidence(
         accounts=candidate_accounts,
         supplemental_codes=[],
@@ -146,7 +148,7 @@ def set_yaml_holdings_inclusion(
     enable_pm: bool = False,
 ) -> dict[str, Any]:
     if service_url is not None:
-        from src.infrastructure.portfolio_management_client import PortfolioManagementConfigError, resolve_portfolio_service_origin
+        from src.application.portfolio_management_contract import PortfolioManagementConfigError, resolve_portfolio_service_origin
         try:
             service_url = resolve_portfolio_service_origin(service_url)
         except PortfolioManagementConfigError as exc:

@@ -10,7 +10,7 @@ import urllib.request
 from typing import Any
 from uuid import uuid4
 
-from src.application.channels.wechat_clawbot.ilink_client import (
+from src.application.channels.wechat_clawbot.contracts import (
     DEFAULT_ILINK_BASE_URL, ILINK_CHANNEL_VERSION, HttpJsonFn, WechatClawbotError,
 )
 

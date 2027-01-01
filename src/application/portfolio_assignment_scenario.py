@@ -29,9 +29,8 @@ from src.application.portfolio_management import (
     portfolio_management_failure_code,
     resolve_portfolio_management_client,
 )
-from src.infrastructure.portfolio_management_client import (
+from src.application.portfolio_management_contract import (
     SERVICE_URL_ENV,
-    PortfolioManagementClient,
     PortfolioManagementError,
     PortfolioManagementConfigError,
     PortfolioManagementHTTPError,
@@ -102,7 +101,7 @@ def read_portfolio_valuation_evidence(
     accounts: Sequence[str],
     supplemental_codes: Sequence[str],
     price_timeout: int = 30,
-    client: PortfolioManagementClient | None = None,
+    client: Any | None = None,
     runtime_config: dict[str, Any] | None = None,
     holdings_scope: str = "non_futu",
 ) -> dict[str, Any]:

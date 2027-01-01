@@ -27,7 +27,7 @@ import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
-PACKAGE_MODULES = ("src.application.plugins.feishu", "src.application.plugins.wechat")
+PACKAGE_MODULES = ("src.adapters.feishu", "src.adapters.wechat")
 
 
 def installed_package_roots():
@@ -207,7 +207,7 @@ def test_cli_status_separates_package_presence_controls_and_availability(tmp_pat
 def test_missing_plugin_selected_facades_explicit_no_fallback(tmp_path, monkeypatch):
     from src.application.channels import plugins
     from src.application.agent_tool_contracts import AgentToolError
-    from src.infrastructure.feishu_bot import send_text_message
+    from src.application.channels.feishu_transport import send_text_message
     from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient
     monkeypatch.setattr(plugins, "channel_plugin_installed", lambda channel: False)
     for call in (lambda: send_text_message(app_id="qa", app_secret="qa", open_id="qa", text="qa"),
@@ -690,7 +690,7 @@ assert not any(m in sys.modules for m in packages)
 from src.application.channels.plugins import channel_plugin_installed
 assert [channel_plugin_installed(c) for c in ("feishu", "wechat_clawbot")] == [i in selected for i in (0,1)]
 from src.application.agent_tool_contracts import AgentToolError
-from src.infrastructure import feishu_bot
+from src.application.channels import feishu_transport as feishu_tx
 from src.application.channels.wechat_clawbot.ilink_client import WechatClawbotClient
 from src.application.bot.control.policy import require_inbound_channel
 http = []
@@ -699,19 +699,19 @@ def control(channel, enabled):
     bot_path.write_text(json.dumps({"channels": {channel: {
         "enabled": enabled, "receive_enabled": True, "notify_enabled": False}}}))
 if 0 in selected:
-    feishu_bot.with_tenant_token_retry = lambda app, secret, send: send("qa-token")
-    response = feishu_bot.send_text_message(app_id="qa", app_secret="qa", open_id="qa-target", text="qa",
+    feishu_tx.with_tenant_token_retry = lambda app, secret, send: send("qa-token")
+    response = feishu_tx.send_text_message(app_id="qa", app_secret="qa", open_id="qa-target", text="qa",
         http_json_fn=lambda *a, **kw: http.append((a, kw)) or {"code": 0})
     assert response == {"code": 0} and http[-1][0][2]["receive_id"] == "qa-target"
     control("feishu", True)
     def token_refresh(app, secret, send, **kwargs):
         control("feishu", False)
         return send("qa-refreshed-token")
-    feishu_bot.with_tenant_token_retry = token_refresh
-    for operation in (lambda: feishu_bot.reply_message(app_id="qa", app_secret="qa",
+    feishu_tx.with_tenant_token_retry = token_refresh
+    for operation in (lambda: feishu_tx.reply_message(app_id="qa", app_secret="qa",
             message_id="qa-original", text="qa", http_json_fn=forbidden,
             before_send=lambda: require_inbound_channel("feishu", str(bot_path))),
-        lambda: feishu_bot.add_message_reaction(app_id="qa", app_secret="qa", message_id="qa-original",
+        lambda: feishu_tx.add_message_reaction(app_id="qa", app_secret="qa", message_id="qa-original",
             emoji_type="Typing", http_json_fn=forbidden,
             before_send=lambda: require_inbound_channel("feishu", str(bot_path)))):
         control("feishu", True)
@@ -723,7 +723,7 @@ if 0 in selected:
             raise AssertionError("disabled Feishu request reached transport")
 else:
     try:
-        feishu_bot.send_text_message(app_id="qa", app_secret="qa", open_id="qa", text="qa")
+        feishu_tx.send_text_message(app_id="qa", app_secret="qa", open_id="qa", text="qa")
     except AgentToolError as e:
         assert e.code == "CHANNEL_PLUGIN_NOT_INSTALLED"
     else:
@@ -793,15 +793,15 @@ def test_repair_opend_global_public_path_real_installed_facade_mock_http(tmp_pat
         monkeypatch.syspath_prepend(root)
     from src.application import notification_delivery_adapter as adapter
     from src.application.multi_tick import opend_guard
-    from src.infrastructure import feishu_bot
+    from src.application.channels import feishu_transport as feishu_tx
     http = []
 
     def send_http(*args, **kwargs):
         http.append(deepcopy((args, kwargs)))
         return {"code": 0, "data": {"message_id": f"qa-{len(http)}"}}
 
-    monkeypatch.setattr(feishu_bot, "with_tenant_token_retry", lambda app, secret, send: send("qa-token"))
-    monkeypatch.setattr(feishu_transport, "send_post_message", partial(feishu_bot.send_post_message, http_json_fn=send_http))
+    monkeypatch.setattr(feishu_tx, "with_tenant_token_retry", lambda app, secret, send: send("qa-token"))
+    monkeypatch.setattr(feishu_transport, "send_post_message", partial(feishu_tx.send_post_message, http_json_fn=send_http))
     cfg = route_config("shared", account="alpha")
     cfg["accounts"] = ["alpha", "beta"]
     cfg["notifications"]["opend_alert_after_consecutive_failures"] = 1

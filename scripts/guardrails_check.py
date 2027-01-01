@@ -1384,16 +1384,28 @@ RETIRED_PROVIDER_MODULES = frozenset({
     "src.application.plugins.broker_longbridge",
     "src.infrastructure.longbridge_gateway",
     "src.application.longbridge_portfolio_context",
+    # WU-4 retired src/application/plugins/* and pure transport compatibility shells (10)
+    "src.application.plugins",
+    "src.application.plugins.feishu",
+    "src.application.plugins.feishu.bot",
+    "src.application.plugins.feishu.ws_client",
+    "src.application.plugins.wechat",
+    "src.application.plugins.wechat.ilink_client",
+    "src.application.plugins.pm",
+    "src.application.plugins.pm.client",
+    "src.infrastructure.portfolio_management_client",
+    "src.infrastructure.feishu_ws_client",
 })
 
 ALL_TRACKED_PROVIDER_TARGET_MODULES = (
     PROVIDER_INFRA_MODULES | IN_PLACE_VENDOR_APP_MODULES | RETIRED_PROVIDER_MODULES
 )
 
-VENDOR_SDK_TOP_MODULES = frozenset({"futu", "longbridge"})
+VENDOR_SDK_TOP_MODULES = frozenset({"futu", "longbridge", "lark_oapi"})
 
 CORE_VENDOR_SDK_FUNCTION_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
     ("src/application/plugin_runtime.py", "validate_longbridge_sdk"): frozenset({"longbridge"}),
+    ("src/application/plugin_runtime.py", "validate_feishu_sdk"): frozenset({"lark_oapi"}),
 }
 
 FETCH_CONTROL_PRIMITIVES = frozenset({
@@ -2109,7 +2121,6 @@ def _is_longbridge_rel(rel: str) -> bool:
 def _is_in_place_vendor_or_admission(rel: str, cur_mod: str) -> bool:
     return (
         rel == "src/application/provider_admission.py"
-        or rel.startswith("src/application/plugins/")
         or cur_mod in IN_PLACE_VENDOR_APP_MODULES
     )
 
@@ -2310,7 +2321,8 @@ def core_direct_vendor_sdk_violations(
                     rel,
                     rec.lineno,
                     "core modules must not import vendor SDKs directly "
-                    "(only plugin_runtime.py::validate_longbridge_sdk is allowlisted for longbridge)",
+                    "(only plugin_runtime.py::validate_longbridge_sdk for longbridge and "
+                    "plugin_runtime.py::validate_feishu_sdk for lark_oapi are allowlisted)",
                     f"{form}: {target_mod}",
                 )
             )

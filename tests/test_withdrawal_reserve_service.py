@@ -531,7 +531,7 @@ class TestReadOnlyReconcileCharacterization:
 
 
 def test_reserve_and_correction_use_only_retained_pm_cash_flow_get(tmp_path):
-    from src.infrastructure.portfolio_management_client import PortfolioManagementClient
+    from src.adapters.pm import PortfolioManagementClient
     from tests.test_portfolio_management_client import _Response
     calls = []
     def respond(request, **kwargs):

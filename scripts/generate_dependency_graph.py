@@ -143,7 +143,7 @@ def package_group(module: str) -> str:
     if parts[0] == "src":
         if len(parts) >= 3 and parts[1] == "application":
             return ".".join(parts[:3]) if parts[2] in APPLICATION_SUBPACKAGES else "src.application"
-        if len(parts) >= 3 and parts[1] == "adapters" and parts[2] in {"futu", "longbridge"}:
+        if len(parts) >= 3 and parts[1] == "adapters" and parts[2] in {"futu", "longbridge", "feishu", "wechat", "pm"}:
             return ".".join(parts[:3])
         return ".".join(parts[:2])
     if parts[0] == "domain":

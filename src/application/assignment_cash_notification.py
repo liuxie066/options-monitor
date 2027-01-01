@@ -1785,7 +1785,7 @@ def build_feishu_assignment_transport(
 ) -> tuple[Callable[..., dict[str, Any]], Callable[..., dict[str, Any]]]:
     """Build Feishu interactive card send_fn and patch_fn reusing canonical credential resolution."""
     from src.application.secret_resolver import resolve_feishu_bot_config
-    from src.infrastructure.feishu_bot import patch_message, send_message
+    from src.application.channels.feishu_transport import patch_message, send_message
 
     bot_cfg = resolve_feishu_bot_config(dict(notifications) if isinstance(notifications, Mapping) else None)
     missing = bot_cfg.credential_missing_fields
