@@ -507,6 +507,21 @@ confirmed 升级/回滚先取得该 guard，再绑定 current、版本、profile
 
 当 `service.profile.json` 声明 `deploy_user` 时，升级和回滚的预览、执行都要求当前有效 UID 与该系统用户一致。无法解析用户或 UID 不一致时返回 `deployment_user_check_failed`，在目标查询、锁和状态文件写入之前停止。请以部署用户运行整个命令。systemd 只读状态查询由该用户直接执行，服务变更沿用既有授权路径。不要用 sudo 包裹升级命令，以免原子替换后的配置归属 root。未声明部署用户的旧 profile 保留原有行为。
 
+**v4.6.130 → v4.6.131 跨布局升级（Refs #1686）**
+
+先检查服务配置中的 `services` 重启列表：
+
+- **外管 OpenD**：OpenD 登记在 `external_opend_units` 且不在重启列表中（例如仅托管 `feishu-ws` 和 `trade-intake`）。可沿用 v4.6.130 的受控 `om update apply` 流程直接升级，不会调用已退役的 `src.infrastructure.opend_watchdog`。
+- **受管 OpenD**：`services` 包含受管 `opend-*` 单元。v4.6.130 控制器切换 `current` 后仍固定执行 `-m src.infrastructure.opend_watchdog`，而新版仅提供 `src.adapters.futu.watchdog`，直升会在健康检查重试失败后触发回滚。
+
+受管部署首次跨布局升级时，将已核验的 v4.6.131 放在独立目录，`cd` 进入该目录，用新版控制器预览（示例路径替换为旧 `current` 软链本身和原运行根的绝对路径，保留既有保活参数）：
+
+```bash
+./om update apply --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --target-version 4.6.131
+```
+
+核对预览并取得执行授权后，给同一命令追加 `--confirm`。不要使用旧 wrapper、同前缀的 `scripts/install.sh --source`，也不要跳过重启。
+
 升级默认 dry-run：
 
 ```bash

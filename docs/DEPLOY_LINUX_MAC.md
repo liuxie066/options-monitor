@@ -314,6 +314,21 @@ unit 名称，单实例可使用 `options-monitor-opend.service`，多实例按�
 并持久化投递结果。该方式使用内置飞书 REST 能力，需要有效出站配置（无需 `lark-oapi`）。文件状态
 `unconfirmed` 表示投递结果未知，同一轮不会自动重发。
 
+**v4.6.130 → v4.6.131 跨布局升级（Refs #1686）**
+
+先检查服务配置中的 `services` 重启列表：
+
+- **外管 OpenD**：OpenD 登记在 `external_opend_units` 且不在重启列表中（例如仅托管 `feishu-ws` 和 `trade-intake`）。可沿用 v4.6.130 的受控 `om update apply` 流程直接升级，不会调用已退役的 `src.infrastructure.opend_watchdog`。
+- **受管 OpenD**：`services` 包含受管 `opend-*` 单元。v4.6.130 控制器切换 `current` 后仍固定执行 `-m src.infrastructure.opend_watchdog`，而新版仅提供 `src.adapters.futu.watchdog`，直升会在健康检查重试失败后触发回滚。
+
+受管部署首次跨布局升级时，将已核验的 v4.6.131 放在独立目录，`cd` 进入该目录，用新版控制器预览（示例路径替换为旧 `current` 软链本身和原运行根的绝对路径，保留既有保活参数）：
+
+```bash
+./om update apply --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor --target-version 4.6.131
+```
+
+核对预览并取得执行授权后，给同一命令追加 `--confirm`。不要使用旧 wrapper、同前缀的 `scripts/install.sh --source`，也不要跳过重启。
+
 ### 升级后 OpenD 就绪门禁
 
 `src/application/service_upgrade.py::_post_upgrade_service_health` 是升级、补偿和回滚共用的健康门禁。systemd 服务检查保持单次；OpenD 端点按 5 秒间隔等待端口及行情、交易登录就绪，端口开放本身不算健康。
