@@ -123,6 +123,15 @@ def service_drift(
     apply_errors: list[str] = []
     changed = False
 
+    if has_group_query_deployment(initial["profile"]) or has_group_query_deployment(initial["profile_on_disk"]):
+        result = _build_drift(initial)
+        return {
+            **result,
+            "confirmed": bool(confirm),
+            "changed": False,
+            "operations": operations,
+        }
+
     with ExitStack() as lock_stack:
         if confirm:
             guard_path = Path(initial["runtime_root"]) / "locks" / "upgrade.lock.guard"
@@ -452,7 +461,7 @@ def _profile_has_service_intent(profile: dict[str, Any], *, provider: str, unit_
     opend_upgrade = profile.get("opend_upgrade")
     if isinstance(opend_upgrade, dict) and opend_upgrade.get("units"):
         return True
-    if any(bool(profile.get(key)) for key in ("markets", "accounts", "config_paths", "config_authoring")):
+    if any(bool(profile.get(key)) for key in ("markets", "config_paths", "config_authoring")):
         return True
     if provider == "systemd" and unit_root.exists():
         for path in unit_root.glob("options-monitor*"):

@@ -16,6 +16,7 @@ from typing import Any, Callable
 
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.file_locks import register_held_transition_guard, single_instance_lock
+from src.application.service_deploy import GROUP_QUERY_REVIEW, has_group_query_deployment
 from src.application.version_check import compare_versions
 
 _RESOLVED_MANIFEST_STATES = frozenset({"prepared", "completed", "restored"})
@@ -980,6 +981,29 @@ def service_cleanup(
         return _service_cleanup_under_transition_lock(**arguments)
 
     runtime = Path(runtime_root).expanduser().resolve() if runtime_root else Path("/var/lib/options-monitor")
+    profile_path = runtime / "service.profile.json"
+    if profile_path.is_file():
+        try:
+            loaded_profile = json.loads(profile_path.read_text(encoding="utf-8"))
+        except Exception:
+            loaded_profile = None
+        if isinstance(loaded_profile, dict) and has_group_query_deployment(loaded_profile):
+            repo_link = Path(repo_root).expanduser()
+            releases = Path(releases_root).expanduser().resolve() if releases_root else _default_releases_root(repo_link)
+            return {
+                "schema_version": 1,
+                "confirmed": True,
+                "repo_root": str(repo_link),
+                "releases_root": str(releases),
+                "runtime_root": str(runtime) if runtime_root else None,
+                "keep_releases": max(2, int(keep_releases or 2)),
+                "ok": False,
+                "status": GROUP_QUERY_REVIEW,
+                "reason": GROUP_QUERY_REVIEW,
+                "changed": False,
+                "deleted_paths": [],
+                "operations": [],
+            }
     with ExitStack() as guard:
         try:
             guard_path = runtime / "locks/upgrade.lock.guard"

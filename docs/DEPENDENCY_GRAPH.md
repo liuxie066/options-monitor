@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1730 (`src`: 707, `domain`: 133, `scripts`: 37, `tests`: 853)
-- Internal import edges: 16693 total, 5391 production/script edges excluding tests
+- Internal import edges: 16694 total, 5392 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0

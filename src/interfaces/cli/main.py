@@ -651,6 +651,8 @@ def _guard_legacy_upgrade_controller_pre_switch(ctx: Any, target_root: Any) -> i
         hint="Run `./om update apply` from the new release directory (cd <new-release> && ./om update apply --repo-root <abs-current> --runtime-root <abs-runtime> --confirm).",
     )
     if ctx.json_mode or str(ctx.explicit_format or "").strip().lower() == "json":
+        sys.stderr.write(f"om: {err.message}. {err.hint}\n")
+        sys.stderr.flush()
         return emit_error_json(err, tool_name="om", exit_code=2)
     sys.stderr.write(f"om: {err.message}. {err.hint}\n")
     sys.stderr.flush()

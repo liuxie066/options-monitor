@@ -2437,10 +2437,6 @@ def capture_preserved_timer_activation_states(
         if isinstance(raw_paused, list)
         else set()
     )
-    if not explicit_paused:
-        # Single source of truth: without explicit paused_units in service.profile.json,
-        # never infer paused timer exemptions from observed host stopped states.
-        return {}
     observed = service_drift(
         repo_root=repo_root,
         runtime_root=runtime_root,
@@ -2477,14 +2473,14 @@ def capture_preserved_timer_activation_states(
         if isinstance(installed_units_raw, list)
         else set()
     )
-    timer_names = {
+    managed_timer_names = {
         str(name)
         for name in (set(activation_states) | set(active_states) | (expected_services & installed_units))
-        if str(name) in explicit_paused
+        if str(name).endswith(".timer") and str(name) not in RETIRED_AUTO_UPGRADE_UNITS
     }
     snapshot: dict[str, dict[str, str]] = {}
     unknown_timer_states: list[str] = []
-    for name in sorted(timer_names):
+    for name in sorted(managed_timer_names):
         activation_state = str(activation_states.get(name) or "").strip().lower()
         active_state = str(active_states.get(name) or "").strip().lower()
         if (
@@ -2493,7 +2489,11 @@ def capture_preserved_timer_activation_states(
         ):
             unknown_timer_states.append(name)
             continue
-        # Failed, deactivating, or maintenance timers are NEVER exemptable as paused.
+        # Single source of truth: only timers explicitly listed in service.profile.json
+        # paused_units may receive paused-timer exemptions; never infer exemptions from
+        # observed host stopped states, and never exempt failed/deactivating/maintenance timers.
+        if name not in explicit_paused:
+            continue
         if active_state in {"failed", "deactivating", "maintenance"}:
             continue
         if activation_state not in {"disabled", "masked"} or active_state != "inactive":

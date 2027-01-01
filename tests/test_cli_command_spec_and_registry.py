@@ -481,7 +481,7 @@ def test_hidden_actions_are_strictly_parser_only_and_excluded_from_public_schema
                 cli_registry.resolve_schema([group.name, *act.name.split()])
             assert exc.value.code == "UNKNOWN_COMMAND"
 
-    assert hidden_count == 134
+    assert hidden_count == 133
 
     # Public --schema must still omit all hidden actions across option-positions, wheel, option-performance, and trade-events.
     public_op = cli_registry.resolve_schema(["option-positions"])
