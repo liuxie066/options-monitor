@@ -1,18 +1,19 @@
 from __future__ import annotations
 
-import copy
+from contextlib import ExitStack
 import json
 import os
-import shutil
 import stat
 import subprocess
 import tempfile
-from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
 
+from src.application.agent_tool_contracts import AgentToolError
+from src.application.file_locks import service_transition_lock
 from src.application.service_deploy import (
     GROUP_QUERY_REVIEW,
+    RETIRED_AUTO_UPGRADE_UNITS,
     has_group_query_deployment,
     is_group_query_unit,
     _systemd_properties,
@@ -33,12 +34,6 @@ LAUNCHD_REQUIRED_MAINTENANCE_UNITS = (
     "com.options-monitor.projection-verify",)
 SYSTEMD_MANAGED_DROPIN_KINDS = frozenset(
     {"systemd_dropin", "systemd_secret_dropin"}
-)
-AUTO_UPGRADE_SYSTEMD_TIMER = "options-monitor-upgrade.timer"
-AUTO_UPGRADE_SYSTEMD_SERVICE = "options-monitor-upgrade.service"
-AUTO_UPGRADE_SYSTEMD_UNITS = (
-    AUTO_UPGRADE_SYSTEMD_TIMER,
-    AUTO_UPGRADE_SYSTEMD_SERVICE,
 )
 SERVICE_ACTIVATION_POLICY_ENSURE_ACTIVE = "ensure-active"
 SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING = "preserve-existing"
@@ -124,30 +119,105 @@ def service_drift(
     initial["preserved_activation_states"] = _normalize_preserved_activation_states(
         preserved_activation_states
     )
-    before = _build_drift(initial)
     operations: list[dict[str, Any]] = []
     apply_errors: list[str] = []
     changed = False
 
-    if confirm and before.get("supported"):
-        apply_result = _apply_service_drift(initial, before=before, operations=operations, run_cmd=command_runner)
-        changed = bool(apply_result.get("changed"))
-        apply_errors = [str(item) for item in apply_result.get("errors") or []]
-        after = _build_drift(initial)
-        out = {
-            **after,
-            "before": before,
-            "confirmed": True,
-            "changed": changed,
+    if has_group_query_deployment(initial["profile"]) or has_group_query_deployment(initial["profile_on_disk"]):
+        result = _build_drift(initial)
+        return {
+            **result,
+            "confirmed": bool(confirm),
+            "changed": False,
             "operations": operations,
-            "apply_errors": apply_errors,
-            "applied": apply_result,
         }
-        if apply_errors:
-            summary_raw = out.get("summary")
-            summary = summary_raw if isinstance(summary_raw, dict) else {}
-            out["summary"] = _summary_with_apply_errors(summary, apply_errors)
-        return out
+
+    with ExitStack() as lock_stack:
+        if confirm:
+            guard_path = Path(initial["runtime_root"]) / "locks" / "upgrade.lock.guard"
+            if not guard_path.exists():
+                # Validate profile and plan read-only before creating a fresh locks/ directory,
+                # so config/collision errors remain strictly effect-free on disk.
+                _build_drift(initial)
+            try:
+                lock_stack.enter_context(
+                    service_transition_lock(
+                        initial["runtime_root"],
+                        busy_message="service drift requires the upgrade/rollback transition guard",
+                    )
+                )
+            except (AgentToolError, OSError) as exc:
+                if isinstance(exc, AgentToolError) and exc.code != "RESOURCE_BUSY":
+                    raise
+                error_msg = str(exc)
+                remediation = (
+                    [
+                        "if an older OM release initiated this upgrade, re-run using the target release's ./om update apply or scripts/om_root_upgrade.py"
+                    ]
+                    if isinstance(exc, AgentToolError)
+                    else []
+                )
+                return {
+                    "checked": False,
+                    "supported": True,
+                    "ok": False,
+                    "status": "upgrade_locked" if isinstance(exc, AgentToolError) else "drift_lock_failed",
+                    "reason": "upgrade_locked" if isinstance(exc, AgentToolError) else "drift_lock_failed",
+                    "provider": initial["provider"] or None,
+                    "profile_path": str(initial["profile_path"]),
+                    "repo_root": str(initial["repo_root"]),
+                    "runtime_root": str(initial["runtime_root"]),
+                    "confirmed": True,
+                    "changed": False,
+                    "operations": operations,
+                    "apply_errors": [error_msg],
+                    **({"remediation": remediation} if remediation else {}),
+                    "summary": {
+                        "ok": False,
+                        "status": "error",
+                        "error_count": 1,
+                        "warning_count": 0,
+                        "apply_error_count": 1,
+                        "activation_unknown_count": 0,
+                    },
+                }
+            # Reload profile under lock so concurrent writers cannot race with drift planning.
+            if profile is None:
+                refreshed = _load_profile_and_paths(
+                    repo_root=repo_root,
+                    runtime_root=runtime_root,
+                    profile_path=profile_path,
+                    profile=None,
+                    systemd_unit_root=systemd_unit_root,
+                    managed_root_uid=managed_root_uid,
+                    managed_root_gid=managed_root_gid,
+                )
+                refreshed["run_cmd"] = command_runner
+                refreshed["run_cmd_injected"] = run_cmd is not None
+                refreshed["activation_policy"] = normalized_activation_policy
+                refreshed["preserved_activation_states"] = initial["preserved_activation_states"]
+                initial = refreshed
+
+        before = _build_drift(initial)
+        if confirm and before.get("supported"):
+            apply_result = _apply_service_drift(initial, before=before, operations=operations, run_cmd=command_runner)
+            changed = bool(apply_result.get("changed"))
+            apply_errors = [str(item) for item in apply_result.get("errors") or []]
+            after = _build_drift(initial)
+            out = {
+                **after,
+                "before": before,
+                "confirmed": True,
+                "changed": changed,
+                "operations": operations,
+                "apply_errors": apply_errors,
+                "applied": apply_result,
+            }
+            if apply_errors:
+                summary_raw = out.get("summary")
+                summary = summary_raw if isinstance(summary_raw, dict) else {}
+                out["summary"] = _summary_with_apply_errors(summary, apply_errors)
+            return out
 
     return {
         **before,
@@ -252,691 +322,6 @@ def _atomic_write_text_preserve_metadata(path: Path, content: str) -> None:
         raise
 
 
-def _check_managed_path_no_symlinks(path: Path) -> str | None:
-    target = Path(path).expanduser().absolute()
-    for candidate in (target, *target.parents):
-        if candidate.is_symlink():
-            return str(candidate)
-    return None
-
-
-def _backup_service_profile(
-    profile_path: Path, *, tag: str = "credential-migration"
-) -> Path:
-    if not profile_path.is_file() or profile_path.is_symlink():
-        raise FileNotFoundError(f"service profile is unavailable: {profile_path}")
-    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S.%fZ")
-    backup = profile_path.with_name(
-        f"{profile_path.name}.pre-{tag}-{stamp}.bak"
-    )
-    shutil.copy2(profile_path, backup)
-    return backup
-
-
-def set_service_auto_upgrade(
-    *,
-    enabled: bool,
-    repo_root: str | Path | None = None,
-    runtime_root: str | Path | None = None,
-    profile_path: str | Path | None = None,
-    confirm: bool = False,
-    systemd_unit_root: str | Path | None = None,
-    managed_root_uid: int = 0,
-    managed_root_gid: int = 0,
-    run_cmd: Callable[..., Any] | None = None,
-) -> dict[str, Any]:
-    """Preview or converge opt-in auto-upgrade in service.profile.json and host units.
-
-    Dry-run is the default. Strictly scoped to systemd and the
-    options-monitor-upgrade.{timer,service} unit pair; never modifies unrelated
-    units, rejects unsafe symlinks or cross-instance runtime_root mismatches,
-    writes service.profile.json atomically, and rolls back on failure.
-    """
-    desired_enabled = bool(enabled)
-    requested_runtime = (
-        Path(runtime_root).expanduser().absolute()
-        if runtime_root is not None
-        else None
-    )
-    target_profile_path = (
-        Path(profile_path).expanduser().absolute()
-        if profile_path is not None
-        else ((requested_runtime or Path("/var/lib/options-monitor")) / "service.profile.json")
-    )
-
-    def _blocked(
-        reason: str,
-        *,
-        status: str = "blocked",
-        provider: str | None = None,
-        resolved_repo: Path | None = None,
-        resolved_runtime: Path | None = None,
-        **extra: Any,
-    ) -> dict[str, Any]:
-        return {
-            "checked": False,
-            "supported": False,
-            "ok": False,
-            "status": status,
-            "reason": reason,
-            "confirmed": bool(confirm),
-            "changed": False,
-            "provider": provider,
-            "auto_upgrade_enabled": desired_enabled,
-            "profile_path": str(target_profile_path),
-            "repo_root": str(resolved_repo) if resolved_repo is not None else (str(repo_root) if repo_root else None),
-            "runtime_root": str(resolved_runtime or requested_runtime or target_profile_path.parent),
-            **extra,
-        }
-
-    # Managed-path symlink safety before reading or backing up anything.
-    for managed_candidate in (
-        target_profile_path,
-        *(tuple([requested_runtime]) if requested_runtime is not None else ()),
-    ):
-        unsafe = _check_managed_path_no_symlinks(managed_candidate)
-        if unsafe is not None:
-            return _blocked("service_path_unsafe", unsafe_path=unsafe)
-
-    if not target_profile_path.exists():
-        return _blocked("service_profile_missing")
-    if not stat.S_ISREG(target_profile_path.lstat().st_mode):
-        return _blocked("service_path_unsafe", unsafe_path=str(target_profile_path))
-
-    original_profile = load_service_profile(target_profile_path)
-    if has_group_query_deployment(original_profile):
-        return _blocked(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
-
-    provider = str(
-        original_profile.get("service_provider")
-        or original_profile.get("provider")
-        or ""
-    ).strip().lower()
-    if not provider:
-        return _blocked("service_profile_missing")
-    if provider != "systemd":
-        return _blocked("auto_upgrade_toggle_requires_systemd", provider=provider)
-
-    recorded_runtime_raw = str(original_profile.get("runtime_root") or "").strip()
-    if not recorded_runtime_raw:
-        return _blocked("service_instance_conflict", provider=provider)
-    recorded_runtime = Path(recorded_runtime_raw).expanduser().absolute()
-    unsafe_recorded_runtime = _check_managed_path_no_symlinks(recorded_runtime)
-    if unsafe_recorded_runtime is not None:
-        return _blocked(
-            "service_path_unsafe",
-            provider=provider,
-            resolved_runtime=recorded_runtime,
-            unsafe_path=unsafe_recorded_runtime,
-        )
-    if requested_runtime is not None and os.path.abspath(str(requested_runtime)) != os.path.abspath(str(recorded_runtime)):
-        return _blocked(
-            "service_instance_conflict",
-            provider=provider,
-            resolved_runtime=recorded_runtime,
-            conflict_field="runtime_root",
-        )
-    if os.path.abspath(str(target_profile_path)) != os.path.abspath(str(recorded_runtime / "service.profile.json")):
-        return _blocked(
-            "service_instance_conflict",
-            provider=provider,
-            resolved_runtime=recorded_runtime,
-            conflict_field="profile_path",
-        )
-
-    # Preserve legal repo release symlinks (e.g. current -> releases/vX.Y.Z);
-    # compare normalized lexical paths just like service_lifecycle._same_scope.
-    recorded_repo_raw = str(original_profile.get("repo_root") or "").strip()
-    if repo_root is not None:
-        resolved_repo = Path(os.path.abspath(str(Path(repo_root).expanduser())))
-        if recorded_repo_raw and os.path.abspath(str(Path(recorded_repo_raw).expanduser())) != str(resolved_repo):
-            return _blocked(
-                "service_instance_conflict",
-                provider=provider,
-                resolved_repo=resolved_repo,
-                resolved_runtime=recorded_runtime,
-                conflict_field="repo_root",
-            )
-    else:
-        resolved_repo = Path(os.path.abspath(str(Path(recorded_repo_raw or Path.cwd()).expanduser())))
-
-    unit_root_raw = (
-        systemd_unit_root
-        or original_profile.get("systemd_unit_root")
-        or os.environ.get("OM_SYSTEMD_UNIT_ROOT")
-        or "/etc/systemd/system"
-    )
-    unit_root = Path(unit_root_raw).expanduser().absolute()
-    for unit_candidate in (unit_root, *(unit_root / name for name in AUTO_UPGRADE_SYSTEMD_UNITS)):
-        unsafe_unit = _check_managed_path_no_symlinks(unit_candidate)
-        if unsafe_unit is not None:
-            return _blocked(
-                "service_path_unsafe",
-                provider=provider,
-                resolved_repo=resolved_repo,
-                resolved_runtime=recorded_runtime,
-                unsafe_path=unsafe_unit,
-            )
-
-    run_cmd_injected = run_cmd is not None
-    live_systemctl = run_cmd_injected or unit_root == Path("/etc/systemd/system")
-    effective_runner: Callable[..., Any] | None = (
-        run_cmd if run_cmd_injected else (subprocess.run if live_systemctl else None)
-    )
-
-    raw_auto_upgrade = original_profile.get("auto_upgrade")
-    original_services = _service_names_from_profile(original_profile)
-    if isinstance(raw_auto_upgrade, dict) and "enabled" in raw_auto_upgrade:
-        previous_enabled = bool(raw_auto_upgrade.get("enabled"))
-    else:
-        previous_enabled = AUTO_UPGRADE_SYSTEMD_TIMER in original_services
-
-    render_input = copy.deepcopy(original_profile)
-    render_input["auto_upgrade"] = (
-        {"enabled": True, "schedule_beijing": "06:10"}
-        if desired_enabled
-        else {"enabled": False}
-    )
-    expected_bundle = _expected_bundle_from_profile(
-        render_input,
-        provider="systemd",
-        repo_root=resolved_repo,
-        runtime_root=recorded_runtime,
-    )
-    expected_profile = _bundle_profile(expected_bundle)
-    expected_files = _expected_install_files(expected_bundle, provider="systemd")
-
-    # Mutate ONLY auto_upgrade metadata and the two upgrade unit entries in profile.
-    next_profile = copy.deepcopy(original_profile)
-    original_non_upgrade = [
-        item
-        for item in (original_profile.get("services") or [])
-        if str(item.get("name") if isinstance(item, dict) else item or "").strip()
-        not in AUTO_UPGRADE_SYSTEMD_UNITS
-    ]
-    expected_non_upgrade = [
-        item
-        for item in (expected_profile.get("services") or [])
-        if str(item.get("name") if isinstance(item, dict) else item or "").strip()
-        not in AUTO_UPGRADE_SYSTEMD_UNITS
-    ]
-    if desired_enabled:
-        next_profile["auto_upgrade"] = copy.deepcopy(expected_profile["auto_upgrade"])
-        if original_non_upgrade == expected_non_upgrade:
-            next_profile["services"] = copy.deepcopy(expected_profile["services"])
-        else:
-            next_profile["services"] = [
-                *copy.deepcopy(original_non_upgrade),
-                {"name": AUTO_UPGRADE_SYSTEMD_SERVICE},
-                {"name": AUTO_UPGRADE_SYSTEMD_TIMER},
-            ]
-    else:
-        next_profile.pop("auto_upgrade", None)
-        next_profile["services"] = copy.deepcopy(original_non_upgrade)
-
-    next_profile_content = json.dumps(next_profile, ensure_ascii=False, indent=2) + "\n"
-    profile_changed = next_profile != original_profile
-
-    ctx: dict[str, Any] = {
-        "profile": original_profile,
-        "provider": "systemd",
-        "systemd_unit_root": unit_root,
-        "managed_root_uid": int(managed_root_uid),
-        "managed_root_gid": int(managed_root_gid),
-        "run_cmd_injected": run_cmd_injected,
-    }
-
-    units_to_retire: list[str] = []
-    units_to_write: list[str] = []
-    missing_installed_units: list[str] = []
-    mismatched_units: list[str] = []
-    timer_needs_unmask = False
-    timer_needs_enable = False
-    timer_enabled_state: str | None = None
-    timer_active_state: str | None = None
-
-    def _probe_timer_states() -> tuple[str, str]:
-        assert effective_runner is not None
-        en_res = _run_systemctl(
-            ctx, ["is-enabled", AUTO_UPGRADE_SYSTEMD_TIMER], run_cmd=effective_runner
-        )
-        act_res = _run_systemctl(
-            ctx, ["is-active", AUTO_UPGRADE_SYSTEMD_TIMER], run_cmd=effective_runner
-        )
-        enabled_val = (
-            str(en_res.get("stdout") or en_res.get("stderr") or "")
-            .strip()
-            .lower()
-            .splitlines()
-            or [""]
-        )[0].strip()
-        active_val = (
-            str(act_res.get("stdout") or act_res.get("stderr") or "")
-            .strip()
-            .lower()
-            .splitlines()
-            or [""]
-        )[0].strip()
-        return enabled_val, active_val
-
-    if desired_enabled:
-        for name in (AUTO_UPGRADE_SYSTEMD_SERVICE, AUTO_UPGRADE_SYSTEMD_TIMER):
-            unit_path = unit_root / name
-            expected_content = str(expected_files[name].get("content") or "")
-            if not unit_path.exists():
-                units_to_write.append(name)
-                missing_installed_units.append(name)
-            elif not unit_path.is_file() or unit_path.read_text(encoding="utf-8") != expected_content:
-                units_to_write.append(name)
-                mismatched_units.append(name)
-        if live_systemctl:
-            if (unit_root / AUTO_UPGRADE_SYSTEMD_TIMER).is_file():
-                timer_enabled_state, timer_active_state = _probe_timer_states()
-                timer_needs_unmask = timer_enabled_state in {"masked", "masked-runtime"}
-                timer_needs_enable = (
-                    timer_enabled_state not in {"enabled", "enabled-runtime"}
-                    or timer_active_state not in {"active", "reloading", "refreshing"}
-                )
-            else:
-                timer_needs_enable = True
-    else:
-        for name in AUTO_UPGRADE_SYSTEMD_UNITS:
-            if (unit_root / name).exists():
-                units_to_retire.append(name)
-
-    target_drift = {
-        "scope": list(AUTO_UPGRADE_SYSTEMD_UNITS),
-        "profile_content_changed": profile_changed,
-        "extra_profile_units": sorted(
-            name for name in AUTO_UPGRADE_SYSTEMD_UNITS
-            if not desired_enabled and name in original_services
-        ),
-        "extra_managed_units": sorted(units_to_retire),
-        "missing_profile_units": sorted(
-            name for name in AUTO_UPGRADE_SYSTEMD_UNITS
-            if desired_enabled and name not in original_services
-        ),
-        "missing_installed_units": sorted(missing_installed_units),
-        "mismatched_units": sorted(mismatched_units),
-        **(
-            {
-                "timer_activation_state": timer_enabled_state,
-                "timer_active_state": timer_active_state,
-            }
-            if desired_enabled and live_systemctl
-            else {}
-        ),
-    }
-    already_converged = bool(
-        previous_enabled is desired_enabled
-        and not profile_changed
-        and not units_to_retire
-        and not units_to_write
-        and not timer_needs_unmask
-        and not timer_needs_enable
-    )
-    base: dict[str, Any] = {
-        "checked": True,
-        "supported": True,
-        "ok": True,
-        "status": "already_converged" if already_converged else "dry_run",
-        "reason": None,
-        "confirmed": bool(confirm),
-        "changed": False,
-        "provider": "systemd",
-        "auto_upgrade_enabled": desired_enabled,
-        "previous_auto_upgrade_enabled": previous_enabled,
-        "profile_path": str(target_profile_path),
-        "repo_root": str(resolved_repo),
-        "runtime_root": str(recorded_runtime),
-        "target_drift": target_drift,
-    }
-    if already_converged or not confirm:
-        return base
-
-    try:
-        backup_path = _backup_service_profile(
-            target_profile_path,
-            tag="auto-upgrade",
-        )
-    except Exception as exc:
-        return {
-            **base,
-            "ok": False,
-            "status": "blocked",
-            "reason": "service_profile_backup_failed",
-            "error": f"{type(exc).__name__}: {exc}",
-        }
-
-    operations: list[dict[str, Any]] = []
-    errors: list[str] = []
-    profile_written = False
-    written_units: list[str] = []
-    retired_units: list[str] = []
-    prior_unit_contents: dict[str, str | None] = {}
-    prior_timer_enabled = timer_enabled_state
-    prior_timer_active = timer_active_state
-
-    def _rollback(
-        *,
-        restore_profile: bool,
-        restore_units: list[str] | None = None,
-        remove_new_units: list[str] | None = None,
-        restore_timer_state: bool = False,
-    ) -> dict[str, Any]:
-        rb_errors: list[str] = []
-        if restore_profile:
-            try:
-                _atomic_write_text_preserve_metadata(
-                    target_profile_path,
-                    backup_path.read_text(encoding="utf-8"),
-                )
-            except Exception as exc:
-                rb_errors.append(f"restore profile: {type(exc).__name__}: {exc}")
-        for unit_name in restore_units or []:
-            saved = prior_unit_contents.get(unit_name)
-            if saved is not None:
-                res = _write_text_with_sudo_fallback(
-                    unit_root / unit_name,
-                    saved,
-                    ctx=ctx,
-                    run_cmd=effective_runner,
-                    allow_sudo_fallback=live_systemctl,
-                )
-                if not res.get("ok"):
-                    rb_errors.append(f"restore {unit_name}: {res.get('error') or res.get('stderr') or res.get('returncode')}")
-        for unit_name in remove_new_units or []:
-            if prior_unit_contents.get(unit_name) is None:
-                res = _delete_unit_with_sudo_fallback(
-                    unit_root / unit_name,
-                    run_cmd=effective_runner,
-                    allow_sudo_fallback=live_systemctl,
-                )
-                if not res.get("ok"):
-                    rb_errors.append(f"remove {unit_name}: {res.get('error') or res.get('stderr') or res.get('returncode')}")
-        if (restore_units or remove_new_units or restore_timer_state) and live_systemctl:
-            assert effective_runner is not None
-            reload_rb = _run_systemctl(ctx, ["daemon-reload"], run_cmd=effective_runner)
-            if not reload_rb.get("ok"):
-                rb_errors.append(f"rollback daemon-reload: {reload_rb.get('stderr') or reload_rb.get('returncode')}")
-        if restore_timer_state and live_systemctl and not rb_errors:
-            assert effective_runner is not None
-            was_enabled = prior_timer_enabled in {"enabled", "enabled-runtime"}
-            was_active = prior_timer_active in {"active", "reloading", "refreshing"}
-            was_masked = prior_timer_enabled in {"masked", "masked-runtime"}
-            restore_cmds: list[list[str]] = []
-            if was_enabled and was_active:
-                restore_cmds.append(["enable", "--now", AUTO_UPGRADE_SYSTEMD_TIMER])
-            elif was_enabled:
-                restore_cmds.append(["enable", AUTO_UPGRADE_SYSTEMD_TIMER])
-            elif was_active:
-                restore_cmds.append(["start", AUTO_UPGRADE_SYSTEMD_TIMER])
-            elif was_masked:
-                restore_cmds.append(["mask", AUTO_UPGRADE_SYSTEMD_TIMER])
-            elif prior_timer_enabled in {"disabled", "static"} or prior_timer_active == "inactive":
-                restore_cmds.append(["disable", "--now", AUTO_UPGRADE_SYSTEMD_TIMER])
-            else:
-                rb_errors.append(
-                    f"restore {AUTO_UPGRADE_SYSTEMD_TIMER} state unknown: "
-                    f"enabled={prior_timer_enabled!r} active={prior_timer_active!r}"
-                )
-            for cmd in restore_cmds:
-                res = _run_systemctl(ctx, cmd, run_cmd=effective_runner)
-                operations.append({**res, "rollback": True})
-                if not res.get("ok"):
-                    rb_errors.append(
-                        f"rollback {' '.join(cmd)}: "
-                        f"{res.get('stderr') or res.get('stdout') or res.get('error') or res.get('returncode')}"
-                    )
-            if not rb_errors:
-                verified_enabled, verified_active = _probe_timer_states()
-                if was_enabled and verified_enabled not in {"enabled", "enabled-runtime"}:
-                    rb_errors.append(
-                        f"verify {AUTO_UPGRADE_SYSTEMD_TIMER} enabled: expected {prior_timer_enabled}, got {verified_enabled or 'unknown'}"
-                    )
-                if was_active and verified_active not in {"active", "reloading", "refreshing"}:
-                    rb_errors.append(
-                        f"verify {AUTO_UPGRADE_SYSTEMD_TIMER} active: expected {prior_timer_active}, got {verified_active or 'unknown'}"
-                    )
-                if was_masked and verified_enabled not in {"masked", "masked-runtime"}:
-                    rb_errors.append(
-                        f"verify {AUTO_UPGRADE_SYSTEMD_TIMER} masked: expected {prior_timer_enabled}, got {verified_enabled or 'unknown'}"
-                    )
-                if (
-                    not was_enabled
-                    and not was_masked
-                    and prior_timer_enabled in {"disabled", "static"}
-                    and verified_enabled in {"enabled", "enabled-runtime"}
-                ):
-                    rb_errors.append(
-                        f"verify {AUTO_UPGRADE_SYSTEMD_TIMER} disabled: expected {prior_timer_enabled}, got {verified_enabled}"
-                    )
-                if (
-                    not was_active
-                    and prior_timer_active == "inactive"
-                    and verified_active in {"active", "reloading", "refreshing"}
-                ):
-                    rb_errors.append(
-                        f"verify {AUTO_UPGRADE_SYSTEMD_TIMER} inactive: expected inactive, got {verified_active}"
-                    )
-        return {"attempted": True, "ok": not rb_errors, "errors": rb_errors}
-
-    if profile_changed:
-        try:
-            _atomic_write_text_preserve_metadata(target_profile_path, next_profile_content)
-        except Exception as exc:
-            errors.append(f"write {target_profile_path}: {type(exc).__name__}: {exc}")
-            return {
-                **base,
-                "ok": False,
-                "status": "apply_failed",
-                "reason": "service_profile_write_failed",
-                "changed": False,
-                "backup_path": str(backup_path),
-                "operations": operations,
-                "apply_errors": errors,
-            }
-        profile_written = True
-        operations.append({"operation": "write_profile", "path": str(target_profile_path), "ok": True})
-
-    if not desired_enabled:
-        if (
-            live_systemctl
-            and (unit_root / AUTO_UPGRADE_SYSTEMD_TIMER).is_file()
-        ):
-            prior_timer_enabled, prior_timer_active = _probe_timer_states()
-        timer_disabled = False
-        for name in units_to_retire:
-            unit_path = unit_root / name
-            if unit_path.is_file():
-                try:
-                    prior_unit_contents[name] = unit_path.read_text(encoding="utf-8")
-                except OSError:
-                    prior_unit_contents[name] = None
-            if live_systemctl:
-                assert effective_runner is not None
-                stop_result = _run_systemctl(ctx, ["disable", "--now", name], run_cmd=effective_runner)
-                operations.append(stop_result)
-                if not stop_result.get("ok"):
-                    errors.append(
-                        f"retire {name}: "
-                        f"{stop_result.get('stderr') or stop_result.get('stdout') or stop_result.get('error') or stop_result.get('returncode')}"
-                    )
-                    rollback = _rollback(
-                        restore_profile=profile_written,
-                        restore_units=list(retired_units),
-                        restore_timer_state=timer_disabled,
-                    )
-                    return {
-                        **base,
-                        "ok": False,
-                        "status": "rolled_back" if rollback["ok"] else "rollback_failed",
-                        "reason": "auto_upgrade_retire_failed",
-                        "changed": False if rollback["ok"] else bool(profile_written or retired_units or timer_disabled),
-                        "backup_path": str(backup_path),
-                        "operations": operations,
-                        "apply_errors": errors,
-                        "retired_units": sorted(retired_units),
-                        "rollback": rollback,
-                    }
-                if name == AUTO_UPGRADE_SYSTEMD_TIMER:
-                    timer_disabled = True
-            delete_result = _delete_unit_with_sudo_fallback(
-                unit_path,
-                run_cmd=effective_runner,
-                allow_sudo_fallback=live_systemctl,
-            )
-            operations.append({**delete_result, "unit": name})
-            if not delete_result.get("ok"):
-                errors.append(
-                    f"delete {unit_path}: "
-                    f"{delete_result.get('error') or delete_result.get('stderr') or delete_result.get('returncode')}"
-                )
-                rollback = _rollback(
-                    restore_profile=profile_written,
-                    restore_units=list(retired_units),
-                    restore_timer_state=timer_disabled,
-                )
-                return {
-                    **base,
-                    "ok": False,
-                    "status": "rolled_back" if rollback["ok"] else "rollback_failed",
-                    "reason": "auto_upgrade_retire_failed",
-                    "changed": False if rollback["ok"] else bool(profile_written or retired_units or timer_disabled),
-                    "backup_path": str(backup_path),
-                    "operations": operations,
-                    "apply_errors": errors,
-                    "retired_units": sorted(retired_units),
-                    "rollback": rollback,
-                }
-            retired_units.append(name)
-        if retired_units and live_systemctl:
-            assert effective_runner is not None
-            reload_result = _run_systemctl(ctx, ["daemon-reload"], run_cmd=effective_runner)
-            operations.append(reload_result)
-            if not reload_result.get("ok"):
-                errors.append(
-                    f"daemon-reload after retire: "
-                    f"{reload_result.get('stderr') or reload_result.get('stdout') or reload_result.get('returncode')}"
-                )
-    else:
-        for name in units_to_write:
-            unit_path = unit_root / name
-            prior_unit_contents[name] = (
-                unit_path.read_text(encoding="utf-8") if unit_path.is_file() else None
-            )
-            write_result = _write_text_with_sudo_fallback(
-                unit_path,
-                str(expected_files[name].get("content") or ""),
-                ctx=ctx,
-                run_cmd=effective_runner,
-                allow_sudo_fallback=live_systemctl,
-            )
-            operations.append({**write_result, "unit": name})
-            if not write_result.get("ok"):
-                errors.append(
-                    f"write {unit_path}: "
-                    f"{write_result.get('error') or write_result.get('stderr') or write_result.get('returncode')}"
-                )
-                rollback = _rollback(
-                    restore_profile=profile_written,
-                    restore_units=[u for u in written_units if prior_unit_contents.get(u) is not None],
-                    remove_new_units=[u for u in written_units if prior_unit_contents.get(u) is None],
-                )
-                return {
-                    **base,
-                    "ok": False,
-                    "status": "rolled_back" if rollback["ok"] else "rollback_failed",
-                    "reason": "auto_upgrade_unit_write_failed",
-                    "changed": False if rollback["ok"] else bool(profile_written or written_units),
-                    "backup_path": str(backup_path),
-                    "operations": operations,
-                    "apply_errors": errors,
-                    "written_units": sorted(written_units),
-                    "rollback": rollback,
-                }
-            written_units.append(name)
-        if live_systemctl:
-            assert effective_runner is not None
-            systemctl_steps: list[list[str]] = []
-            if written_units:
-                systemctl_steps.append(["daemon-reload"])
-            if timer_needs_unmask:
-                systemctl_steps.append(["unmask", AUTO_UPGRADE_SYSTEMD_TIMER])
-            if timer_needs_enable:
-                systemctl_steps.append(["enable", "--now", AUTO_UPGRADE_SYSTEMD_TIMER])
-            elif AUTO_UPGRADE_SYSTEMD_TIMER in written_units:
-                systemctl_steps.append(["restart", AUTO_UPGRADE_SYSTEMD_TIMER])
-            timer_mutated = False
-            for step in systemctl_steps:
-                res = _run_systemctl(ctx, step, run_cmd=effective_runner)
-                operations.append(res)
-                if not res.get("ok"):
-                    errors.append(
-                        f"{' '.join(step)}: "
-                        f"{res.get('stderr') or res.get('stdout') or res.get('error') or res.get('returncode')}"
-                    )
-                    rollback = _rollback(
-                        restore_profile=profile_written,
-                        restore_units=[u for u in written_units if prior_unit_contents.get(u) is not None],
-                        remove_new_units=[u for u in written_units if prior_unit_contents.get(u) is None],
-                        restore_timer_state=timer_mutated and prior_timer_enabled is not None,
-                    )
-                    return {
-                        **base,
-                        "ok": False,
-                        "status": "rolled_back" if rollback["ok"] else "rollback_failed",
-                        "reason": "auto_upgrade_activation_failed",
-                        "changed": False if rollback["ok"] else bool(profile_written or written_units or timer_mutated),
-                        "backup_path": str(backup_path),
-                        "operations": operations,
-                        "apply_errors": errors,
-                        "written_units": sorted(written_units),
-                        "rollback": rollback,
-                    }
-                if step[0] in {"unmask", "enable", "restart"}:
-                    timer_mutated = True
-
-    failed = bool(errors)
-    return {
-        **base,
-        "ok": not failed,
-        "status": (
-            "apply_failed"
-            if failed
-            else ("enabled" if desired_enabled else "disabled")
-        ),
-        "reason": "auto_upgrade_reconcile_failed" if failed else None,
-        "changed": bool(profile_written or written_units or retired_units or (live_systemctl and (timer_needs_unmask or timer_needs_enable))),
-        "backup_path": str(backup_path),
-        "operations": operations,
-        "apply_errors": errors,
-        "written_units": sorted(written_units),
-        "retired_units": sorted(retired_units),
-    }
-
-
-def _service_drift_apply_failed(result: dict[str, Any]) -> bool:
-    return bool(
-        result.get("apply_errors")
-        or result.get("summary", {}).get("ok") is not True
-    )
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
 def _load_profile_and_paths(
     *,
     repo_root: str | Path | None,
@@ -982,6 +367,10 @@ def _load_profile_and_paths(
 
 
 
+EXPLICIT_PAUSED_UNITS_SUPPORT = True
+_UNEXEMPTABLE_ACTIVE_STATES = frozenset({"failed", "deactivating", "maintenance", "unknown"})
+
+
 def _activation_preservation_status(
     *,
     ctx: dict[str, Any],
@@ -989,40 +378,96 @@ def _activation_preservation_status(
     activation_states: dict[str, str],
     active_states: dict[str, str],
 ) -> tuple[list[str], list[str]]:
-    if (
-        ctx.get("activation_policy")
-        != SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING
-    ):
-        return [], []
-    snapshot = _normalize_preserved_activation_states(
-        ctx.get("preserved_activation_states")
+    """Evaluate paused-timer preservation strictly from service.profile.json paused_units."""
+    profile = ctx.get("profile") if isinstance(ctx.get("profile"), dict) else {}
+    raw_paused = profile.get("paused_units")
+    explicit_paused = (
+        {
+            str(item).strip()
+            for item in raw_paused
+            if isinstance(item, str)
+            and item.strip()
+            and item.strip().endswith(".timer")
+            and item.strip() not in RETIRED_AUTO_UPGRADE_UNITS
+        }
+        if isinstance(raw_paused, list)
+        else set()
+    )
+    is_preserve_policy = (
+        ctx.get("activation_policy") == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING
+    )
+    snapshot = (
+        _normalize_preserved_activation_states(ctx.get("preserved_activation_states"))
+        if is_preserve_policy
+        else {}
     )
     preserved: list[str] = []
     conflicts: list[str] = []
-    for name, expected_state in snapshot.items():
+    # Reject any snapshot entries that are not explicitly declared in paused_units.
+    for name in sorted(snapshot):
+        if name not in expected_files or name in RETIRED_AUTO_UPGRADE_UNITS or not name.endswith(".timer"):
+            continue
+        if name not in explicit_paused:
+            conflicts.append(name)
+    for name in sorted(explicit_paused):
         if name not in expected_files:
             continue
-        expected_activation = str(
-            expected_state.get("activation_state") or ""
-        ).strip()
-        expected_active = str(expected_state.get("active_state") or "").strip()
-        if (
-            expected_activation not in {"disabled", "masked"}
-            and expected_active != "inactive"
-        ):
-            continue
-        preserved.append(name)
+        expected_state = snapshot.get(name) if name in snapshot else None
+        if expected_state is not None:
+            expected_activation = str(expected_state.get("activation_state") or "").strip()
+            expected_active = str(expected_state.get("active_state") or "").strip()
+            if expected_active in _UNEXEMPTABLE_ACTIVE_STATES or expected_activation == "unknown":
+                conflicts.append(name)
+                continue
+        else:
+            expected_activation = ""
+            expected_active = ""
         current_activation = activation_states.get(name)
         current_active = active_states.get(name)
-        if current_activation is None and current_active is None:
-            continue
-        if (
-            expected_activation and current_activation != expected_activation
-        ) or (
-            expected_active and current_active != expected_active
-        ):
+        if current_active in {"failed", "deactivating", "maintenance"}:
+            # Failed/deactivating/maintenance timers are NEVER exempt and stay in drift + conflicts.
             conflicts.append(name)
-    return sorted(preserved), sorted(conflicts)
+            continue
+        if current_activation == "unknown" or current_active == "unknown":
+            # Unknown live state stays blocked by activation_unknown_units & activation_preservation_conflicts.
+            preserved.append(name)
+            conflicts.append(name)
+            continue
+        if current_activation is None and current_active is None:
+            preserved.append(name)
+            continue
+        if current_activation in {"disabled", "masked"} and current_active == "inactive":
+            if expected_state is not None and (
+                (expected_activation and current_activation != expected_activation)
+                or (expected_active and current_active != expected_active)
+            ):
+                conflicts.append(name)
+                continue
+            preserved.append(name)
+            continue
+        # Explicitly paused timer is active/enabled or has conflicting axes -> never silently exempt.
+        conflicts.append(name)
+    return sorted(set(preserved)), sorted(set(conflicts))
+
+
+def _profile_has_service_intent(profile: dict[str, Any], *, provider: str, unit_root: Path) -> bool:
+    if profile.get("services"):
+        return True
+    if any(
+        isinstance(profile.get(key), dict) and profile[key].get("enabled")
+        for key in ("feishu_ws", "wechat_clawbot", "opend", "quality_monitoring", "secret_credentials", "auto_upgrade")
+    ):
+        return True
+    opend_upgrade = profile.get("opend_upgrade")
+    if isinstance(opend_upgrade, dict) and opend_upgrade.get("units"):
+        return True
+    if any(bool(profile.get(key)) for key in ("markets", "config_paths", "config_authoring")):
+        return True
+    if provider == "systemd" and unit_root.exists():
+        for path in unit_root.glob("options-monitor*"):
+            if path.suffix in {".service", ".timer"} and path.is_file() and not is_group_query_unit(path.name):
+                return True
+    return False
 
 
 def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
@@ -1059,11 +504,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
 
     if (
         isinstance(profile.get("services"), list)
-        and not profile.get("services")
-        and not any(
-            isinstance(profile.get(key), dict) and profile[key].get("enabled")
-            for key in ("feishu_ws", "wechat_clawbot")
-        )
+        and not _profile_has_service_intent(profile, provider=provider, unit_root=Path(ctx["systemd_unit_root"]))
     ):
         return {
             "checked": True,
@@ -1090,13 +531,11 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
             "mode_mismatched_managed_files": [],
             "activation_states": {},
             "active_states": {},
-            "execution_states": {},
             "observed_activation_drift_units": [],
             "activation_drift_units": [],
             "activation_unknown_units": [],
             "preserved_activation_units": [],
             "activation_preservation_conflicts": [],
-            "execution_drift_units": [],
             "required_units": [],
             "missing_required_units": [],
             "profile_content_changed": False,
@@ -1150,6 +589,10 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
             name for name in sorted(expected_files)
             if name in installed and name.endswith(".timer")
         ]
+        probe_units.extend(
+            name for name in sorted(RETIRED_AUTO_UPGRADE_UNITS)
+            if name.endswith((".timer", ".service")) and name not in probe_units
+        )
         ctx = {**ctx, "systemd_properties": _systemd_properties(probe_units)}
     missing_profile_units = sorted(set(expected_services) - set(profile_services))
     extra_profile_units = sorted(set(profile_services) - set(expected_services))
@@ -1187,12 +630,11 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         installed_units=installed_units,
         ctx=ctx,
     )
-    execution_states: dict[str, str] = {}
     observed_activation_drift_units = sorted(
         name
         for name in set(activation_states) | set(active_states)
         if activation_states.get(name) in {"disabled", "masked"}
-        or active_states.get(name) in {"inactive", "failed", "deactivating"}
+        or active_states.get(name) in {"inactive", "failed", "deactivating", "maintenance"}
     )
     activation_unknown_units = sorted(
         name
@@ -1200,6 +642,14 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         if activation_states.get(name) == "unknown"
         or active_states.get(name) == "unknown"
     )
+    retired_still_loaded_units: list[str] = []
+    if provider == "systemd" and _live_systemctl_enabled(ctx):
+        extra_set = set(extra_managed_units)
+        for retired_name in sorted(RETIRED_AUTO_UPGRADE_UNITS):
+            if not retired_name.endswith((".timer", ".service")) or retired_name in extra_set:
+                continue
+            if _retired_unit_still_loaded_in_manager(ctx, retired_name, run_cmd=ctx.get("run_cmd") or subprocess.run):
+                retired_still_loaded_units.append(retired_name)
     (
         preserved_activation_units,
         activation_preservation_conflicts,
@@ -1212,11 +662,6 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
     activation_drift_units = sorted(
         set(observed_activation_drift_units) - set(preserved_activation_units)
         - set(activation_unknown_units)
-    )
-    execution_drift_units = sorted(
-        name
-        for name, state in execution_states.items()
-        if state != "success"
     )
     required_units = _required_units(provider, expected_services)
     missing_required_units = sorted(
@@ -1233,7 +678,6 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         activation_drift_units=activation_drift_units,
         activation_unknown_units=activation_unknown_units,
         activation_preservation_conflicts=activation_preservation_conflicts,
-        execution_drift_units=execution_drift_units,
         extra_installed_units=extra_installed_units,
         extra_managed_files=extra_managed_files,
         missing_managed_files=missing_managed_files,
@@ -1241,6 +685,11 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         mode_mismatched_managed_files=mode_mismatched_managed_files,
         profile_path=ctx["profile_path"],
     )
+    if retired_still_loaded_units and provider == "systemd":
+        manual_actions.append(
+            f"./om service drift --profile-path {ctx['profile_path']} --confirm"
+        )
+        manual_actions = list(dict.fromkeys(manual_actions))
     summary = _drift_summary(
         expected_services=expected_services,
         missing_required_units=missing_required_units,
@@ -1258,10 +707,21 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         activation_unknown_units=activation_unknown_units,
         preserved_activation_units=preserved_activation_units,
         activation_preservation_conflicts=activation_preservation_conflicts,
-        execution_drift_units=execution_drift_units,
         profile_content_changed=profile_content_changed,
         compatibility_warning_count=len(compatibility_warnings),
+        retired_still_loaded_units=retired_still_loaded_units,
     )
+    # R1-08(a): Build preserved_activation_states strictly from live observed activation_states/active_states,
+    # NEVER echoing pre-switch input_preserved_map.
+    reported_preserved_states: dict[str, dict[str, str]] = {}
+    if provider == "systemd":
+        for unit_name in preserved_activation_units:
+            entry: dict[str, str] = {}
+            if activation_states.get(unit_name):
+                entry["activation_state"] = activation_states[unit_name]
+            if active_states.get(unit_name):
+                entry["active_state"] = active_states[unit_name]
+            reported_preserved_states[unit_name] = entry
     return {
         "checked": True,
         "supported": True,
@@ -1279,6 +739,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         "extra_installed_units": extra_installed_units,
         "external_opend_units": external_opend_units,
         "extra_managed_units": extra_managed_units,
+        "retired_still_loaded_units": retired_still_loaded_units,
         "mismatched_units": mismatched_units,
         "expected_managed_files": sorted(expected_managed_files),
         "installed_managed_files": installed_managed_files,
@@ -1288,20 +749,16 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
         "mode_mismatched_managed_files": mode_mismatched_managed_files,
         "activation_states": activation_states,
         "active_states": active_states,
-        "execution_states": execution_states,
         "observed_activation_drift_units": observed_activation_drift_units,
         "activation_drift_units": activation_drift_units,
         "activation_unknown_units": activation_unknown_units,
         "preserved_activation_units": preserved_activation_units,
         "activation_preservation_conflicts": activation_preservation_conflicts,
-        "execution_drift_units": execution_drift_units,
         "required_units": required_units,
         "missing_required_units": missing_required_units,
         "profile_content_changed": profile_content_changed,
         "activation_policy": ctx.get("activation_policy"),
-        "preserved_activation_states": ctx.get(
-            "preserved_activation_states", {}
-        ),
+        "preserved_activation_states": reported_preserved_states,
         "compatibility_warnings": compatibility_warnings,
         "manual_actions": manual_actions,
         "summary": summary,
@@ -1569,6 +1026,7 @@ def _profile_content_changed(profile: dict[str, Any], bundle: dict[str, Any]) ->
         "deploy_user",
         "deploy_home",
         "auto_upgrade",
+        "paused_units",
         "opend",
         "feishu_ws",
         "wechat_clawbot",
@@ -1611,10 +1069,11 @@ def _drift_summary(
     activation_unknown_units: list[str],
     preserved_activation_units: list[str],
     activation_preservation_conflicts: list[str],
-    execution_drift_units: list[str],
     profile_content_changed: bool,
     compatibility_warning_count: int = 0,
+    retired_still_loaded_units: list[str] | None = None,
 ) -> dict[str, Any]:
+    still_loaded = list(retired_still_loaded_units or [])
     warning_count = sum(
         1
         for values in (
@@ -1629,7 +1088,7 @@ def _drift_summary(
             mode_mismatched_managed_files,
             activation_drift_units,
             activation_unknown_units,
-            execution_drift_units,
+            still_loaded,
         )
         if values
     )
@@ -1642,6 +1101,7 @@ def _drift_summary(
         + int(bool(missing_installed_units))
         + int(bool(extra_profile_units))
         + int(bool(extra_managed_units))
+        + int(bool(still_loaded))
         + int(bool(mismatched_units))
         + int(bool(profile_content_changed))
         + int(bool(activation_drift_units))
@@ -1651,7 +1111,6 @@ def _drift_summary(
         + int(bool(mismatched_managed_files))
         + int(bool(mode_mismatched_managed_files))
         + int(bool(extra_managed_files))
-        + int(bool(execution_drift_units))
     )
     status = "error" if error_count else ("warn" if warning_count else "ok")
     return {
@@ -1681,7 +1140,6 @@ def _drift_summary(
         "activation_preservation_conflict_count": len(
             activation_preservation_conflicts
         ),
-        "execution_drift_count": len(execution_drift_units),
         "profile_content_changed": bool(profile_content_changed),
     }
 
@@ -1704,7 +1162,6 @@ def _manual_actions(
     activation_drift_units: list[str],
     activation_unknown_units: list[str],
     activation_preservation_conflicts: list[str],
-    execution_drift_units: list[str],
     extra_installed_units: list[str],
     extra_managed_files: list[str],
     missing_managed_files: list[str],
@@ -1718,7 +1175,6 @@ def _manual_actions(
         or mismatched_units
         or activation_drift_units
         or activation_preservation_conflicts
-        or execution_drift_units
         or extra_installed_units
         or extra_managed_files
         or missing_managed_files
@@ -1756,7 +1212,6 @@ def _manual_actions(
             f"systemctl is-enabled {name}; systemctl is-active {name}"
             for name in activation_preservation_conflicts
         )
-        actions.extend(f"manual_restart_failed_oneshot: sudo systemctl start {name}" for name in execution_drift_units)
         actions.extend(f"manual_review_extra_unit: systemctl cat {name}" for name in extra_installed_units)
         actions.extend(
             f"manual_retire_managed_file: sudo rm -- {path}"
@@ -1882,39 +1337,6 @@ def _apply_service_drift(
         retired_managed_files.append(key)
 
     profile_written = False
-    if before.get("profile_content_changed"):
-        try:
-            _atomic_write_text_preserve_metadata(
-                ctx["profile_path"],
-                _expected_profile_content(bundle),
-            )
-        except Exception as exc:
-            errors.append(f"write {ctx['profile_path']}: {type(exc).__name__}: {exc}")
-            return {
-                "changed": bool(
-                    written_units or written_managed_files or retired_managed_files
-                ),
-                "errors": errors,
-                "written_units": written_units,
-                "written_managed_files": written_managed_files,
-                "retired_managed_files": retired_managed_files,
-                "enabled_timers": [],
-                "enabled_services": [],
-                "started_services": [],
-                "restarted_timers": [],
-                "preserved_activation_units": sorted(
-                    before.get("preserved_activation_units") or []
-                ),
-                "deferred_restart_units": [],
-                "retired_units": [],
-                "profile_written": False,
-            }
-        else:
-            profile_written = True
-            ctx["profile"] = _bundle_profile(bundle)
-            ctx["profile_on_disk"] = dict(ctx["profile"])
-            operations.append({"operation": "write_profile", "path": str(ctx["profile_path"]), "ok": True})
-
     enabled_timers: list[str] = []
     enabled_services: list[str] = []
     started_services: list[str] = []
@@ -1940,6 +1362,7 @@ def _apply_service_drift(
         operations.append(result)
         if not result.get("ok"):
             errors.append(f"daemon-reload: {result.get('stderr') or result.get('stdout') or result.get('error') or result.get('returncode')}")
+    partial_mutation_changed = False
     for name in sorted(
         item
         for item in activation_drift
@@ -1956,12 +1379,28 @@ def _apply_service_drift(
         and live_systemctl
         and item.endswith(".timer")
     ):
+        prev_enabled = str(before.get("activation_states", {}).get(name) or "").strip().lower()
+        prev_active = str(before.get("active_states", {}).get(name) or "").strip().lower()
         result = _run_systemctl(ctx, ["enable", "--now", name], run_cmd=run_cmd)
         operations.append(result)
-        if result.get("ok"):
+        axes = _probe_systemd_unit_axes(ctx, name, run_cmd=run_cmd)
+        obs_enabled = axes["unit_file_state"]
+        obs_active = axes["active_state"]
+        axis_ok = (
+            obs_enabled in {"enabled", "enabled-runtime"}
+            and obs_active in {"active", "reloading", "refreshing"}
+        )
+        if result.get("ok") and axis_ok:
             enabled_timers.append(name)
         else:
-            errors.append(f"enable {name}: {result.get('stderr') or result.get('stdout') or result.get('returncode')}")
+            if (obs_enabled and obs_enabled != prev_enabled) or (obs_active and obs_active != prev_active):
+                partial_mutation_changed = True
+            detail = result.get("stderr") or result.get("stdout") or result.get("returncode")
+            errors.append(
+                f"enable {name}: cmd_ok={bool(result.get('ok'))} "
+                f"unit_file_state={obs_enabled or 'unknown'} active_state={obs_active or 'unknown'} "
+                f"({detail})"
+            )
     for name in sorted(
         item
         for item in mismatched
@@ -1972,14 +1411,28 @@ def _apply_service_drift(
     ):
         result = _run_systemctl(ctx, ["restart", name], run_cmd=run_cmd)
         operations.append(result)
-        if result.get("ok"):
+        axes = _probe_systemd_unit_axes(ctx, name, run_cmd=run_cmd)
+        obs_enabled = axes["unit_file_state"]
+        obs_active = axes["active_state"]
+        axis_ok = (
+            obs_active in {"active", "reloading", "refreshing"}
+            and obs_enabled not in {"disabled", "masked", "masked-runtime", "unknown"}
+        )
+        if result.get("ok") and axis_ok:
             restarted_timers.append(name)
         else:
-            errors.append(f"restart {name}: {result.get('stderr') or result.get('stdout') or result.get('returncode')}")
+            partial_mutation_changed = True
+            detail = result.get("stderr") or result.get("stdout") or result.get("returncode")
+            errors.append(
+                f"restart {name}: cmd_ok={bool(result.get('ok'))} "
+                f"unit_file_state={obs_enabled or 'unknown'} active_state={obs_active or 'unknown'} "
+                f"({detail})"
+            )
     deferred_restart_units = sorted(
         preserved_activation & mismatched & set(written_units)
     )
     retired_paths_changed = False
+    retirement_failed = False
     failed_retired_timers: set[str] = set()
     for name in sorted(
         before.get("extra_managed_units", []),
@@ -1989,15 +1442,38 @@ def _apply_service_drift(
             errors.append(
                 f"retire {name}: skipped because paired timer failed to retire"
             )
+            retirement_failed = True
             continue
         if live_systemctl:
+            pre_axes = _probe_systemd_unit_axes(ctx, name, run_cmd=run_cmd)
+            if pre_axes["unit_file_state"] == "unknown" or pre_axes["active_state"] == "unknown":
+                errors.append(
+                    f"retire {name}: cannot verify unit state before retiring "
+                    f"(unit_file_state={pre_axes['unit_file_state']}, active_state={pre_axes['active_state']})"
+                )
+                retirement_failed = True
+                if name.endswith(".timer"):
+                    failed_retired_timers.add(name.removesuffix(".timer"))
+                continue
             stop_result = _run_systemctl(ctx, ["disable", "--now", name], run_cmd=run_cmd)
             operations.append(stop_result)
-            if not stop_result.get("ok"):
+            post_axes = _probe_systemd_unit_axes(ctx, name, run_cmd=run_cmd)
+            if (
+                post_axes["unit_file_state"] != pre_axes["unit_file_state"]
+                or post_axes["active_state"] != pre_axes["active_state"]
+            ):
+                partial_mutation_changed = True
+            still_enabled = post_axes["unit_file_state"] in {"enabled", "enabled-runtime", "linked", "linked-runtime"}
+            still_active = post_axes["active_state"] in {"active", "activating", "reloading", "refreshing"}
+            axes_unknown = post_axes["unit_file_state"] == "unknown" or post_axes["active_state"] == "unknown"
+            if not stop_result.get("ok") or still_enabled or still_active or axes_unknown:
                 errors.append(
-                    f"retire {name}: "
-                    f"{stop_result.get('stderr') or stop_result.get('stdout') or stop_result.get('returncode')}"
+                    f"retire {name}: cmd_ok={bool(stop_result.get('ok'))} "
+                    f"unit_file_state={post_axes['unit_file_state'] or 'unknown'} "
+                    f"active_state={post_axes['active_state'] or 'unknown'} "
+                    f"({stop_result.get('stderr') or stop_result.get('stdout') or stop_result.get('returncode')})"
                 )
+                retirement_failed = True
                 if name.endswith(".timer"):
                     failed_retired_timers.add(name.removesuffix(".timer"))
                 continue
@@ -2006,17 +1482,51 @@ def _apply_service_drift(
         operations.append({**delete_result, "unit": name})
         if not delete_result.get("ok"):
             errors.append(f"delete {path}: {delete_result.get('error') or delete_result.get('stderr') or delete_result.get('returncode')}")
+            retirement_failed = True
             if name.endswith(".timer"):
                 failed_retired_timers.add(name.removesuffix(".timer"))
             continue
         retired_units.append(name)
         retired_paths_changed = True
     retired_units.sort()
-    if retired_paths_changed and live_systemctl:
+    still_loaded_targets = sorted(
+        set(before.get("retired_still_loaded_units") or []) - set(retired_units)
+    )
+    if (retired_paths_changed or still_loaded_targets) and live_systemctl:
+        for name in still_loaded_targets:
+            axes = _probe_systemd_unit_axes(ctx, name, run_cmd=run_cmd)
+            if axes["unit_file_state"] in {"enabled", "enabled-runtime", "linked", "linked-runtime"} or axes["active_state"] in {"active", "activating", "reloading", "refreshing"}:
+                stop_result = _run_systemctl(ctx, ["disable", "--now", name], run_cmd=run_cmd)
+                operations.append(stop_result)
+                if not stop_result.get("ok"):
+                    errors.append(f"retire {name}: disable --now failed ({stop_result.get('stderr') or stop_result.get('returncode')})")
+                    retirement_failed = True
         result = _run_systemctl(ctx, ["daemon-reload"], run_cmd=run_cmd)
         operations.append(result)
         if not result.get("ok"):
             errors.append(f"daemon-reload after retire: {result.get('stderr') or result.get('stdout') or result.get('returncode')}")
+            retirement_failed = True
+        else:
+            for name in sorted(set(retired_units) | set(still_loaded_targets)):
+                verify_err = _verify_retired_unit_unloaded(ctx, name, run_cmd=run_cmd)
+                if verify_err:
+                    errors.append(verify_err)
+                    retirement_failed = True
+    # Only persist cleaned service.profile.json AFTER all retired units are confirmed unloaded,
+    # so a sudo rejection or unload failure never drops retirement intent from profile on disk.
+    if before.get("profile_content_changed") and not retirement_failed:
+        try:
+            _atomic_write_text_preserve_metadata(
+                ctx["profile_path"],
+                _expected_profile_content(bundle),
+            )
+        except Exception as exc:
+            errors.append(f"write {ctx['profile_path']}: {type(exc).__name__}: {exc}")
+        else:
+            profile_written = True
+            ctx["profile"] = _bundle_profile(bundle)
+            ctx["profile_on_disk"] = dict(ctx["profile"])
+            operations.append({"operation": "write_profile", "path": str(ctx["profile_path"]), "ok": True})
 
     return {
         "changed": bool(
@@ -2029,6 +1539,7 @@ def _apply_service_drift(
             or started_services
             or restarted_timers
             or retired_units
+            or partial_mutation_changed
         ),
         "errors": errors,
         "written_units": written_units,
@@ -2309,6 +1820,163 @@ def _looks_like_systemctl_permission_error(*, stdout: str, stderr: str) -> bool:
     return any(marker in text for marker in ("access denied", "permission denied", "interactive authentication required"))
 
 
+_VALID_UNIT_FILE_STATES = frozenset(
+    {
+        "enabled",
+        "enabled-runtime",
+        "disabled",
+        "masked",
+        "masked-runtime",
+        "static",
+        "indirect",
+        "generated",
+        "transient",
+        "linked",
+        "linked-runtime",
+        "alias",
+        "not-found",
+    }
+)
+_VALID_ACTIVE_STATES = frozenset(
+    {
+        "active",
+        "inactive",
+        "failed",
+        "activating",
+        "deactivating",
+        "reloading",
+        "refreshing",
+        "maintenance",
+    }
+)
+
+
+def _is_systemctl_transport_error(result: dict[str, Any]) -> bool:
+    if result.get("error"):
+        return True
+    combined = f"{result.get('stdout') or ''}\n{result.get('stderr') or ''}".lower()
+    return any(
+        needle in combined
+        for needle in (
+            "failed to connect to bus",
+            "system has not been booted",
+            "connection refused",
+            "permission denied",
+            "access denied",
+        )
+    )
+
+
+def _first_output_token(result: dict[str, Any]) -> str:
+    stdout = str(result.get("stdout") or "").strip()
+    output = (stdout or str(result.get("stderr") or "").strip()).lower().splitlines()
+    return output[0].strip() if output else ""
+
+
+def _probe_systemd_unit_axes(
+    ctx: dict[str, Any],
+    name: str,
+    *,
+    run_cmd: Callable[..., Any],
+) -> dict[str, str]:
+    en_res = _run_systemctl(ctx, ["is-enabled", name], run_cmd=run_cmd)
+    act_res = _run_systemctl(ctx, ["is-active", name], run_cmd=run_cmd)
+    if _is_systemctl_transport_error(en_res):
+        unit_file_state = "unknown"
+    else:
+        raw_en = _first_output_token(en_res)
+        if raw_en == "masked-runtime":
+            raw_en = "masked"
+        if raw_en in _VALID_UNIT_FILE_STATES:
+            unit_file_state = raw_en
+        elif "not-found" in str(en_res.get("stderr") or "").lower() or "no such file" in str(en_res.get("stderr") or "").lower():
+            unit_file_state = "not-found"
+        else:
+            unit_file_state = "unknown"
+    if _is_systemctl_transport_error(act_res):
+        active_state = "unknown"
+    else:
+        raw_act = _first_output_token(act_res)
+        active_state = raw_act if raw_act in _VALID_ACTIVE_STATES else "unknown"
+    return {
+        "unit_file_state": unit_file_state,
+        "active_state": active_state,
+    }
+
+
+def _retired_unit_still_loaded_in_manager(
+    ctx: dict[str, Any],
+    name: str,
+    *,
+    run_cmd: Callable[..., Any],
+) -> bool:
+    """Return True when systemd still reports a retired unit as loaded/enabled/active or cannot be verified absent."""
+    properties = ctx.get("systemd_properties", {})
+    if name in properties:
+        fields = {str(k): str(v).strip().lower() for k, v in properties[name].items()}
+    else:
+        show_res = _run_systemctl(
+            ctx,
+            ["show", "--property=LoadState,UnitFileState,ActiveState", "--", name],
+            run_cmd=run_cmd,
+        )
+        if not show_res.get("ok") or _is_systemctl_transport_error(show_res):
+            return True
+        fields = {}
+        for line in str(show_res.get("stdout") or "").splitlines():
+            if "=" in line:
+                k, v = line.split("=", 1)
+                fields[k.strip()] = v.strip().lower()
+    load_state = fields.get("LoadState", "")
+    unit_file_state = fields.get("UnitFileState", "")
+    active_state = fields.get("ActiveState", "")
+    # R1-10: Require affirmative manager absence (LoadState=not-found, empty/not-found file state,
+    # inactive/not-found/empty active state). Reject error/bad-setting/stub/masked/loaded/unknown.
+    if load_state != "not-found":
+        return True
+    if unit_file_state not in {"not-found", ""}:
+        return True
+    if active_state not in {"inactive", "not-found", ""}:
+        return True
+    return False
+
+
+def _verify_retired_unit_unloaded(
+    ctx: dict[str, Any],
+    name: str,
+    *,
+    run_cmd: Callable[..., Any],
+) -> str | None:
+    unit_path = Path(ctx["systemd_unit_root"]) / name
+    if unit_path.exists() or unit_path.is_symlink():
+        return f"retire verify {name}: unit file still present at {unit_path}"
+    show_res = _run_systemctl(
+        ctx,
+        ["show", "--property=LoadState,UnitFileState,ActiveState", "--", name],
+        run_cmd=run_cmd,
+    )
+    if not show_res.get("ok") or _is_systemctl_transport_error(show_res):
+        detail = show_res.get("error") or show_res.get("stderr") or show_res.get("stdout") or show_res.get("returncode")
+        return f"retire verify {name}: unable to verify unload via systemctl show ({detail})"
+    fields: dict[str, str] = {}
+    for line in str(show_res.get("stdout") or "").splitlines():
+        if "=" in line:
+            k, v = line.split("=", 1)
+            fields[k.strip()] = v.strip().lower()
+    load_state = fields.get("LoadState", "")
+    unit_file_state = fields.get("UnitFileState", "")
+    active_state = fields.get("ActiveState", "")
+    if not load_state:
+        return f"retire verify {name}: systemctl show omitted LoadState"
+    if load_state != "not-found":
+        return f"retire verify {name}: unit is not absent (LoadState={load_state})"
+    if unit_file_state not in {"not-found", ""}:
+        return f"retire verify {name}: unit file state not absent (UnitFileState={unit_file_state})"
+    if active_state not in {"inactive", "not-found", ""}:
+        return f"retire verify {name}: unit still active or unhealthy (ActiveState={active_state})"
+    return None
+
+
 def _systemctl_prefix(profile: dict[str, Any]) -> list[str]:
     restart = profile.get("restart")
     restart_profile = restart if isinstance(restart, dict) else {}
@@ -2326,5 +1994,4 @@ def _systemctl_prefix(profile: dict[str, Any]) -> list[str]:
 __all__ = [
     "service_drift",
     "service_drift_status",
-    "set_service_auto_upgrade",
 ]

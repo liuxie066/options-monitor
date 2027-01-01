@@ -103,7 +103,6 @@ _CLI_SYMBOL_MODULES = {
         "service_upgrade",
         "service_upgrade_check",
         "service_upgrade_verify",
-        "set_service_auto_upgrade",
         "write_service_bundle",
     ),
     "src.interfaces.cli.settings_ops": (
@@ -568,7 +567,6 @@ def _main(argv: list[str] | None = None, *, parsed_args: argparse.Namespace | No
                 service_status_from_profile_fn=_lazy_cli_symbol("service_status_from_profile"),
                 write_service_bundle_fn=_lazy_cli_symbol("write_service_bundle"),
                 service_drift_fn=_lazy_cli_symbol("service_drift"),
-                set_service_auto_upgrade_fn=_lazy_cli_symbol("set_service_auto_upgrade"),
                 capture_preserved_timer_activation_states_fn=_lazy_cli_symbol("capture_preserved_timer_activation_states"),
                 service_cleanup_fn=_lazy_cli_symbol("service_cleanup"),
                 service_upgrade_check_fn=_lazy_cli_symbol("service_upgrade_check"),
@@ -636,6 +634,31 @@ def _handle_retired_tools_command(ctx: Any) -> int:
     return 2
 
 
+def _guard_legacy_upgrade_controller_pre_switch(ctx: Any, target_root: Any) -> int | None:
+    """Refuse pre-switch CLI probes (--version/--schema) driven by an older OM controller holding upgrade.lock.guard (R1-03)."""
+    from src.application.file_locks import find_legacy_upgrade_lock_for_target
+
+    legacy_rt = find_legacy_upgrade_lock_for_target(target_root)
+    if legacy_rt is None:
+        return None
+    err = AgentToolError(
+        code="RESOURCE_BUSY",
+        message=(
+            "cross_boundary_upgrade_controller_required: older OM controller holds upgrade.lock.guard "
+            "without Plan B transition lock token; aborting before symlink switch"
+        ),
+        details={"runtime_root": str(legacy_rt), "target_dir": str(target_root)},
+        hint="Run `./om update apply` from the new release directory (cd <new-release> && ./om update apply --repo-root <abs-current> --runtime-root <abs-runtime> --confirm).",
+    )
+    if ctx.json_mode or str(ctx.explicit_format or "").strip().lower() == "json":
+        sys.stderr.write(f"om: {err.message}. {err.hint}\n")
+        sys.stderr.flush()
+        return emit_error_json(err, tool_name="om", exit_code=2)
+    sys.stderr.write(f"om: {err.message}. {err.hint}\n")
+    sys.stderr.flush()
+    return 2
+
+
 def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     actual_argv = list(sys.argv[1:] if argv is None else argv)
     ctx = parse_cli_invocation(actual_argv)
@@ -644,8 +667,14 @@ def main(argv: list[str] | None = None, *, discover_local: bool = False) -> int:
     except AgentToolError as err:
         return emit_error_json(err, tool_name="om", exit_code=2)
     if ctx.version_flag:
+        blocked = _guard_legacy_upgrade_controller_pre_switch(ctx, repo_base())
+        if blocked is not None:
+            return blocked
         return handle_local_version(as_json=ctx.json_mode, repo_root=repo_base())
     if ctx.schema_mode:
+        blocked = _guard_legacy_upgrade_controller_pre_switch(ctx, repo_base())
+        if blocked is not None:
+            return blocked
         from src.interfaces.cli.registry import handle_schema_request
 
         return handle_schema_request(actual_argv, repo_root=repo_base())

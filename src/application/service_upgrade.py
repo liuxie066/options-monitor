@@ -21,7 +21,11 @@ from typing import Any, Callable
 
 from src.application import runtime_bundle
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.file_locks import single_instance_lock
+from src.application.file_locks import (
+    register_held_transition_guard,
+    single_instance_lock,
+    transition_lock_child_env,
+)
 from src.application.optional_sdk_selection import (
     OptionalSdkSelectionError,
     bot_snapshot_counter_evidence as _bot_snapshot_counter_evidence,
@@ -41,7 +45,14 @@ from src.application.runtime_config_freshness import (
     check_runtime_config_freshness,
     check_runtime_config_identity,
 )
-from src.application.service_deploy import GROUP_QUERY_REVIEW, has_group_query_deployment, is_group_query_unit
+from src.application.service_cleanup import find_pending_upgrade_manifests
+from src.application.service_deploy import (
+    GROUP_QUERY_REVIEW,
+    RETIRED_AUTO_UPGRADE_UNITS,
+    has_group_query_deployment,
+    is_group_query_unit,
+    strip_retired_auto_upgrade_from_profile,
+)
 from src.application.service_drift import (
     SERVICE_ACTIVATION_POLICY_ENSURE_ACTIVE,
     SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
@@ -108,12 +119,624 @@ def load_upgrade_status(*, runtime_root: str | Path) -> dict[str, Any] | None:
     return payload if isinstance(payload, dict) else None
 
 
+_RESOLVED_MANIFEST_STATES = frozenset({"prepared", "completed", "restored"})
+_TERMINAL_HEALTHY_UPGRADE_STATUSES = frozenset(
+    {"upgraded", "rolled_back", "already_current", "no_upgrade_available"}
+)
+_INTERMEDIATE_UPGRADE_STATUSES = frozenset(
+    {
+        "runtime_preparing",
+        "runtime_prepared",
+        "switching",
+        "committing",
+        "committed_pending_verify",
+        "pending_upgrade_recovery_required",
+    }
+)
+
+
+def _extract_successful_transition(
+    status: dict[str, Any] | None,
+    *,
+    releases_root: Path | None = None,
+    active_version: str | None = None,
+    active_release_dir: Path | None = None,
+) -> dict[str, Any] | None:
+    """Return the last verified successful (previous_version -> current_version) record, if trustworthy."""
+    if not isinstance(status, dict):
+        return None
+    # R1-12: If service_health is recorded and not explicitly ok=True, never trust as default rollback source.
+    if "service_health" in status and status.get("service_health") is not None:
+        raw_health = status.get("service_health")
+        if not isinstance(raw_health, dict) or raw_health.get("ok") is not True:
+            return None
+    recorded = status.get("last_successful_transition")
+    if isinstance(recorded, dict):
+        raw_prev = str(recorded.get("previous_version") or "")
+        raw_curr = str(recorded.get("current_version") or "")
+        prev_norm = _version_text(raw_prev)
+        curr_norm = _version_text(raw_curr)
+        if raw_prev.strip() and curr_norm and prev_norm != curr_norm:
+            out = {
+                "operation": str(recorded.get("operation") or "upgrade"),
+                "previous_version": raw_prev,
+                "current_version": curr_norm,
+            }
+            for opt_key in ("previous_dir", "current_dir", "confirmed_at"):
+                if recorded.get(opt_key):
+                    out[opt_key] = str(recorded[opt_key])
+            return out
+        return None
+    # Legacy upgrade_status.json written prior to last_successful_transition:
+    # ONLY trust a complete verified completed upgrade/rollback with distinct versions.
+    st = str(status.get("status") or "").strip()
+    if st not in {"upgraded", "rolled_back"}:
+        return None
+    if not (
+        status.get("ok") is True
+        and status.get("confirmed") is True
+        and status.get("changed") is True
+    ):
+        return None
+    if st == "upgraded":
+        if status.get("symlink_switched") is not True:
+            return None
+    else:
+        # R1-12: Explicit symlink_switched=False or non-bool MUST ALWAYS fail closed.
+        if "symlink_switched" in status:
+            if status.get("symlink_switched") is not True:
+                return None
+        else:
+            # Legacy v4.6.127 rolled_back omitted symlink_switched; require full corroboration
+            # (symlink repo, existing target_dir resolving to active_release_dir with matching VERSION,
+            # and valid previous release target).
+            if status.get("repo_root_is_symlink") is False:
+                return None
+            target_dir_raw = str(status.get("target_dir") or "").strip()
+            if not target_dir_raw:
+                return None
+            target_dir_path = Path(target_dir_raw).expanduser()
+            if not target_dir_path.is_dir():
+                return None
+            resolved_target_dir = target_dir_path.resolve()
+            if active_release_dir is None or resolved_target_dir != active_release_dir.resolve():
+                return None
+            observed_ver = _read_version(resolved_target_dir) if (resolved_target_dir / "VERSION").is_file() else ""
+            expected_curr = _version_text(str(status.get("target_version") or ""))
+            if not observed_ver or observed_ver != expected_curr:
+                return None
+            if active_version and _version_text(active_version) != expected_curr:
+                return None
+            prev_ver_candidate = _version_text(str(status.get("current_version") or ""))
+            if releases_root is not None and prev_ver_candidate:
+                prev_dir_candidate = releases_root / prev_ver_candidate
+                if not prev_dir_candidate.is_dir():
+                    return None
+    raw_prev = str(status.get("current_version") or "")
+    raw_curr = str(status.get("target_version") or "")
+    prev_norm = _version_text(raw_prev)
+    curr_norm = _version_text(raw_curr)
+    if raw_prev.strip() and curr_norm and prev_norm != curr_norm:
+        out = {
+            "operation": "rollback" if st == "rolled_back" else "upgrade",
+            "previous_version": raw_prev,
+            "current_version": curr_norm,
+        }
+        if status.get("previous_dir"):
+            out["previous_dir"] = str(status["previous_dir"])
+        if status.get("target_dir"):
+            out["current_dir"] = str(status["target_dir"])
+        if status.get("updated_at"):
+            out["confirmed_at"] = str(status["updated_at"])
+        return out
+    return None
+
+
+def _extract_successful_service_health(status: dict[str, Any] | None) -> dict[str, Any] | None:
+    if not isinstance(status, dict):
+        return None
+    recorded = status.get("last_successful_service_health")
+    if isinstance(recorded, dict) and isinstance(recorded.get("service_health"), dict):
+        ver = _version_text(str(recorded.get("version") or ""))
+        if ver and recorded["service_health"].get("ok") is True:
+            return dict(recorded)
+    st = str(status.get("status") or "").strip()
+    health = status.get("service_health")
+    if (
+        st in {"upgraded", "rolled_back"}
+        and status.get("ok") is True
+        and isinstance(health, dict)
+        and health.get("ok") is True
+        and health.get("status") not in {None, "", "unknown", "skipped"}
+    ):
+        ver = _version_text(str(status.get("target_version") or ""))
+        if ver:
+            return {
+                "version": ver,
+                "updated_at": status.get("updated_at"),
+                "service_health": dict(health),
+            }
+    return None
+
+
 def write_upgrade_status(*, runtime_root: str | Path, payload: dict[str, Any]) -> None:
     path = upgrade_status_path(runtime_root)
     path.parent.mkdir(parents=True, exist_ok=True)
+    to_write = dict(payload)
+    existing = load_upgrade_status(runtime_root=runtime_root)
+    if "last_successful_transition" not in to_write:
+        prior_transition = _extract_successful_transition(existing)
+        if prior_transition is not None:
+            to_write["last_successful_transition"] = prior_transition
+    if "last_successful_service_health" not in to_write:
+        prior_health = _extract_successful_service_health(existing)
+        if prior_health is not None:
+            to_write["last_successful_service_health"] = prior_health
     tmp = path.with_suffix(path.suffix + ".tmp")
-    tmp.write_text(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    tmp.write_text(json.dumps(to_write, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
     tmp.replace(path)
+
+
+def _find_pending_upgrade_manifests(
+    runtime_root: Path,
+    *,
+    active_release_dir: Path | None = None,
+    upgrade_status: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return any unresolved or unreadable upgrade transition manifests under runtime_root/upgrade_staging."""
+    return find_pending_upgrade_manifests(
+        runtime_root,
+        active_release_dir=active_release_dir,
+        upgrade_status=upgrade_status,
+    )
+
+
+def _path_is_within(path: Path, root: Path, *, strict: bool = False) -> bool:
+    try:
+        resolved_path = path.resolve(strict=strict)
+        resolved_root = root.resolve(strict=strict)
+        resolved_path.relative_to(resolved_root)
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _has_symlink_component_between(path: Path, root: Path) -> bool:
+    """Return True if path itself or any component under root up to path is a symlink."""
+    try:
+        resolved_root = root.resolve(strict=True)
+    except OSError:
+        return True
+    current = path
+    seen: set[Path] = set()
+    while True:
+        if current in seen:
+            return True
+        seen.add(current)
+        if current.is_symlink():
+            return True
+        try:
+            if current.resolve() == resolved_root:
+                return False
+        except OSError:
+            return True
+        if current.parent == current:
+            return True
+        current = current.parent
+
+
+def _managed_runtime_config_paths(runtime_root: Path, profile: dict[str, Any] | None = None) -> set[Path]:
+    """Return the canonical set of managed runtime config files owned by OM under runtime_root."""
+    resolved_rt = runtime_root.resolve()
+    allowed: set[Path] = {
+        (resolved_rt / "config.yaml").resolve(),
+        (resolved_rt / "config.us.json").resolve(),
+        (resolved_rt / "config.hk.json").resolve(),
+        (resolved_rt / "config.bot.json").resolve(),
+        (resolved_rt / "resolved" / "config.bot.json").resolve(),
+    }
+    if isinstance(profile, dict):
+        config_paths = profile.get("config_paths")
+        if isinstance(config_paths, dict):
+            for raw in config_paths.values():
+                if isinstance(raw, str) and raw.strip():
+                    candidate = Path(raw).expanduser()
+                    if not candidate.is_symlink() and _path_is_within(candidate, resolved_rt):
+                        allowed.add(candidate.resolve())
+        authoring = profile.get("config_authoring")
+        if isinstance(authoring, dict):
+            raw_yaml = str(authoring.get("config_yaml") or "").strip()
+            if raw_yaml:
+                candidate = Path(raw_yaml).expanduser()
+                if not candidate.is_symlink() and _path_is_within(candidate, resolved_rt):
+                    allowed.add(candidate.resolve())
+        bot_raw = str(profile.get("bot_config_path") or "").strip()
+        if bot_raw:
+            candidate = Path(bot_raw).expanduser()
+            if not candidate.is_symlink() and _path_is_within(candidate, resolved_rt):
+                allowed.add(candidate.resolve())
+    return allowed
+
+
+def _validate_pending_manifest_for_recovery(
+    *,
+    pending_entry: dict[str, Any],
+    runtime_root: Path,
+    repo_dir: Path,
+    expected_previous_version: str,
+    target_dir: Path,
+    profile: dict[str, Any] | None = None,
+) -> tuple[Path, dict[str, Any], list[dict[str, Any]]]:
+    """Strictly validate a pending transition manifest before touching symlink, live configs, or backups."""
+    manifest_path = Path(str(pending_entry.get("manifest_path") or ""))
+    staging_root = manifest_path.parent
+    payload = pending_entry.get("payload")
+    if pending_entry.get("state") == "corrupt" or not isinstance(payload, dict):
+        raise ServiceTransitionError(
+            f"pending upgrade manifest is corrupt or unreadable: {manifest_path}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    if staging_root.is_symlink() or not staging_root.is_dir():
+        raise ServiceTransitionError(
+            f"pending upgrade staging root is invalid or symlinked: {staging_root}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    if payload.get("schema_version") != 1:
+        raise ServiceTransitionError(
+            f"pending upgrade manifest has unsupported schema_version: {payload.get('schema_version')!r}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    operation = str(payload.get("operation") or "").strip()
+    if operation not in {"upgrade", "rollback"}:
+        raise ServiceTransitionError(
+            f"pending upgrade manifest missing valid operation: {operation!r}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    state = str(payload.get("state") or "").strip().lower()
+    if state not in {"switching", "committing", "committed_pending_verify", "restore_failed", "compensation_failed"}:
+        raise ServiceTransitionError(
+            f"pending upgrade manifest has unsupported pending state: {state!r}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    prev_ver = _version_text(str(payload.get("previous_version") or ""))
+    target_ver = _version_text(str(payload.get("target_version") or ""))
+    if not prev_ver or prev_ver != expected_previous_version:
+        raise ServiceTransitionError(
+            f"pending upgrade manifest previous_version mismatch: manifest={prev_ver!r}, requested={expected_previous_version!r}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    if not target_ver or target_ver == prev_ver:
+        raise ServiceTransitionError(
+            f"pending upgrade manifest has missing or contradictory target_version: {target_ver!r}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    resolved_target_dir = target_dir.resolve()
+    resolved_repo_dir = repo_dir.resolve()
+    prev_dir_raw = str(payload.get("previous_dir") or "").strip()
+    if prev_dir_raw:
+        try:
+            if Path(prev_dir_raw).expanduser().resolve() != resolved_target_dir:
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest previous_dir mismatch: {prev_dir_raw}",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+        except OSError as exc:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest previous_dir invalid: {exc}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            ) from exc
+    target_dir_raw = str(payload.get("target_dir") or "").strip()
+    if target_dir_raw:
+        manifest_target_path = Path(target_dir_raw).expanduser()
+        if manifest_target_path.exists():
+            observed_target_ver = _read_version(manifest_target_path.resolve())
+            if observed_target_ver and observed_target_ver != target_ver:
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest target_version {target_ver!r} contradicts target_dir VERSION {observed_target_ver!r}",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+            if resolved_repo_dir not in {resolved_target_dir, manifest_target_path.resolve()}:
+                raise ServiceTransitionError(
+                    f"active release {resolved_repo_dir} matches neither manifest previous_dir nor target_dir",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+    if resolved_repo_dir != resolved_target_dir:
+        active_ver = _read_version(resolved_repo_dir)
+        if active_ver and active_ver != target_ver:
+            raise ServiceTransitionError(
+                f"active release version {active_ver!r} contradicts pending manifest target_version {target_ver!r}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+    committed_raw = payload.get("committed")
+    if not isinstance(committed_raw, list):
+        raise ServiceTransitionError(
+            "pending upgrade manifest field 'committed' must be a list",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    allowed_live_paths = _managed_runtime_config_paths(runtime_root, profile)
+    # R1-01: "artifacts" MUST be present and a non-empty list[dict]; never allow omitting or null!
+    if "artifacts" not in payload or not isinstance(payload.get("artifacts"), list) or not payload.get("artifacts"):
+        raise ServiceTransitionError(
+            "pending upgrade manifest field 'artifacts' must be a non-empty list",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    artifacts_raw = payload["artifacts"]
+    artifact_paths_ordered: list[Path] = []
+    for idx, art in enumerate(artifacts_raw):
+        if not isinstance(art, dict):
+            raise ServiceTransitionError(
+                f"pending upgrade manifest artifacts[{idx}] must be an object",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        art_live_raw = str(art.get("live_path") or "").strip()
+        if not art_live_raw:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest artifacts[{idx}] missing live_path",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        art_live = Path(art_live_raw).expanduser()
+        if art_live.is_symlink() or not _path_is_within(art_live, runtime_root):
+            raise ServiceTransitionError(
+                f"pending upgrade manifest artifacts[{idx}] live_path escapes runtime_root: {art_live_raw}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        resolved_art = art_live.resolve()
+        if resolved_art not in allowed_live_paths:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest artifacts[{idx}] live_path is not a managed runtime config: {art_live_raw}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        artifact_paths_ordered.append(resolved_art)
+    if len(artifact_paths_ordered) != len(set(artifact_paths_ordered)):
+        raise ServiceTransitionError(
+            "pending upgrade manifest contains duplicate artifact live_path entries",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+
+    backups_root = staging_root / "backups"
+    if backups_root.is_symlink():
+        raise ServiceTransitionError(
+            f"pending upgrade manifest backups directory must not be a symlink: {backups_root}",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    validated_committed: list[dict[str, Any]] = []
+    committed_resolved_paths: list[Path] = []
+    for idx, item in enumerate(committed_raw):
+        if not isinstance(item, dict):
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] must be an object",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        if "existed_before" not in item or type(item.get("existed_before")) is not bool:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] missing boolean existed_before",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        kind = str(item.get("kind") or "").strip()
+        if kind and kind not in {"runtime_config", "bot_config", "config_yaml"}:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] unsupported artifact kind: {kind!r}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        live_raw = str(item.get("live_path") or "").strip()
+        if not live_raw:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] missing live_path",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        live_path = Path(live_raw).expanduser()
+        if live_path.is_symlink() or not _path_is_within(live_path, runtime_root):
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] live_path escapes runtime_root: {live_raw}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        resolved_live = live_path.resolve()
+        if resolved_live not in allowed_live_paths:
+            raise ServiceTransitionError(
+                f"pending upgrade manifest committed[{idx}] live_path is not a managed runtime config: {live_raw}",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+        committed_resolved_paths.append(resolved_live)
+        raw_backup = item.get("backup_path")
+        raw_sha = item.get("backup_sha256")
+        if item["existed_before"] is False:
+            # Contradictory backup metadata on existed_before=False MUST fail closed (never unlink live!).
+            if (raw_backup is not None and str(raw_backup).strip() != "") or (
+                raw_sha is not None and str(raw_sha).strip() != ""
+            ):
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest committed[{idx}] has existed_before=False with non-empty backup metadata",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+        else:
+            backup_raw = str(raw_backup or "").strip()
+            if not backup_raw:
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest committed[{idx}] missing backup_path for existing file",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+            if not backups_root.is_dir() or backups_root.is_symlink() or not _path_is_within(backups_root, staging_root, strict=True):
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest backups directory is missing or escapes staging_root: {backups_root}",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+            backup_path = Path(backup_raw).expanduser()
+            if (
+                backup_path.is_symlink()
+                or not backup_path.is_file()
+                or _has_symlink_component_between(backup_path, staging_root)
+                or not _path_is_within(backup_path, backups_root, strict=True)
+                or not _path_is_within(backup_path, staging_root, strict=True)
+            ):
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest committed[{idx}] backup missing or escapes staging backups: {backup_raw}",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+            expected_sha = str(raw_sha or "").strip().lower()
+            if len(expected_sha) != 64 or any(c not in "0123456789abcdef" for c in expected_sha):
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest committed[{idx}] missing valid backup_sha256",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+            actual_sha = hashlib.sha256(backup_path.read_bytes()).hexdigest()
+            if actual_sha != expected_sha:
+                raise ServiceTransitionError(
+                    f"pending upgrade manifest committed[{idx}] backup_sha256 mismatch: {backup_path}",
+                    status="pending_manifest_invalid",
+                    remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+                )
+        validated_committed.append(item)
+
+    if len(committed_resolved_paths) != len(set(committed_resolved_paths)):
+        raise ServiceTransitionError(
+            "pending upgrade manifest contains duplicate committed live_path entries",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    if state == "committed_pending_verify" and not validated_committed:
+        raise ServiceTransitionError(
+            "pending upgrade manifest committed_pending_verify requires non-empty committed entries",
+            status="pending_manifest_invalid",
+            remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+        )
+    artifact_set = set(artifact_paths_ordered)
+    committed_set = set(committed_resolved_paths)
+    if state == "committed_pending_verify":
+        if committed_set != artifact_set:
+            raise ServiceTransitionError(
+                "pending upgrade manifest committed list does not match artifacts for committed_pending_verify",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+    else:
+        if not committed_set.issubset(artifact_set):
+            raise ServiceTransitionError(
+                "pending upgrade manifest committed list contains path(s) absent from artifacts",
+                status="pending_manifest_invalid",
+                remediation=[f"inspect_upgrade_manifest: {manifest_path}"],
+            )
+    return manifest_path, payload, validated_committed
+
+
+def _write_transition_manifest(manifest_path: Path, payload: dict[str, Any]) -> None:
+    _write_json_atomic_file(manifest_path, payload, mode=0o600)
+    try:
+        dir_fd = os.open(str(manifest_path.parent), os.O_RDONLY)
+        try:
+            os.fsync(dir_fd)
+        finally:
+            os.close(dir_fd)
+    except OSError:
+        pass
+
+
+def _ensure_transition_manifest(
+    *,
+    prepared: dict[str, Any],
+    operation: str,
+    repo_link: Path,
+    previous_dir: Path,
+    previous_version: str,
+    target_dir: Path,
+    target_version: str,
+    runtime_root: Path,
+    releases_root: Path,
+    state: str,
+    now_fn: Callable[[], datetime] | None = None,
+) -> Path:
+    manifest_raw = str(prepared.get("manifest_path") or "").strip()
+    if manifest_raw:
+        manifest_path = Path(manifest_raw)
+        staging_root = manifest_path.parent
+    else:
+        staging_root = runtime_root / "upgrade_staging" / f"{previous_dir.name}-to-{target_dir.name}"
+        staging_root.mkdir(parents=True, exist_ok=True)
+        os.chmod(staging_root, 0o700)
+        manifest_path = staging_root / "manifest.json"
+        prepared["staging_root"] = str(staging_root)
+        prepared["manifest_path"] = str(manifest_path)
+    existing: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            parsed = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(parsed, dict):
+                existing = parsed
+        except Exception:
+            existing = {}
+    manifest_payload = {
+        **existing,
+        "schema_version": 1,
+        "operation": operation,
+        "state": state,
+        "repo_link": str(repo_link),
+        "previous_dir": str(previous_dir),
+        "previous_version": previous_version,
+        "target_dir": str(target_dir),
+        "target_version": target_version,
+        "runtime_root": str(runtime_root),
+        "releases_root": str(releases_root),
+        "staging_root": str(staging_root),
+        "backup_root": str(staging_root / "backups"),
+        "artifacts": existing.get("artifacts") if "artifacts" in existing else (prepared.get("artifacts") or []),
+        "committed": existing.get("committed") if isinstance(existing.get("committed"), list) else [],
+        "updated_at": utc_now_iso(now_fn),
+    }
+    _write_transition_manifest(manifest_path, manifest_payload)
+    return manifest_path
+
+
+def _update_manifest_state(
+    manifest_path: str | Path | None,
+    *,
+    state: str,
+    restore_errors: list[str] | None = None,
+    now_fn: Callable[[], datetime] | None = None,
+) -> None:
+    if not manifest_path:
+        return
+    path = Path(manifest_path)
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(payload, dict):
+            payload = {"schema_version": 1}
+    except Exception:
+        payload = {"schema_version": 1}
+    payload["state"] = state
+    payload["updated_at"] = utc_now_iso(now_fn)
+    if restore_errors is not None:
+        payload["restore_errors"] = list(restore_errors)
+    _write_transition_manifest(path, payload)
 
 
 def _read_upgrade_preview_json(path: Path) -> tuple[dict[str, Any] | None, tuple | None]:
@@ -169,7 +792,7 @@ def _publish_early_upgrade_preview_status(
     lock_path = runtime_root / "locks" / "upgrade.lock"
     with ExitStack() as publication_stack:
         try:
-            publication_stack.enter_context(_UpgradeLock(lock_path))
+            publication_stack.enter_context(_UpgradeLock(lock_path, write_owner=False))
         except RuntimeError as exc:
             if str(exc) == f"upgrade lock already exists: {lock_path}":
                 return
@@ -206,17 +829,19 @@ def _publish_early_upgrade_preview_status(
 
 
 class _UpgradeLock:
-    def __init__(self, path: Path) -> None:
+    def __init__(self, path: Path, *, write_owner: bool = True) -> None:
         self.path = path
+        self.write_owner = bool(write_owner)
         self.fd: int | None = None
         self._guard: ExitStack | None = None
 
     def __enter__(self) -> "_UpgradeLock":
         # Keep the advisory inode stable while preserving the transient PID file.
+        guard_path = self.path.with_name(self.path.name + ".guard")
         with ExitStack() as guard:
             try:
                 guard.enter_context(single_instance_lock(
-                    self.path.with_name(self.path.name + ".guard"),
+                    guard_path,
                     busy_message=f"upgrade lock already exists: {self.path}",
                 ))
             except AgentToolError as exc:
@@ -231,6 +856,13 @@ class _UpgradeLock:
                     if written <= 0:
                         raise OSError(f"failed to write upgrade lock PID: {self.path}")
                     remaining = remaining[written:]
+                if self.write_owner:
+                    guard.enter_context(
+                        register_held_transition_guard(
+                            guard_path,
+                            runtime_root=self.path.parent.parent,
+                        )
+                    )
                 self._guard = guard.pop_all()
             except BaseException:
                 self._release_pid()
@@ -411,9 +1043,18 @@ class ServiceRestartError(RuntimeError):
 
 
 class RuntimeConfigPrepareError(RuntimeError):
-    def __init__(self, message: str, *, remediation: list[str]) -> None:
+    def __init__(
+        self,
+        message: str,
+        *,
+        remediation: list[str],
+        config_commit: dict[str, Any] | None = None,
+        config_restore: dict[str, Any] | None = None,
+    ) -> None:
         super().__init__(message)
         self.remediation = remediation
+        self.config_commit = config_commit
+        self.config_restore = config_restore
 
 
 class RuntimePrepareError(RuntimeError):
@@ -868,16 +1509,6 @@ def _major_upgrade_blocked(*, current_version: str, target_version: str, allow_m
     return target.major != current.major
 
 
-def _restart_services_from_profile(
-    *,
-    runtime_root: Path,
-    run_cmd: Callable[..., Any],
-    operations: list[dict[str, Any]],
-) -> list[str]:
-    profile = _load_service_profile(runtime_root)
-    return _restart_services_from_loaded_profile(profile=profile, run_cmd=run_cmd, operations=operations)
-
-
 def _restart_services_from_loaded_profile(
     *,
     profile: dict[str, Any],
@@ -1257,8 +1888,10 @@ def _service_health_remediation(
 
 
 def _service_reconcile_failed(service_reconcile: dict[str, Any]) -> bool:
-    if not service_reconcile:
-        return False
+    if not isinstance(service_reconcile, dict) or not service_reconcile:
+        return True
+    if service_reconcile.get("checked") is not True or service_reconcile.get("supported") is not True:
+        return True
     if service_reconcile.get("apply_errors"):
         return True
     summary_raw = service_reconcile.get("summary")
@@ -1276,20 +1909,283 @@ def _service_reconcile_remediation(service_reconcile: dict[str, Any]) -> list[st
 
 
 def _parse_drift_response(stdout: str) -> dict[str, Any] | None:
-    """Unwrap only a successful drift response from the child CLI."""
+    """Unwrap only a complete, checked, supported drift response from the child CLI."""
     try:
         payload = json.loads(stdout)
     except (TypeError, ValueError):
         return None
     if not isinstance(payload, dict):
         return None
+    data = payload.get("data")
     if (
         payload.get("tool_name") == "service.drift"
         and payload.get("ok") is True
-        and isinstance(payload.get("data"), dict)
+        and isinstance(data, dict)
+        and data
+        and data.get("checked") is True
+        and data.get("supported") is True
+        and isinstance(data.get("summary"), dict)
+        and isinstance(data["summary"].get("ok"), bool)
     ):
-        return payload["data"]
+        return data
     return None
+
+
+_UNSUPPORTED_PRESERVED_FILE_OPT_RE = re.compile(
+    r"(?:unrecognized arguments|unknown option|no such option|invalid option|unrecognized option)\s*:?\s*[^\n]*--preserved-activation-file\b",
+    re.IGNORECASE,
+)
+
+
+def _explicit_paused_units_from_profile(profile: dict[str, Any] | None) -> list[str]:
+    if not isinstance(profile, dict):
+        return []
+    raw = profile.get("paused_units")
+    if not isinstance(raw, list):
+        return []
+    return sorted(
+        {
+            str(item).strip()
+            for item in raw
+            if isinstance(item, str)
+            and item.strip()
+            and item.strip().endswith(".timer")
+            and item.strip() not in RETIRED_AUTO_UPGRADE_UNITS
+        }
+    )
+
+
+def _target_supports_explicit_paused_units(target_dir: Path) -> bool:
+    """Return True only when target_dir's service_drift.py AST proves explicit paused_units support (fail-closed)."""
+    drift_source = target_dir / "src" / "application" / "service_drift.py"
+    if not drift_source.is_file() or drift_source.is_symlink():
+        return False
+    try:
+        tree = ast.parse(drift_source.read_text(encoding="utf-8"), filename=str(drift_source))
+    except (OSError, UnicodeError, SyntaxError):
+        return False
+    has_capability_flag = False
+    has_paused_lookup = False
+    for node in tree.body:
+        if isinstance(node, ast.Assign):
+            for target in node.targets:
+                if (
+                    isinstance(target, ast.Name)
+                    and target.id == "EXPLICIT_PAUSED_UNITS_SUPPORT"
+                    and isinstance(node.value, ast.Constant)
+                    and node.value.value is True
+                ):
+                    has_capability_flag = True
+        elif isinstance(node, ast.AnnAssign):
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id == "EXPLICIT_PAUSED_UNITS_SUPPORT"
+                and isinstance(node.value, ast.Constant)
+                and node.value.value is True
+            ):
+                has_capability_flag = True
+        elif isinstance(node, ast.FunctionDef) and node.name == "_activation_preservation_status":
+            for child in ast.walk(node):
+                if (
+                    isinstance(child, ast.Call)
+                    and isinstance(child.func, ast.Attribute)
+                    and child.func.attr == "get"
+                    and child.args
+                    and isinstance(child.args[0], ast.Constant)
+                    and child.args[0].value == "paused_units"
+                ):
+                    has_paused_lookup = True
+                    break
+    return has_capability_flag and has_paused_lookup
+
+
+def _retire_auto_upgrade_before_rollback(
+    *,
+    repo_link: Path,
+    runtime_root: Path,
+    raw_profile: dict[str, Any],
+    activation_policy: str,
+    preserved_activation_states: dict[str, dict[str, str]],
+    run_cmd: Callable[..., Any],
+    operations: list[dict[str, Any]],
+) -> None:
+    """Retire legacy auto-upgrade units and clean service.profile.json BEFORE handing off to an older rollback target (R1-09)."""
+    if not raw_profile:
+        return
+    provider = str(raw_profile.get("service_provider") or "").strip().lower()
+    raw_services = raw_profile.get("services") if isinstance(raw_profile.get("services"), list) else []
+    has_profile_markers = ("auto_upgrade" in raw_profile) or any(
+        str(item.get("name") if isinstance(item, dict) else item or "").strip()
+        in (RETIRED_AUTO_UPGRADE_UNITS | {"com.options-monitor.upgrade"})
+        for item in raw_services
+    )
+    if provider == "systemd":
+        from src.application.service_drift import _retired_unit_still_loaded_in_manager
+
+        unit_root = Path(os.environ.get("OM_SYSTEMD_UNIT_ROOT") or "/etc/systemd/system").expanduser()
+        unit_files_present = [
+            unit for unit in sorted(RETIRED_AUTO_UPGRADE_UNITS)
+            if (unit_root / unit).exists() or (unit_root / unit).is_symlink()
+        ]
+        should_probe_manager = run_cmd is not subprocess.run or (
+            platform.system() == "Linux" and unit_root == Path("/etc/systemd/system")
+        )
+        still_loaded: list[str] = []
+        # R1-09(c): Unconditionally probe systemd manager whenever manager probing is enabled,
+        # even when profile has no auto_upgrade markers and unit files are absent on disk.
+        if should_probe_manager:
+            probe_ctx = {
+                "profile": raw_profile,
+                "systemd_unit_root": unit_root,
+                "systemd_properties": {},
+                "run_cmd": run_cmd,
+                "run_cmd_injected": run_cmd is not subprocess.run,
+            }
+            for unit in sorted(RETIRED_AUTO_UPGRADE_UNITS):
+                if _retired_unit_still_loaded_in_manager(probe_ctx, unit, run_cmd=run_cmd):
+                    still_loaded.append(unit)
+        if unit_files_present or still_loaded:
+            drift_out = service_drift(
+                repo_root=repo_link,
+                runtime_root=runtime_root,
+                systemd_unit_root=unit_root,
+                activation_policy=activation_policy,
+                preserved_activation_states=preserved_activation_states,
+                confirm=True,
+                run_cmd=run_cmd,
+            )
+            operations.append(
+                {
+                    "operation": "retire_auto_upgrade_before_rollback",
+                    "provider": "systemd",
+                    "ok": bool((drift_out.get("summary") or {}).get("ok")),
+                    "retired_units": list((drift_out.get("applied") or {}).get("retired_units") or []),
+                }
+            )
+            still_present = [
+                unit for unit in sorted(RETIRED_AUTO_UPGRADE_UNITS)
+                if (unit_root / unit).exists() or (unit_root / unit).is_symlink()
+            ]
+            still_loaded_after = list(drift_out.get("retired_still_loaded_units") or [])
+            apply_errors = list(drift_out.get("apply_errors") or [])
+            if still_present or still_loaded_after or apply_errors:
+                raise ServiceTransitionError(
+                    "failed to retire legacy auto-upgrade units before rollback reconciliation",
+                    status="rollback_retirement_failed",
+                    remediation=[
+                        *(f"retire_error: {err}" for err in apply_errors),
+                        *(f"still_present: {unit}" for unit in still_present),
+                        *(f"still_loaded: {unit}" for unit in still_loaded_after),
+                    ],
+                )
+    elif provider == "launchd":
+        from src.application.service_lifecycle import _identity as _sl_identity
+        from src.application.service_lifecycle import launchd_upgrade_state
+
+        legacy_label = "com.options-monitor.upgrade"
+        orphan_plist_exists = False
+        try:
+            deploy_home_raw = str(raw_profile.get("deploy_home") or "").strip()
+            if deploy_home_raw:
+                candidate_root = Path(deploy_home_raw) / "Library" / "LaunchAgents"
+            else:
+                user_info = _sl_identity("launchd", raw_profile.get("deploy_user"), os.geteuid())
+                candidate_root = Path(user_info.pw_dir) / "Library" / "LaunchAgents"
+            candidate_plist = candidate_root / f"{legacy_label}.plist"
+            orphan_plist_exists = candidate_plist.exists() or candidate_plist.is_symlink()
+        except Exception:
+            orphan_plist_exists = False
+        has_orphan_state = legacy_label in preserved_activation_states
+        # R1-09(b): Inspect & retire regardless of profile markers whenever an owned orphan plist exists.
+        if has_profile_markers or orphan_plist_exists or has_orphan_state:
+            state = launchd_upgrade_state(
+                profile=raw_profile,
+                repo_root=repo_link,
+                runtime_root=runtime_root,
+                run_cmd=run_cmd,
+            )
+            uid = state["user"].pw_uid
+            retired_plist_path: Path | None = None
+            for retired_unit in state.get("retired") or []:
+                if retired_unit.get("name") != legacy_label:
+                    continue
+                unit_state = (state.get("states") or {}).get(legacy_label) or {}
+                if unit_state.get("state") != "absent":
+                    bootout_res = _run_command(
+                        ["launchctl", "bootout", f"gui/{uid}/{legacy_label}"],
+                        cwd=None,
+                        run_cmd=run_cmd,
+                        timeout=60,
+                    )
+                    operations.append(bootout_res)
+                    if not bootout_res.get("ok"):
+                        raise ServiceTransitionError(
+                            f"failed to bootout retired {legacy_label} before rollback",
+                            status="rollback_retirement_failed",
+                            remediation=[f"launchctl bootout gui/{uid}/{legacy_label}"],
+                        )
+                plist_path = Path(str(retired_unit["path"]))
+                retired_plist_path = plist_path
+                if plist_path.exists() or plist_path.is_symlink():
+                    plist_path.unlink()
+                    operations.append(
+                        {"operation": "unlink_retired_launchd_plist", "path": str(plist_path), "ok": True}
+                    )
+            # Verify via launchctl print that com.options-monitor.upgrade is truly absent in launchd manager
+            # BEFORE stripping markers from service.profile.json.
+            verify_print = _run_command(
+                ["launchctl", "print", f"gui/{uid}/{legacy_label}"],
+                cwd=None,
+                run_cmd=run_cmd,
+                timeout=30,
+            )
+            verify_stderr = str(verify_print.get("stderr") or "").lower()
+            is_absent = (
+                verify_print.get("returncode") in {3, 113}
+                or "could not find service" in verify_stderr
+                or "no such process" in verify_stderr
+                or "not found" in verify_stderr
+            )
+            if not is_absent:
+                raise ServiceTransitionError(
+                    f"retired {legacy_label} still loaded in launchd after bootout",
+                    status="rollback_retirement_failed",
+                )
+            if retired_plist_path is not None and (retired_plist_path.exists() or retired_plist_path.is_symlink()):
+                raise ServiceTransitionError(
+                    f"retired {legacy_label} plist still exists after removal: {retired_plist_path}",
+                    status="rollback_retirement_failed",
+                )
+            # R1-09(a): Strip retired upgrade fields from disk service.profile.json BEFORE post-retire
+            # launchd_upgrade_state verification so persisted profile does not trigger SERVICE_DEFINITION_MISSING.
+            cleaned_profile = strip_retired_auto_upgrade_from_profile(raw_profile)
+            profile_file = runtime_root / "service.profile.json"
+            if has_profile_markers and profile_file.is_file() and cleaned_profile != raw_profile:
+                _write_json_atomic_file(profile_file, cleaned_profile, mode=0o600)
+                operations.append(
+                    {"operation": "clean_retired_auto_upgrade_profile_before_rollback", "path": str(profile_file), "ok": True}
+                )
+            post_state = launchd_upgrade_state(
+                profile=cleaned_profile,
+                repo_root=repo_link,
+                runtime_root=runtime_root,
+                run_cmd=run_cmd,
+            )
+            if any(u.get("name") == legacy_label for u in (post_state.get("retired") or [])):
+                raise ServiceTransitionError(
+                    f"retired {legacy_label} still present after pre-rollback retirement",
+                    status="rollback_retirement_failed",
+                )
+            return
+    if has_profile_markers:
+        profile_file = runtime_root / "service.profile.json"
+        if profile_file.is_file():
+            cleaned = strip_retired_auto_upgrade_from_profile(raw_profile)
+            if cleaned != raw_profile:
+                _write_json_atomic_file(profile_file, cleaned, mode=0o600)
+                operations.append(
+                    {"operation": "clean_retired_auto_upgrade_profile_before_rollback", "path": str(profile_file), "ok": True}
+                )
 
 
 def _reconcile_services_from_current_release(
@@ -1298,25 +2194,25 @@ def _reconcile_services_from_current_release(
     target_dir: Path,
     runtime: Path,
     activation_policy: str,
+    preserved_activation_states: dict[str, Any] | None = None,
+    allow_legacy_preserve_fallback: bool = False,
     run_cmd: Callable[..., Any] = subprocess.run,
 ) -> dict[str, Any]:
     """Reconcile the service bundle using the code of the release now current.
 
-    The upgrade runs as the *previous* release's `om`, so reconciling in process
-    renders the previous release's bundle: units the new release declares read as
-    "not expected" and are never installed. On the 3.7.0 -> 3.7.1 upgrade
-    (2026-09-24) the in-process reconcile reported 26 expected units and wrote
-    nothing, while 3.7.1's renderer expects 29 — the trade-intake heartbeat timer
-    and its failure alert stayed missing until `om service drift --confirm` was
-    run from the new release by hand. Handing this step to `<target_dir>/om` keeps
-    the desired state in step with whatever `current` now points at.
-
-    Forward upgrade, explicit rollback and failure compensation must use the
-    release now current. A standalone controller need not be that release.
+    Freezes and passes the pre-switch preserved activation snapshot directly so
+    the child never resamples host systemd to infer prior operator pause intent.
     """
-    if has_group_query_deployment(_load_service_profile(runtime)):
+    loaded_profile = _load_service_profile(runtime)
+    if has_group_query_deployment(loaded_profile):
         raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
-    command = [
+    provider = str(loaded_profile.get("service_provider") or "").strip().lower()
+    normalized_policy = normalize_service_activation_policy(activation_policy)
+    frozen_snapshot = dict(preserved_activation_states or {})
+    explicit_paused = _explicit_paused_units_from_profile(loaded_profile)
+    lock_env = transition_lock_child_env(runtime)
+    child_env = {**os.environ, **lock_env} if lock_env else None
+    base_command = [
         str(target_dir / "om"),
         "service",
         "drift",
@@ -1328,18 +2224,161 @@ def _reconcile_services_from_current_release(
         str(runtime / "service.profile.json"),
         "--confirm",
     ]
-    # Normalise before comparing: any unnormalised spelling would fall through to
-    # ensure-active in the child and re-enable a timer an operator paused on
-    # purpose, which is the state the preserve policy exists to carry across.
-    if normalize_service_activation_policy(activation_policy) == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING:
-        command.append("--preserve-activation-state")
-    # `om` prints the whole response, and the drift details list every expected and
-    # installed unit, so read stdout whole rather than through the usual tail.
-    result = _run_command(command, cwd=repo_link, run_cmd=run_cmd, timeout=300, stdout_limit=None)
+    with ExitStack() as stack:
+        command = list(base_command)
+        if normalized_policy == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING and provider != "launchd":
+            command.append("--preserve-activation-state")
+            tmp_dir = Path(stack.enter_context(tempfile.TemporaryDirectory(prefix="om-preserved-activation-")))
+            os.chmod(tmp_dir, 0o700)
+            snapshot_file = tmp_dir / "preserved_activation_states.json"
+            _write_json_atomic_file(snapshot_file, frozen_snapshot, mode=0o600)
+            command.extend(["--preserved-activation-file", str(snapshot_file)])
+        elif normalized_policy == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING and provider == "launchd":
+            command.append("--preserve-activation-state")
+        result = _run_command(
+            command, cwd=repo_link, run_cmd=run_cmd, env=child_env, timeout=300, stdout_limit=None
+        )
+        stderr_text = str(result.get("stderr") or "")
+        stdout_text = str(result.get("stdout") or "").strip()
+        # R1-08: Only fall back when argparse itself rejected the unknown option (rc=2, no JSON error envelope,
+        # strict anchored option-error regex) — never when snapshot validation failed!
+        has_json_error = False
+        if stdout_text.startswith("{"):
+            try:
+                parsed_err = json.loads(stdout_text)
+                if isinstance(parsed_err, dict) and parsed_err.get("ok") is False:
+                    has_json_error = True
+            except ValueError:
+                pass
+        unsupported_file_opt = (
+            result.get("returncode") == 2
+            and not has_json_error
+            and bool(_UNSUPPORTED_PRESERVED_FILE_OPT_RE.search(stderr_text))
+        )
+        if (
+            allow_legacy_preserve_fallback
+            and normalized_policy == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING
+            and provider != "launchd"
+            and result.get("ok") is not True
+            and unsupported_file_opt
+        ):
+            fallback_command = [*base_command, "--preserve-activation-state"]
+            result = _run_command(
+                fallback_command, cwd=repo_link, run_cmd=run_cmd, env=child_env, timeout=300, stdout_limit=None
+            )
+            command = fallback_command
     stdout = str(result.get("stdout") or "")
     if result.get("ok") is True and result.get("returncode") == 0:
         reconcile = _parse_drift_response(stdout)
         if reconcile is not None:
+            reported_provider = str(reconcile.get("provider") or "").strip().lower()
+            # R1-08(b): Never allow child reconcile to spoof a different provider (e.g. launchd) to bypass systemd checks.
+            if provider and reported_provider and reported_provider != provider:
+                raise ServiceTransitionError(
+                    f"service drift reconciliation provider mismatch: expected={provider}, reported={reported_provider}",
+                    status="upgraded_service_reconcile_failed",
+                    remediation=[f"inspect service drift output for {repo_link}"],
+                )
+            reconcile_provider = provider or reported_provider
+            requires_preserve_evidence = (
+                normalized_policy == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING
+                or bool(explicit_paused)
+            )
+            if requires_preserve_evidence and reconcile_provider != "launchd":
+                raw_preserved = reconcile.get("preserved_activation_units")
+                raw_states = reconcile.get("preserved_activation_states")
+                has_units = isinstance(raw_preserved, list) and all(isinstance(u, str) for u in raw_preserved)
+                has_states = isinstance(raw_states, dict) and all(isinstance(k, str) for k in raw_states)
+                if raw_preserved is not None and not has_units:
+                    raise ServiceTransitionError(
+                        "service drift reconciliation returned invalid preserved_activation_units evidence",
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[f"inspect service drift output for {repo_link}"],
+                    )
+                if raw_states is not None and not has_states:
+                    raise ServiceTransitionError(
+                        "service drift reconciliation returned invalid preserved_activation_states evidence",
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[f"inspect service drift output for {repo_link}"],
+                    )
+                if has_units and has_states and set(raw_preserved) != set(raw_states):
+                    raise ServiceTransitionError(
+                        "service drift reconciliation returned inconsistent preserved activation evidence",
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[f"inspect service drift output for {repo_link}"],
+                    )
+                # R1-08: Never accept a child drift payload that omits ALL preserve-activation evidence.
+                if not has_units and not has_states:
+                    raise ServiceTransitionError(
+                        "service drift reconciliation omitted preserved activation evidence",
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[f"inspect service drift output for {repo_link}"],
+                    )
+                reported_set = set(raw_preserved) if has_units else set(raw_states)
+                allowed_set = set(frozen_snapshot) if normalized_policy == SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING else set(explicit_paused)
+                unexpected = sorted(reported_set - allowed_set)
+                if unexpected:
+                    raise ServiceTransitionError(
+                        "service drift reconciliation preserved timer(s) absent from pre-switch snapshot: "
+                        + ", ".join(unexpected),
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[
+                            "re-check timer states; newly added, failed, or mid-upgrade stopped timers cannot be exempted"
+                        ],
+                    )
+                missing_preserved = sorted(allowed_set - reported_set)
+                if missing_preserved:
+                    raise ServiceTransitionError(
+                        "service drift reconciliation dropped expected preserved timer(s): "
+                        + ", ".join(missing_preserved),
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[
+                            "verify paused_units were not inadvertently enabled or dropped during service reconciliation"
+                        ],
+                    )
+                # R1-08(c): When preserved timers exist, MANDATE live post-reconcile activation_states &
+                # active_states dicts (never rely on echoed preserved_activation_states alone!).
+                obs_activation = reconcile.get("activation_states") if isinstance(reconcile.get("activation_states"), dict) else None
+                obs_active = reconcile.get("active_states") if isinstance(reconcile.get("active_states"), dict) else None
+                if reported_set and (obs_activation is None or obs_active is None):
+                    raise ServiceTransitionError(
+                        "service drift reconciliation omitted actual after-state evidence (activation_states/active_states)",
+                        status="upgraded_service_reconcile_failed",
+                        remediation=[f"inspect service drift output for {repo_link}"],
+                    )
+                if obs_activation is not None and obs_active is not None:
+                    for unit in sorted(reported_set):
+                        act_file = str(obs_activation.get(unit) or "").strip().lower()
+                        act_live = str(obs_active.get(unit) or "").strip().lower()
+                        if act_file not in {"disabled", "masked"} or act_live != "inactive":
+                            raise ServiceTransitionError(
+                                f"service drift reconciliation observed non-paused after state for {unit}: {act_file}/{act_live}",
+                                status="upgraded_service_reconcile_failed",
+                            )
+                if has_states:
+                    for unit in sorted(reported_set):
+                        st_row = raw_states.get(unit)
+                        if not isinstance(st_row, dict):
+                            raise ServiceTransitionError(
+                                f"service drift reconciliation returned malformed preserved state for {unit}",
+                                status="upgraded_service_reconcile_failed",
+                            )
+                        act_file = str(st_row.get("activation_state") or "").strip().lower()
+                        act_live = str(st_row.get("active_state") or "").strip().lower()
+                        if act_file not in {"disabled", "masked"} or act_live != "inactive":
+                            raise ServiceTransitionError(
+                                f"service drift reconciliation reported non-paused state for {unit}: {act_file}/{act_live}",
+                                status="upgraded_service_reconcile_failed",
+                            )
+                        if obs_activation is not None and obs_active is not None:
+                            obs_f = str(obs_activation.get(unit) or "").strip().lower()
+                            obs_a = str(obs_active.get(unit) or "").strip().lower()
+                            if (act_file, act_live) != (obs_f, obs_a):
+                                raise ServiceTransitionError(
+                                    f"service drift reconciliation preserved_activation_states contradicts observed after-state for {unit}: "
+                                    f"{act_file}/{act_live} vs {obs_f}/{obs_a}",
+                                    status="upgraded_service_reconcile_failed",
+                                )
             return reconcile
     try:
         payload = json.loads(stdout)
@@ -1380,7 +2419,24 @@ def capture_preserved_timer_activation_states(
                                             runtime_root=runtime_root, run_cmd=run_cmd)
         except (AgentToolError, OSError, ValueError) as exc:
             raise ServiceTransitionError(str(exc), status="service_activation_snapshot_failed", remediation=["inspect launchd identity, definitions and manager state before retrying"]) from exc
-        return {name: {"state": row["state"], "enabled": row["enabled"]} for name, row in observed["states"].items()}
+        return {
+            name: {"state": row["state"], "enabled": row["enabled"]}
+            for name, row in observed["states"].items()
+            if name not in RETIRED_AUTO_UPGRADE_UNITS
+        }
+    raw_paused = profile.get("paused_units")
+    explicit_paused = (
+        {
+            str(item).strip()
+            for item in raw_paused
+            if isinstance(item, str)
+            and item.strip()
+            and item.strip().endswith(".timer")
+            and item.strip() not in RETIRED_AUTO_UPGRADE_UNITS
+        }
+        if isinstance(raw_paused, list)
+        else set()
+    )
     observed = service_drift(
         repo_root=repo_root,
         runtime_root=runtime_root,
@@ -1417,19 +2473,14 @@ def capture_preserved_timer_activation_states(
         if isinstance(installed_units_raw, list)
         else set()
     )
-    timer_names = {
+    managed_timer_names = {
         str(name)
-        for name in set(activation_states) | set(active_states)
-        if str(name).endswith(".timer")
+        for name in (set(activation_states) | set(active_states) | (expected_services & installed_units))
+        if str(name).endswith(".timer") and str(name) not in RETIRED_AUTO_UPGRADE_UNITS
     }
-    timer_names.update(
-        name
-        for name in expected_services & installed_units
-        if name.endswith(".timer")
-    )
     snapshot: dict[str, dict[str, str]] = {}
     unknown_timer_states: list[str] = []
-    for name in sorted(timer_names):
+    for name in sorted(managed_timer_names):
         activation_state = str(activation_states.get(name) or "").strip().lower()
         active_state = str(active_states.get(name) or "").strip().lower()
         if (
@@ -1438,17 +2489,18 @@ def capture_preserved_timer_activation_states(
         ):
             unknown_timer_states.append(name)
             continue
-        paused_by_activation = activation_state in {"disabled", "masked"}
-        paused_by_activity = active_state == "inactive"
-        if not paused_by_activation and not paused_by_activity:
+        # Single source of truth: only timers explicitly listed in service.profile.json
+        # paused_units may receive paused-timer exemptions; never infer exemptions from
+        # observed host stopped states, and never exempt failed/deactivating/maintenance timers.
+        if name not in explicit_paused:
+            continue
+        if active_state in {"failed", "deactivating", "maintenance"}:
+            continue
+        if activation_state not in {"disabled", "masked"} or active_state != "inactive":
             continue
         snapshot[str(name)] = {
-            key: value
-            for key, value in (
-                ("activation_state", activation_state),
-                ("active_state", active_state),
-            )
-            if value not in {"", "unknown"}
+            "activation_state": activation_state,
+            "active_state": active_state,
         }
     if unknown_timer_states:
         raise ServiceTransitionError(
@@ -1526,6 +2578,7 @@ def _rebuild_and_validate_runtime_configs(
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
     phase: str,
+    env: dict[str, str] | None = None,
 ) -> list[dict[str, str]]:
     rebuilt: list[dict[str, str]] = []
     for item in targets:
@@ -1565,6 +2618,7 @@ def _rebuild_and_validate_runtime_configs(
                 cwd=cwd,
                 run_cmd=run_cmd,
                 operations=operations,
+                env=env,
                 timeout=120,
             )
             _run_required(
@@ -1572,6 +2626,7 @@ def _rebuild_and_validate_runtime_configs(
                 cwd=cwd,
                 run_cmd=run_cmd,
                 operations=operations,
+                env=env,
                 timeout=120,
             )
         except RuntimeError as exc:
@@ -1594,6 +2649,7 @@ def _rebuild_bot_config(
     run_cmd: Callable[..., Any],
     operations: list[dict[str, Any]],
     phase: str,
+    env: dict[str, str] | None = None,
 ) -> dict[str, str] | None:
     if target is None:
         return None
@@ -1620,6 +2676,7 @@ def _rebuild_bot_config(
             cwd=cwd,
             run_cmd=run_cmd,
             operations=operations,
+            env=env,
             timeout=120,
         )
     except RuntimeError as exc:
@@ -1683,6 +2740,18 @@ def _prepare_runtime_configs_for_release(
         return {"status": "skipped", "reason": "service profile has no runtime config targets"}
 
     staging_root = runtime_root / "upgrade_staging" / f"{previous_dir.name}-to-{target_dir.name}"
+    existing_manifest = staging_root / "manifest.json"
+    if existing_manifest.exists() or existing_manifest.is_symlink():
+        try:
+            existing_payload = json.loads(existing_manifest.read_text(encoding="utf-8"))
+            existing_state = str(existing_payload.get("state") or "").strip().lower() if isinstance(existing_payload, dict) else "corrupt"
+        except Exception:
+            existing_state = "corrupt"
+        if existing_state not in _RESOLVED_MANIFEST_STATES:
+            raise RuntimeConfigPrepareError(
+                f"refusing to overwrite unresolved staging manifest ({existing_state}): {existing_manifest}",
+                remediation=[f"inspect_upgrade_manifest: {existing_manifest}"],
+            )
     if staging_root.exists():
         shutil.rmtree(staging_root)
     staged_root = staging_root / "desired"
@@ -1751,12 +2820,15 @@ def _prepare_runtime_configs_for_release(
             }
         )
 
+    lock_env = transition_lock_child_env(runtime_root)
+    stage_child_env = {**os.environ, **lock_env} if lock_env else None
     rebuilt = _rebuild_and_validate_runtime_configs(
         targets=staged_targets,
         cwd=target_dir,
         run_cmd=run_cmd,
         operations=operations,
         phase="pre_switch",
+        env=stage_child_env,
     )
     bot_rebuilt_items: list[dict[str, str]] = []
     for staged_bot_entry in staged_bot_targets:
@@ -1766,6 +2838,7 @@ def _prepare_runtime_configs_for_release(
             run_cmd=run_cmd,
             operations=operations,
             phase="pre_switch",
+            env=stage_child_env,
         )
         if built_item is not None:
             bot_rebuilt_items.append(built_item)
@@ -1956,13 +3029,22 @@ def _commit_prepared_runtime_configs(
     backup_root = staging_root / "backups"
     backup_root.mkdir(parents=True, exist_ok=True)
     committed: list[dict[str, Any]] = []
+    existing_manifest: dict[str, Any] = {}
+    if manifest_path.is_file():
+        try:
+            loaded = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing_manifest = loaded
+        except Exception:
+            existing_manifest = {}
     manifest = {
+        **existing_manifest,
         "schema_version": 1,
         "state": "committing",
         "artifacts": prepared.get("artifacts") or [],
         "committed": committed,
     }
-    _write_json_atomic_file(manifest_path, manifest)
+    _write_transition_manifest(manifest_path, manifest)
     try:
         os.chmod(backup_root, 0o700)
         for index, raw in enumerate(prepared.get("artifacts") or []):
@@ -1975,16 +3057,25 @@ def _commit_prepared_runtime_configs(
             existed = live_path.exists()
             live_mode = (live_path.stat().st_mode & 0o777) if existed else 0o600
             backup_path = backup_root / f"{index}-{live_path.name}"
+            backup_sha256: str | None = None
             if existed:
-                _write_private_bytes(backup_path, live_path.read_bytes(), mode=live_mode & 0o600, suffix=".tmp")
-            _write_private_bytes(live_path, staged_path.read_bytes(), mode=live_mode, suffix=".upgrade-tmp")
+                original_bytes = live_path.read_bytes()
+                backup_sha256 = hashlib.sha256(original_bytes).hexdigest()
+                _write_private_bytes(backup_path, original_bytes, mode=live_mode & 0o600, suffix=".tmp")
             item = {
                 **artifact,
                 "existed_before": existed,
                 "live_mode": live_mode,
                 "backup_path": str(backup_path) if existed else None,
+                "backup_sha256": backup_sha256,
+                "commit_state": "writing",
             }
+            # Persist intent & backup metadata BEFORE mutating live_path so crash recovery never loses it.
             committed.append(item)
+            manifest["committed"] = committed
+            _write_transition_manifest(manifest_path, manifest)
+            _write_private_bytes(live_path, staged_path.read_bytes(), mode=live_mode, suffix=".upgrade-tmp")
+            item["commit_state"] = "written"
             operations.append(
                 {
                     "operation": "commit_runtime_config",
@@ -1994,20 +3085,31 @@ def _commit_prepared_runtime_configs(
                 }
             )
             manifest["committed"] = committed
-            _write_json_atomic_file(manifest_path, manifest)
-        manifest["state"] = "committed"
-        _write_json_atomic_file(manifest_path, manifest)
+            _write_transition_manifest(manifest_path, manifest)
+        manifest["state"] = "committed_pending_verify"
+        _write_transition_manifest(manifest_path, manifest)
     except Exception as exc:
+        # R1-05: Never unlock manifest to "restored" inside inner config commit recovery;
+        # leave manifest pending until outer compensation + service verify + write_upgrade_status complete.
         restore = _restore_committed_runtime_configs(
-            commit={"status": "committing", "manifest_path": str(manifest_path), "artifacts": committed},
+            commit={"status": "committing", "manifest_path": str(manifest_path), "artifacts": list(committed)},
             operations=operations,
+            mark_manifest=False,
         )
+        partial_commit = {
+            "status": "restored" if restore.get("ok") else "restore_failed",
+            "manifest_path": str(manifest_path),
+            "artifacts": list(committed),
+            "initial_restore": restore,
+        }
         raise RuntimeConfigPrepareError(
             f"failed to commit runtime config bundle: {type(exc).__name__}: {exc}",
             remediation=[
                 f"inspect_upgrade_manifest: {manifest_path}",
                 *([f"manual_restore_required: {item}" for item in restore.get("errors") or []]),
             ],
+            config_commit=partial_commit,
+            config_restore=restore,
         ) from exc
     return {
         "status": "committed",
@@ -2016,29 +3118,162 @@ def _commit_prepared_runtime_configs(
     }
 
 
+def _read_verified_backup_bytes(artifact: dict[str, Any]) -> tuple[bytes, int]:
+    """Read backup bytes and verify backup_sha256 BEFORE writing anything to live_path."""
+    backup_raw = str(artifact.get("backup_path") or "").strip()
+    if not backup_raw:
+        raise RuntimeError("backup_path missing")
+    backup_path = Path(backup_raw)
+    if backup_path.is_symlink() or not backup_path.is_file():
+        raise RuntimeError(f"backup missing: {backup_path}")
+    backup_bytes = backup_path.read_bytes()
+    expected_sha = str(artifact.get("backup_sha256") or "").strip().lower()
+    if expected_sha and hashlib.sha256(backup_bytes).hexdigest() != expected_sha:
+        raise RuntimeError(f"backup sha256 mismatch: {backup_path}")
+    restore_mode = artifact.get("live_mode")
+    if not isinstance(restore_mode, int):
+        restore_mode = (backup_path.stat().st_mode & 0o777) or 0o600
+    return backup_bytes, restore_mode
+
+
+def _verify_restored_artifact_against_backup(artifact: dict[str, Any]) -> str | None:
+    live_path = Path(str(artifact.get("live_path") or ""))
+    existed_before = artifact.get("existed_before")
+    if type(existed_before) is not bool:
+        return f"{live_path}: artifact missing boolean existed_before"
+    if existed_before:
+        backup_raw = str(artifact.get("backup_path") or "")
+        backup_path = Path(backup_raw)
+        if backup_path.is_symlink() or not backup_path.is_file():
+            return f"{live_path}: backup missing ({backup_path})"
+        try:
+            expected_bytes = backup_path.read_bytes()
+        except OSError as exc:
+            return f"{live_path}: cannot read backup ({type(exc).__name__}: {exc})"
+        expected_sha = str(artifact.get("backup_sha256") or "").strip().lower() or hashlib.sha256(expected_bytes).hexdigest()
+        if hashlib.sha256(expected_bytes).hexdigest() != expected_sha:
+            return f"{live_path}: backup sha256 mismatch"
+        if not live_path.is_file():
+            return f"{live_path}: live file missing after restore"
+        try:
+            actual_sha = hashlib.sha256(live_path.read_bytes()).hexdigest()
+        except OSError as exc:
+            return f"{live_path}: cannot read restored file ({type(exc).__name__}: {exc})"
+        if actual_sha != expected_sha:
+            return f"{live_path}: restored file bytes do not match backup"
+        return None
+    if (artifact.get("backup_path") is not None and str(artifact.get("backup_path")).strip() != "") or (
+        artifact.get("backup_sha256") is not None and str(artifact.get("backup_sha256")).strip() != ""
+    ):
+        return f"{live_path}: contradictory backup metadata for existed_before=False"
+    if live_path.exists() or live_path.is_symlink():
+        return f"{live_path}: newly created file still exists after restore"
+    return None
+
+
 def _restore_committed_runtime_configs(
     *,
     commit: dict[str, Any],
     operations: list[dict[str, Any]],
+    mark_manifest: bool = True,
 ) -> dict[str, Any]:
     restored: list[str] = []
     errors: list[str] = []
-    for artifact in reversed(list(commit.get("artifacts") or [])):
-        live_path = Path(str(artifact.get("live_path") or ""))
-        backup_raw = str(artifact.get("backup_path") or "")
-        try:
-            if bool(artifact.get("existed_before")):
-                backup_path = Path(backup_raw)
-                if not backup_path.is_file():
-                    raise RuntimeError(f"backup missing: {backup_path}")
-                restore_mode = artifact.get("live_mode")
-                if not isinstance(restore_mode, int):
-                    restore_mode = (backup_path.stat().st_mode & 0o777) or 0o600
-                _write_private_bytes(live_path, backup_path.read_bytes(), mode=restore_mode, suffix=".restore-tmp")
+    unverified: list[str] = []
+    artifacts = list(commit.get("artifacts") or [])
+    initial_restore = commit.get("initial_restore") if isinstance(commit.get("initial_restore"), dict) else None
+    initial_errors = list(initial_restore.get("errors") or []) if initial_restore is not None else []
+    if initial_restore is not None:
+        # Never whitewash an earlier restore failure with an empty list: verify every artifact on disk against backup.
+        if initial_restore.get("ok") is not True and not artifacts:
+            errors.extend(initial_errors or ["initial config restore failed without artifact list"])
+        for artifact in reversed(artifacts):
+            live_path = Path(str(artifact.get("live_path") or ""))
+            verify_err = _verify_restored_artifact_against_backup(artifact)
+            if verify_err is not None:
+                # Re-attempt restoration once ONLY after verifying backup_sha256 pre-write.
+                try:
+                    existed_before = artifact.get("existed_before")
+                    if type(existed_before) is not bool:
+                        raise RuntimeError("artifact missing boolean existed_before")
+                    if existed_before:
+                        backup_bytes, restore_mode = _read_verified_backup_bytes(artifact)
+                        _write_private_bytes(live_path, backup_bytes, mode=restore_mode, suffix=".restore-tmp")
+                    else:
+                        if (artifact.get("backup_path") is not None and str(artifact.get("backup_path")).strip() != "") or (
+                            artifact.get("backup_sha256") is not None and str(artifact.get("backup_sha256")).strip() != ""
+                        ):
+                            raise RuntimeError("contradictory backup metadata for existed_before=False")
+                        live_path.unlink(missing_ok=True)
+                except Exception as exc:
+                    errors.append(f"{live_path}: {type(exc).__name__}: {exc}")
+                    unverified.append(str(live_path))
+                    operations.append(
+                        {
+                            "operation": "restore_runtime_config",
+                            "path": str(live_path),
+                            "ok": False,
+                            "error": f"{type(exc).__name__}: {exc}",
+                        }
+                    )
+                    continue
+                recheck_err = _verify_restored_artifact_against_backup(artifact)
+                if recheck_err is not None:
+                    errors.append(recheck_err)
+                    unverified.append(str(live_path))
+                    operations.append(
+                        {
+                            "operation": "verify_restored_runtime_config",
+                            "path": str(live_path),
+                            "ok": False,
+                            "error": recheck_err,
+                        }
+                    )
+                else:
+                    restored.append(str(live_path))
+                    operations.append({"operation": "restore_runtime_config", "path": str(live_path), "ok": True})
             else:
+                restored.append(str(live_path))
+        if initial_restore.get("ok") is not True:
+            for item in initial_errors:
+                if item not in errors:
+                    errors.append(item)
+        manifest_raw = str(commit.get("manifest_path") or "")
+        if manifest_raw and mark_manifest:
+            _update_manifest_state(
+                Path(manifest_raw),
+                state="restored" if not errors and not unverified else "restore_failed",
+                restore_errors=errors,
+            )
+        return {
+            "ok": not errors and not unverified,
+            "restored": restored,
+            "unverified": unverified,
+            "errors": errors,
+            **({"initial_restore_errors": initial_errors} if initial_errors else {}),
+        }
+
+    for artifact in reversed(artifacts):
+        live_path = Path(str(artifact.get("live_path") or ""))
+        try:
+            existed_before = artifact.get("existed_before")
+            if type(existed_before) is not bool:
+                raise RuntimeError("artifact missing boolean existed_before")
+            if existed_before:
+                backup_bytes, restore_mode = _read_verified_backup_bytes(artifact)
+                _write_private_bytes(live_path, backup_bytes, mode=restore_mode, suffix=".restore-tmp")
+            else:
+                if (artifact.get("backup_path") is not None and str(artifact.get("backup_path")).strip() != "") or (
+                    artifact.get("backup_sha256") is not None and str(artifact.get("backup_sha256")).strip() != ""
+                ):
+                    raise RuntimeError("contradictory backup metadata for existed_before=False")
                 live_path.unlink(missing_ok=True)
+            verify_err = _verify_restored_artifact_against_backup(artifact)
+            if verify_err is not None:
+                raise RuntimeError(verify_err)
         except Exception as exc:
             errors.append(f"{live_path}: {type(exc).__name__}: {exc}")
+            unverified.append(str(live_path))
             operations.append(
                 {
                     "operation": "restore_runtime_config",
@@ -2051,17 +3286,13 @@ def _restore_committed_runtime_configs(
             restored.append(str(live_path))
             operations.append({"operation": "restore_runtime_config", "path": str(live_path), "ok": True})
     manifest_raw = str(commit.get("manifest_path") or "")
-    if manifest_raw:
-        manifest_path = Path(manifest_raw)
-        try:
-            payload = json.loads(manifest_path.read_text(encoding="utf-8"))
-            if isinstance(payload, dict):
-                payload["state"] = "restored" if not errors else "restore_failed"
-                payload["restore_errors"] = errors
-                _write_json_atomic_file(manifest_path, payload)
-        except Exception:
-            pass
-    return {"ok": not errors, "restored": restored, "errors": errors}
+    if manifest_raw and mark_manifest:
+        _update_manifest_state(
+            Path(manifest_raw),
+            state="restored" if not errors and not unverified else "restore_failed",
+            restore_errors=errors,
+        )
+    return {"ok": not errors and not unverified, "restored": restored, "unverified": unverified, "errors": errors}
 
 
 def _validate_committed_runtime_configs(
@@ -4118,7 +5349,23 @@ def service_upgrade_verify(
         if check_latest
         else None
     )
-    profile = _load_service_profile(runtime)
+    profile_path = runtime / "service.profile.json"
+    profile_exists = profile_path.exists() or profile_path.is_symlink()
+    profile_error: str | None = None
+    profile: dict[str, Any] = {}
+    if profile_exists:
+        try:
+            raw_profile = json.loads(profile_path.read_text(encoding="utf-8"))
+            if not isinstance(raw_profile, dict) or not raw_profile:
+                profile_error = "service_profile_invalid"
+            else:
+                prov = str(raw_profile.get("service_provider") or "").strip().lower()
+                if prov not in {"systemd", "launchd"}:
+                    profile_error = "service_profile_missing_provider"
+                else:
+                    profile = raw_profile
+        except Exception as exc:
+            profile_error = f"service_profile_unreadable:{type(exc).__name__}"
     configs = {
         market: _runtime_config_verify_summary(
             market=market,
@@ -4130,7 +5377,19 @@ def service_upgrade_verify(
         for market in _verify_markets(runtime_root=runtime, profile=profile)
     }
     upgrade_status = load_upgrade_status(runtime_root=runtime) or {}
-    services = _compact_service_health(upgrade_status.get("service_health"), profile=profile)
+    pending_manifests = _find_pending_upgrade_manifests(
+        runtime,
+        active_release_dir=repo,
+        upgrade_status=upgrade_status,
+    )
+    services = _compact_service_health(
+        upgrade_status.get("service_health"),
+        profile=profile,
+        profile_exists=profile_exists,
+        profile_error=profile_error,
+        current_version=current_version,
+        upgrade_status=upgrade_status,
+    )
     try:
         runtime_readiness = _runtime_readiness(release_dir=repo)
     except ServiceTransitionError as exc:
@@ -4144,10 +5403,27 @@ def service_upgrade_verify(
     if update_check is not None:
         update_ok = bool(update_check.get("ok")) and not bool(update_check.get("upgrade_available"))
     config_ok = all(bool(item.get("ok")) for item in configs.values()) if configs else False
-    service_ok = bool(services.get("ok", True))
-    upgrade_ok = not _upgrade_status_failed(upgrade_status)
+    service_ok = (
+        services.get("ok") is True
+        and str(services.get("status") or "").strip().lower() in {"ok", "not_deployed"}
+    )
+    upgrade_ok = not _upgrade_status_failed(
+        upgrade_status,
+        current_version=current_version,
+        is_managed=bool(profile_exists or str(profile.get("service_provider") or "").strip()),
+    )
+    pending_ok = not pending_manifests
     runtime_ok = runtime_readiness.get("ok") is True
-    ok = bool(current_version) and update_ok and config_ok and service_ok and upgrade_ok and runtime_ok
+    ok = (
+        bool(current_version)
+        and profile_error is None
+        and update_ok
+        and config_ok
+        and service_ok
+        and upgrade_ok
+        and pending_ok
+        and runtime_ok
+    )
     return {
         "ok": ok,
         "status": "ok" if ok else "attention_required",
@@ -4169,6 +5445,16 @@ def service_upgrade_verify(
         "services": services,
         "runtime_readiness": runtime_readiness,
         "upgrade": _compact_upgrade_status(upgrade_status),
+        **(
+            {
+                "pending_manifests": [
+                    {k: v for k, v in item.items() if k != "payload"}
+                    for item in pending_manifests
+                ]
+            }
+            if pending_manifests
+            else {}
+        ),
     }
 
 
@@ -4248,37 +5534,157 @@ def _config_error_codes(*results: dict[str, Any], version_ok: bool) -> list[str]
     return codes
 
 
-def _compact_service_health(raw: Any, *, profile: dict[str, Any]) -> dict[str, Any]:
+def _compact_service_health(
+    raw: Any,
+    *,
+    profile: dict[str, Any],
+    profile_exists: bool | None = None,
+    profile_error: str | None = None,
+    current_version: str | None = None,
+    upgrade_status: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    if profile_error:
+        return {
+            "ok": False,
+            "status": "insufficient_evidence",
+            "reason": profile_error,
+            "source": "service_profile",
+            "provider": None,
+            "services": {},
+        }
     if has_group_query_deployment(profile):
         return {"ok": False, "status": GROUP_QUERY_REVIEW, "source": "service_profile",
                 "provider": profile.get("service_provider"), "services": {}}
-    if not isinstance(raw, dict):
-        provider = str(profile.get("service_provider") or "").strip().lower() if profile else ""
-        return {"ok": True, "status": "unknown", "source": "upgrade_status", "provider": provider, "services": {}}
-    checks = raw.get("checks") if isinstance(raw.get("checks"), list) else []
+    provider = str(profile.get("service_provider") or "").strip().lower() if profile else ""
+    is_managed = bool(provider in {"systemd", "launchd"} or profile_exists)
+    if not is_managed and not isinstance(raw, dict):
+        return {
+            "ok": True,
+            "status": "not_deployed",
+            "reason": "service_profile_missing",
+            "source": "service_profile",
+            "provider": None,
+            "services": {},
+        }
+    effective_raw = raw
+    if (
+        (not isinstance(effective_raw, dict) or not effective_raw)
+        and isinstance(upgrade_status, dict)
+        and str(upgrade_status.get("status") or "").strip() in {"already_current", "no_upgrade_available"}
+        and current_version
+    ):
+        saved_health = _extract_successful_service_health(upgrade_status)
+        if saved_health is not None and saved_health.get("version") == _version_text(current_version):
+            effective_raw = saved_health.get("service_health")
+    if not isinstance(effective_raw, dict) or not effective_raw:
+        return {
+            "ok": False,
+            "status": "insufficient_evidence",
+            "reason": "service_health_missing",
+            "source": "upgrade_status",
+            "provider": provider or None,
+            "services": {},
+        }
+    raw_ok = effective_raw.get("ok")
+    raw_status = str(effective_raw.get("status") or "").strip().lower()
+    if type(raw_ok) is not bool or raw_status in {"", "unknown"}:
+        return {
+            "ok": False,
+            "status": "insufficient_evidence",
+            "reason": "service_health_incomplete",
+            "source": "upgrade_status",
+            "provider": effective_raw.get("provider") or provider or None,
+            "services": {},
+        }
+    if raw_status == "skipped" and is_managed:
+        return {
+            "ok": False,
+            "status": "insufficient_evidence",
+            "reason": str(effective_raw.get("reason") or "service_health_skipped"),
+            "source": "upgrade_status",
+            "provider": effective_raw.get("provider") or provider or None,
+            "services": {},
+        }
+    checks = effective_raw.get("checks") if isinstance(effective_raw.get("checks"), list) else []
     services: dict[str, dict[str, Any]] = {}
+    valid_check_count = 0
+    derived_failed_checks: list[dict[str, Any]] = []
     for check in checks:
         if not isinstance(check, dict):
+            derived_failed_checks.append({"service": None, "check": "malformed_check_row"})
             continue
         service = str(check.get("service") or "").strip()
         action = str(check.get("check") or "").strip()
         if not service or not action:
+            derived_failed_checks.append({"service": service or None, "check": action or "missing_check_name"})
             continue
-        services.setdefault(service, {})[action] = "ok" if bool(check.get("ok")) else "error"
-    return {
-        "ok": bool(raw.get("ok", True)),
-        "status": raw.get("status") or ("ok" if bool(raw.get("ok", True)) else "error"),
-        "source": "upgrade_status",
-        "provider": raw.get("provider"),
-        "services": services,
-        "failed_checks": [
-            {
-                "service": item.get("service"),
-                "check": item.get("check"),
+        valid_check_count += 1
+        check_ok = check.get("ok") is True
+        # R1-13: Reject non-zero returncode or contradictory is-active stdout even when check["ok"] is True.
+        if "returncode" in check and check.get("returncode") not in (None, 0):
+            check_ok = False
+        if "is-active" in action.lower() and "stdout" in check and check.get("stdout") is not None:
+            if str(check.get("stdout")).strip().lower() != "active":
+                check_ok = False
+        services.setdefault(service, {})[action] = "ok" if check_ok else "error"
+        if not check_ok:
+            derived_failed_checks.append({"service": service, "check": action})
+    raw_failed_source = effective_raw.get("failed_checks")
+    raw_failed_checks: list[dict[str, Any]] = []
+    if isinstance(raw_failed_source, list):
+        for item in raw_failed_source:
+            if isinstance(item, dict):
+                raw_failed_checks.append({"service": item.get("service"), "check": item.get("check")})
+            elif item is not None and str(item).strip():
+                raw_failed_checks.append({"service": None, "check": str(item).strip()})
+    elif raw_failed_source:
+        raw_failed_checks.append({"service": None, "check": str(raw_failed_source).strip()})
+    all_failed_checks = list(raw_failed_checks)
+    for row in derived_failed_checks:
+        if row not in all_failed_checks:
+            all_failed_checks.append(row)
+    # R1-13: Never allow top-level raw_ok=True to mask failing individual checks or failed_checks!
+    if all_failed_checks:
+        return {
+            "ok": False,
+            "status": "error",
+            "reason": "service_health_check_failed",
+            "source": "upgrade_status",
+            "provider": effective_raw.get("provider") or provider or None,
+            "services": services,
+            "failed_checks": all_failed_checks,
+        }
+    if is_managed and raw_ok is True:
+        expected_restart_services = _restart_service_names(profile)
+        if valid_check_count == 0:
+            return {
+                "ok": False,
+                "status": "insufficient_evidence",
+                "reason": "service_health_checks_empty",
+                "source": "upgrade_status",
+                "provider": effective_raw.get("provider") or provider or None,
+                "services": {},
             }
-            for item in (raw.get("failed_checks") if isinstance(raw.get("failed_checks"), list) else [])
-            if isinstance(item, dict)
-        ],
+        missing_checked_services = [
+            svc for svc in expected_restart_services if svc not in services
+        ]
+        if missing_checked_services:
+            return {
+                "ok": False,
+                "status": "insufficient_evidence",
+                "reason": "service_health_missing_expected_services",
+                "missing_services": missing_checked_services,
+                "source": "upgrade_status",
+                "provider": effective_raw.get("provider") or provider or None,
+                "services": services,
+            }
+    return {
+        "ok": raw_ok,
+        "status": raw_status or ("ok" if raw_ok else "error"),
+        "source": "upgrade_status",
+        "provider": effective_raw.get("provider") or provider or None,
+        "services": services,
+        "failed_checks": all_failed_checks,
     }
 
 
@@ -4301,15 +5707,38 @@ def _compact_upgrade_status(status: dict[str, Any]) -> dict[str, Any]:
         "runtime_failed": bool(status.get("runtime_failed")),
         "restart_failed_services": status.get("restart_failed_services") or [],
         "remediation": status.get("manual_remediation") or status.get("remediation") or [],
+        **(
+            {"last_successful_transition": status["last_successful_transition"]}
+            if isinstance(status.get("last_successful_transition"), dict)
+            else {}
+        ),
     }
 
 
-def _upgrade_status_failed(status: dict[str, Any]) -> bool:
+def _upgrade_status_failed(
+    status: dict[str, Any],
+    *,
+    current_version: str | None = None,
+    is_managed: bool = False,
+) -> bool:
     if not status:
-        return False
-    if bool(status.get("ok", True)):
-        return False
-    return str(status.get("status") or "").strip() not in {"already_current", "dry_run"}
+        return bool(is_managed)
+    state = str(status.get("status") or "").strip()
+    if not state or state in _INTERMEDIATE_UPGRADE_STATUSES:
+        return True
+    if status.get("ok") is not True:
+        return True
+    if state not in _TERMINAL_HEALTHY_UPGRADE_STATUSES:
+        return True
+    if state in {"upgraded", "rolled_back"} and current_version:
+        recorded_target = _version_text(str(status.get("target_version") or ""))
+        if recorded_target and recorded_target != _version_text(current_version):
+            return True
+    if is_managed and "service_reconcile" in status:
+        reconcile = status.get("service_reconcile")
+        if _service_reconcile_failed(reconcile if isinstance(reconcile, dict) else {}):
+            return True
+    return False
 
 
 def _service_upgrade_check_status(version: dict[str, Any]) -> str:
@@ -4429,12 +5858,18 @@ def _restore_services_from_release(
     if (has_group_query_deployment(previous_profile)
             or has_group_query_deployment(_load_service_profile(runtime_root))):
         raise ServiceTransitionError(GROUP_QUERY_REVIEW, status=GROUP_QUERY_REVIEW)
+    cleaned_profile = strip_retired_auto_upgrade_from_profile(previous_profile)
     request = {
-        "profile": previous_profile, "repo_root": str(repo_link),
+        "profile": cleaned_profile, "repo_root": str(repo_link),
         "runtime_root": str(runtime_root), "restart_services": restart_services,
         "activation_policy": activation_policy,
-        "preserved_activation_states": preserved_activation_states,
+        "preserved_activation_states": {
+            k: v for k, v in (preserved_activation_states or {}).items()
+            if k not in RETIRED_AUTO_UPGRADE_UNITS
+        },
     }
+    lock_env = transition_lock_child_env(runtime_root)
+    child_env = {**os.environ, **lock_env} if lock_env else None
     # Private input is never printed or embedded in the logged command. -I stops
     # inherited PYTHONPATH/site settings from importing the newer controller.
     with tempfile.TemporaryDirectory(prefix="om-compensation-") as directory:
@@ -4442,13 +5877,13 @@ def _restore_services_from_release(
         with path.open("x", encoding="utf-8") as handle:
             os.chmod(path, 0o600)
             json.dump(request, handle)
-        services = _restart_service_names(previous_profile) if restart_services else []
-        timeout = 300 + 240 * len(_profile_runtime_config_targets(previous_profile))
+        services = _restart_service_names(cleaned_profile) if restart_services else []
+        timeout = 300 + 240 * len(_profile_runtime_config_targets(cleaned_profile))
         timeout += 120 * len(services) + 700 * sum("opend" in name for name in services)
         command = [str(_release_python(previous_dir)), "-I", "-c",
                    _RESTORED_SERVICE_COMPENSATION, str(previous_dir), str(path)]
         process = _run_command(command, cwd=previous_dir, run_cmd=run_cmd,
-                               timeout=timeout, stdout_limit=None)
+                               env=child_env, timeout=timeout, stdout_limit=None)
     try:
         result = json.loads(process.get("stdout") or "")
     except (TypeError, ValueError):
@@ -4487,6 +5922,7 @@ def _compensate_service_transition(
     runtime_root: Path,
     previous_profile: dict[str, Any],
     config_commit: dict[str, Any],
+    manifest_path: Path | None = None,
     restart_services: bool,
     activation_policy: str,
     preserved_activation_states: dict[str, dict[str, str]],
@@ -4497,9 +5933,22 @@ def _compensate_service_transition(
     symlink_restored = False
     runtime_readiness: dict[str, Any] = {}
     config_restore: dict[str, Any] = {"ok": True, "status": "skipped", "restored": [], "errors": []}
+    effective_commit = dict(config_commit) if isinstance(config_commit, dict) else {}
+    if not effective_commit.get("artifacts") and not effective_commit.get("initial_restore") and manifest_path is not None and manifest_path.is_file():
+        try:
+            manifest_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+            if isinstance(manifest_data, dict) and isinstance(manifest_data.get("committed"), list) and manifest_data["committed"]:
+                effective_commit = {
+                    "status": str(manifest_data.get("state") or "committing"),
+                    "manifest_path": str(manifest_path),
+                    "artifacts": list(manifest_data["committed"]),
+                }
+        except Exception as exc:
+            errors.append(f"read manifest for compensation: {type(exc).__name__}: {exc}")
     try:
         runtime_readiness = _runtime_readiness(release_dir=previous_dir)
     except ServiceTransitionError as exc:
+        _update_manifest_state(manifest_path, state="compensation_failed", restore_errors=[str(exc)])
         return {
             "ok": False,
             "status": exc.status,
@@ -4526,7 +5975,9 @@ def _compensate_service_transition(
                 "ok": True,
             }
         )
-        config_restore = _restore_committed_runtime_configs(commit=config_commit, operations=operations)
+        config_restore = _restore_committed_runtime_configs(
+            commit=effective_commit, operations=operations, mark_manifest=False
+        )
     if not config_restore.get("ok", True):
         errors.extend(f"restore config: {item}" for item in config_restore.get("errors") or ["restoration failed without details"])
 
@@ -4552,6 +6003,23 @@ def _compensate_service_transition(
             "restore compatible authoring YAML and generated configs from an operator backup; independent migrations were not reverted",
             f"validate and reconcile with restored release: {previous_dir / 'om'} service drift --repo-root {repo_link} --runtime-root {runtime_root}",
         ])
+    final_manifest_state = (
+        "restored"
+        if not errors
+        else ("restore_failed" if not config_restore.get("ok", True) else "compensation_failed")
+    )
+    resolved_manifest_path = (
+        manifest_path
+        or (Path(str(effective_commit["manifest_path"])) if effective_commit.get("manifest_path") else None)
+    )
+    # R1-05: Only persist failure states immediately; NEVER unlock manifest to "restored"
+    # until the outer caller has completed write_upgrade_status without error!
+    if final_manifest_state != "restored":
+        _update_manifest_state(
+            resolved_manifest_path,
+            state=final_manifest_state,
+            restore_errors=errors,
+        )
     return {
         "ok": not errors,
         "symlink_restored": symlink_restored,
@@ -4563,6 +6031,8 @@ def _compensate_service_transition(
         "runtime_readiness": runtime_readiness,
         "remediation": remediation,
         "errors": errors,
+        "final_manifest_state": final_manifest_state,
+        **({"manifest_path": str(resolved_manifest_path)} if resolved_manifest_path is not None else {}),
     }
 
 
@@ -4583,9 +6053,11 @@ def _preflight_service_transition(
                  "from src.application.service_deploy import load_service_profile; import subprocess; "
                  "launchd_upgrade_state(profile=load_service_profile(Path(sys.argv[1])/'service.profile.json'), "
                  "repo_root=Path(sys.argv[2]), runtime_root=Path(sys.argv[1]), run_cmd=subprocess.run)")
+        lock_env = transition_lock_child_env(Path(str(profile["runtime_root"])))
+        probe_env = {**os.environ, **lock_env} if lock_env else None
         _run_required([str(_release_python(target_dir)), "-c", probe,
                        str(profile["runtime_root"]), str(profile["repo_root"])],
-                      cwd=target_dir, run_cmd=run_cmd, operations=operations, timeout=60)
+                      cwd=target_dir, run_cmd=run_cmd, operations=operations, env=probe_env, timeout=60)
 
 
 def _cleanup_upgrade_venvs(
@@ -4628,7 +6100,6 @@ def service_upgrade(
     target_version: str | None = None,
     remote_name: str = "origin",
     confirm: bool = False,
-    auto: bool = False,
     allow_major: bool = False,
     restart_services: bool = True,
     preserve_activation_state: bool = False,
@@ -4670,6 +6141,48 @@ def service_upgrade(
             if preserve_activation_state
             else SERVICE_ACTIVATION_POLICY_ENSURE_ACTIVE
         )
+        pending_manifests = (
+            _find_pending_upgrade_manifests(
+                runtime,
+                active_release_dir=repo,
+                upgrade_status=load_upgrade_status(runtime_root=runtime),
+            )
+            if lock_error is None
+            else []
+        )
+        if pending_manifests:
+            public_pending = [{k: v for k, v in item.items() if k != "payload"} for item in pending_manifests]
+            remediation = [
+                f"inspect_upgrade_manifest: {item['manifest_path']} (state={item['state']})"
+                for item in public_pending
+            ]
+            for item in public_pending:
+                if item.get("previous_version"):
+                    remediation.append(
+                        f"recover_to_previous_version: ./om update rollback --repo-root {repo_link} "
+                        f"--runtime-root {runtime} --to-version {item['previous_version']} --confirm"
+                    )
+            return {
+                "schema_version": 1,
+                "operation": "upgrade",
+                "ok": False,
+                "status": "pending_upgrade_recovery_required",
+                "repo_root": str(repo_link),
+                "runtime_root": str(runtime),
+                "releases_root": str(releases),
+                "upgrade_cache_root": str(cache),
+                "current_version": current_version,
+                "target_version": _version_text(str(target_version or "")) or None,
+                "repo_root_is_symlink": repo_root_is_symlink,
+                "repo_root_resolution": repo_root_resolution,
+                "confirmed": bool(confirm),
+                "changed": False,
+                "pending_manifests": public_pending,
+                "error": "unresolved pending upgrade manifest detected; recovery required before running upgrade",
+                "remediation": remediation,
+                "updated_at": utc_now_iso(now_fn),
+                "operations": [],
+            }
         check = {} if lock_error is not None else service_upgrade_check(
             repo_root=repo,
             runtime_root=runtime,
@@ -4698,7 +6211,6 @@ def service_upgrade(
             "release_tag": tag,
             "repo_root_is_symlink": repo_root_is_symlink,
             "repo_root_resolution": repo_root_resolution,
-            "auto": bool(auto),
             "confirmed": bool(confirm),
             "allow_major": bool(allow_major),
             "activation_policy": activation_policy,
@@ -4899,6 +6411,7 @@ def service_upgrade(
             return out
 
         symlink_switched = False
+        transition_manifest_path: Path | None = None
         release_materialize = (
             _release_materialize_summary(tag=str(tag), target_dir=target_dir, cache_root=cache)
             if target else {}
@@ -5046,12 +6559,15 @@ def service_upgrade(
             )
             # Bundles already passed manifest/tag checks and runtime qualification;
             # release_check.py is a maintainer script shipped only with source releases.
+            pre_switch_lock_env = transition_lock_child_env(runtime)
+            pre_switch_child_env = {**os.environ, **pre_switch_lock_env} if pre_switch_lock_env else None
             if not bundled:
                 _run_required(
                     [str(_release_python(target_dir)), "scripts/release_check.py", "--tag", str(tag)],
                     cwd=target_dir,
                     run_cmd=run_cmd,
                     operations=operations,
+                    env=pre_switch_child_env,
                     timeout=120,
                 )
             _run_required(
@@ -5059,6 +6575,7 @@ def service_upgrade(
                 cwd=target_dir,
                 run_cmd=run_cmd,
                 operations=operations,
+                env=pre_switch_child_env,
                 timeout=120,
             )
             _run_required(
@@ -5066,6 +6583,7 @@ def service_upgrade(
                 cwd=target_dir,
                 run_cmd=run_cmd,
                 operations=operations,
+                env=pre_switch_child_env,
                 timeout=120,
             )
             runtime_readiness = _runtime_readiness(release_dir=target_dir)
@@ -5082,6 +6600,19 @@ def service_upgrade(
             _preflight_service_transition(
                 profile=pre_upgrade_profile, target_dir=target_dir, restart_services=restart_services,
                 snapshot=preserved_activation_states, run_cmd=run_cmd, operations=operations,
+            )
+            transition_manifest_path = _ensure_transition_manifest(
+                prepared=runtime_config_prepare,
+                operation="upgrade",
+                repo_link=repo_link,
+                previous_dir=previous_dir,
+                previous_version=current_version,
+                target_dir=target_dir,
+                target_version=target,
+                runtime_root=runtime,
+                releases_root=releases,
+                state="switching",
+                now_fn=now_fn,
             )
             _switch_current_symlink(current_link=repo_link, target_dir=target_dir)
             symlink_switched = True
@@ -5101,6 +6632,7 @@ def service_upgrade(
                     target_dir=target_dir,
                     runtime=runtime,
                     activation_policy=activation_policy,
+                    preserved_activation_states=preserved_activation_states,
                     run_cmd=run_cmd,
                 )
                 if _service_reconcile_failed(service_reconcile):
@@ -5143,6 +6675,7 @@ def service_upgrade(
                     runtime_root=runtime,
                     previous_profile=pre_upgrade_profile,
                     config_commit=runtime_config_commit,
+                    manifest_path=transition_manifest_path,
                     restart_services=restart_services,
                     activation_policy=activation_policy,
                     preserved_activation_states=preserved_activation_states,
@@ -5180,8 +6713,12 @@ def service_upgrade(
             }
             if lock_error is None:
                 write_upgrade_status(runtime_root=runtime, payload=out)
+                if compensated and transition_manifest_path is not None:
+                    _update_manifest_state(transition_manifest_path, state="restored", now_fn=now_fn)
             return out
         except Exception as exc:
+            if isinstance(exc, RuntimeConfigPrepareError) and exc.config_commit is not None:
+                runtime_config_commit = exc.config_commit
             compensation_needed = symlink_switched
             if compensation_needed:
                 compensation = _compensate_service_transition(
@@ -5190,6 +6727,7 @@ def service_upgrade(
                     runtime_root=runtime,
                     previous_profile=pre_upgrade_profile,
                     config_commit=runtime_config_commit,
+                    manifest_path=transition_manifest_path,
                     restart_services=restart_services,
                     activation_policy=activation_policy,
                     preserved_activation_states=preserved_activation_states,
@@ -5230,7 +6768,57 @@ def service_upgrade(
             }
             if lock_error is None:
                 write_upgrade_status(runtime_root=runtime, payload=out)
+                # R1-05: Only unlock manifest AFTER write_upgrade_status succeeds without exception!
+                if transition_manifest_path is not None and (compensated or not symlink_switched):
+                    _update_manifest_state(transition_manifest_path, state="restored", now_fn=now_fn)
             return out
+
+        # Persist verified upgraded status & last_successful_transition BEFORE unlocking
+        # the transition manifest (R1-05), then run optional post-upgrade cleanup.
+        out = {
+            **status_base,
+            "ok": True,
+            "status": "upgraded",
+            "changed": True,
+            "target_dir": str(target_dir),
+            "previous_dir": str(previous_dir),
+            "symlink_switched": True,
+            "config_rebuilt": bool(runtime_config_prepare.get("status") == "prepared"),
+            "last_successful_transition": {
+                "operation": "upgrade",
+                "previous_version": current_version,
+                "current_version": target,
+                "previous_dir": str(previous_dir),
+                "current_dir": str(target_dir),
+                "confirmed_at": status_base["updated_at"],
+            },
+            **(
+                {
+                    "last_successful_service_health": {
+                        "version": target,
+                        "updated_at": status_base["updated_at"],
+                        "service_health": service_health,
+                    }
+                }
+                if isinstance(service_health, dict)
+                and service_health.get("ok") is True
+                and service_health.get("status") not in {None, "", "unknown", "skipped"}
+                else {}
+            ),
+            "release_materialize": release_materialize,
+            "runtime_prepare": runtime_prepare,
+            "position_advice_migration": _public_position_advice_migration_summary(position_advice_migration),
+            "runtime_config_prepare": runtime_config_prepare,
+            "runtime_config_commit": runtime_config_commit,
+            "post_switch_runtime_config_validate": post_switch_runtime_config_validate,
+            "service_reconcile": service_reconcile,
+            "service_health": service_health,
+            "runtime_readiness": runtime_readiness,
+            "restarted_services": restarted,
+            "operations": operations,
+        }
+        write_upgrade_status(runtime_root=runtime, payload=out)
+        _update_manifest_state(transition_manifest_path, state="completed", now_fn=now_fn)
 
         cleanup_result: dict[str, Any] | None = None
         if cleanup_after_upgrade:
@@ -5308,29 +6896,10 @@ def service_upgrade(
             cache_root=cache, releases_root=releases, target_dir=target_dir, runtime_root=runtime,
         )
         operations.append({"operation": "cleanup_shared_venvs", **venv_cleanup_result})
-        out = {
-            **status_base,
-            "ok": True,
-            "status": "upgraded",
-            "changed": True,
-            "target_dir": str(target_dir),
-            "previous_dir": str(previous_dir),
-            "symlink_switched": True,
-            "config_rebuilt": bool(runtime_config_prepare.get("status") == "prepared"),
-            "release_materialize": release_materialize,
-            "runtime_prepare": runtime_prepare,
-            "position_advice_migration": _public_position_advice_migration_summary(position_advice_migration),
-            "runtime_config_prepare": runtime_config_prepare,
-            "runtime_config_commit": runtime_config_commit,
-            "post_switch_runtime_config_validate": post_switch_runtime_config_validate,
-            "service_reconcile": service_reconcile,
-            "service_health": service_health,
-            "runtime_readiness": runtime_readiness,
-            "restarted_services": restarted,
-            "post_upgrade_venv_cleanup": venv_cleanup_result,
-            **({"post_upgrade_cleanup": cleanup_result} if cleanup_result is not None else {}),
-            "operations": operations,
-        }
+        out["post_upgrade_venv_cleanup"] = venv_cleanup_result
+        if cleanup_result is not None:
+            out["post_upgrade_cleanup"] = cleanup_result
+        out["operations"] = operations
         write_upgrade_status(runtime_root=runtime, payload=out)
         return out
 
@@ -5434,7 +7003,24 @@ def service_rollback(
             if preserve_activation_state
             else SERVICE_ACTIVATION_POLICY_ENSURE_ACTIVE
         )
-        target = _version_text(to_version or str(status.get("current_version") or ""))
+        explicit_target = _version_text(to_version) if to_version is not None else ""
+        if explicit_target:
+            target = explicit_target
+        else:
+            successful_transition = _extract_successful_transition(
+                status,
+                releases_root=releases,
+                active_version=current_version,
+                active_release_dir=repo,
+            )
+            if (
+                successful_transition is not None
+                and successful_transition["current_version"] == current_version
+                and _version_text(successful_transition["previous_version"]) != current_version
+            ):
+                target = _version_text(successful_transition["previous_version"])
+            else:
+                target = ""
         operations: list[dict[str, Any]] = []
         status_base = {
             "schema_version": 1,
@@ -5451,8 +7037,56 @@ def service_rollback(
             "preserve_activation_state": bool(preserve_activation_state),
             "updated_at": utc_now_iso(now_fn),
         }
+        pending_manifests = (
+            _find_pending_upgrade_manifests(
+                runtime,
+                active_release_dir=repo,
+                upgrade_status=load_upgrade_status(runtime_root=runtime),
+            )
+            if lock_error is None
+            else []
+        )
+        recovering_pending_manifest: dict[str, Any] | None = None
+        if pending_manifests:
+            single_pending = pending_manifests[0] if len(pending_manifests) == 1 else None
+            pending_prev = (
+                _version_text(str(single_pending.get("previous_version") or ""))
+                if single_pending is not None and single_pending.get("state") != "corrupt"
+                else ""
+            )
+            if explicit_target and pending_prev and explicit_target == pending_prev:
+                recovering_pending_manifest = single_pending
+            else:
+                public_pending = [{k: v for k, v in item.items() if k != "payload"} for item in pending_manifests]
+                remediation = [
+                    f"inspect_upgrade_manifest: {item['manifest_path']} (state={item['state']})"
+                    for item in public_pending
+                ]
+                if pending_prev:
+                    remediation.append(
+                        f"recover_explicitly: ./om update rollback --repo-root {repo_link} "
+                        f"--runtime-root {runtime} --to-version {pending_prev} --confirm"
+                    )
+                return {
+                    **status_base,
+                    "ok": False,
+                    "status": "pending_upgrade_recovery_required",
+                    "changed": False,
+                    "pending_manifests": public_pending,
+                    "error": "unresolved pending upgrade manifest exists; specify --to-version matching the pending previous_version to recover",
+                    "remediation": remediation,
+                    "operations": operations,
+                }
         if lock_error is None and not target:
-            out = {**status_base, "ok": False, "status": "no_rollback_target", "changed": False, "operations": operations}
+            out = {
+                **status_base,
+                "ok": False,
+                "status": "no_rollback_target",
+                "changed": False,
+                "error": "no verified prior version available for default rollback; specify --to-version explicitly",
+                "remediation": ["Specify an explicit rollback version with --to-version <version>."],
+                "operations": operations,
+            }
             if confirm:
                 write_upgrade_status(runtime_root=runtime, payload=out)
             else:
@@ -5460,6 +7094,19 @@ def service_rollback(
                     runtime_root=runtime, repo_root=repo_root, baseline=preview_baseline,
                     status_witness=status_witness, profile_witness=profile_witness, payload=out,
                 )
+            return out
+        if lock_error is None and recovering_pending_manifest is None and target == current_version:
+            out = {
+                **status_base,
+                "ok": False,
+                "status": "rollback_target_is_current",
+                "changed": False,
+                "error": f"rollback target {target} is already the currently active version",
+                "remediation": ["Specify a different released version with --to-version."],
+                "operations": operations,
+            }
+            if confirm:
+                write_upgrade_status(runtime_root=runtime, payload=out)
             return out
         if lock_error is None:
             try:
@@ -5485,6 +7132,20 @@ def service_rollback(
                         missing_target_dirs=(releases / target, releases / _tag_text(target)),
                     )
                 return out
+            if recovering_pending_manifest is None and target_dir.resolve() == repo.resolve():
+                out = {
+                    **status_base,
+                    "ok": False,
+                    "status": "rollback_target_is_current",
+                    "changed": False,
+                    "target_dir": str(target_dir),
+                    "error": f"rollback target {target} resolves to the currently active release directory",
+                    "remediation": ["Specify a different released version with --to-version."],
+                    "operations": operations,
+                }
+                if confirm:
+                    write_upgrade_status(runtime_root=runtime, payload=out)
+                return out
         else:
             target_dir = releases / target
         if _is_runtime_bundle(repo) != _is_runtime_bundle(target_dir):
@@ -5495,10 +7156,11 @@ def service_rollback(
                     expected_platform=runtime_bundle.current_platform(), verify_files=True)
             except runtime_bundle.RuntimeBundleError as exc:
                 return {**status_base, "ok": False, "status": "invalid_runtime_bundle", "error": str(exc), "changed": False, "operations": operations}
-        previous_profile = _load_service_profile(runtime)
-        if has_group_query_deployment(previous_profile) or _has_legacy_group_query_plugin_install(repo) or _has_legacy_group_query_plugin_install(target_dir):
+        raw_previous_profile = _load_service_profile(runtime)
+        if has_group_query_deployment(raw_previous_profile) or _has_legacy_group_query_plugin_install(repo) or _has_legacy_group_query_plugin_install(target_dir):
             return {"ok": False, "status": GROUP_QUERY_REVIEW, "operation": "rollback",
                     "confirmed": bool(confirm), "changed": False, "operations": []}
+        previous_profile = strip_retired_auto_upgrade_from_profile(raw_previous_profile) if raw_previous_profile else {}
         target_generation, target_catalog_schema = "none", None
         repo_generation = "none"
         if lock_error is None:
@@ -5547,9 +7209,42 @@ def service_rollback(
                 "operations": operations,
             }
         preserved_activation_states: dict[str, dict[str, str]] = {}
+        explicit_paused_units = _explicit_paused_units_from_profile(previous_profile)
+        if (
+            lock_error is None
+            and previous_profile.get("service_provider") == "systemd"
+            and explicit_paused_units
+            and not _target_supports_explicit_paused_units(target_dir)
+        ):
+            # R1-07: Fail closed BEFORE switching symlink when an older rollback target
+            # cannot honor explicit service.profile.json["paused_units"].
+            out = {
+                **status_base,
+                "ok": False,
+                "status": "rollback_target_paused_units_unsupported",
+                "changed": False,
+                "target_dir": str(target_dir),
+                "paused_units": explicit_paused_units,
+                "error": (
+                    f"rollback target {target} does not support explicit paused_units "
+                    f"({', '.join(explicit_paused_units)}) and would re-enable paused timers"
+                ),
+                "remediation": [
+                    "Clear or resume paused_units deliberately before rolling back to a pre-Plan-B release, "
+                    "or roll back to a release that supports service.profile.json paused_units."
+                ],
+                "operations": operations,
+            }
+            if confirm:
+                write_upgrade_status(runtime_root=runtime, payload=out)
+            return out
         if not confirm:
             try:
-                if (preserve_activation_state or previous_profile.get("service_provider") == "launchd") and previous_profile:
+                if (
+                    preserve_activation_state
+                    or previous_profile.get("service_provider") == "launchd"
+                    or bool(explicit_paused_units)
+                ) and previous_profile:
                     preserved_activation_states = (
                         capture_preserved_timer_activation_states(
                             repo_root=repo_link,
@@ -5616,6 +7311,8 @@ def service_rollback(
             }
 
         symlink_switched = False
+        transition_manifest_path: Path | None = None
+        pending_recovery_restore: dict[str, Any] = {}
         runtime_config_prepare: dict[str, Any] = {}
         runtime_config_commit: dict[str, Any] = {}
         post_switch_runtime_config_validate: list[dict[str, str]] = []
@@ -5627,7 +7324,11 @@ def service_rollback(
         try:
             if lock_error is not None:
                 raise lock_error
-            if (preserve_activation_state or previous_profile.get("service_provider") == "launchd") and previous_profile:
+            if (
+                preserve_activation_state
+                or previous_profile.get("service_provider") == "launchd"
+                or bool(explicit_paused_units)
+            ) and previous_profile:
                 preserved_activation_states = (
                     capture_preserved_timer_activation_states(
                         repo_root=repo_link,
@@ -5648,6 +7349,18 @@ def service_rollback(
                         ),
                         "ok": True,
                     }
+                )
+            if raw_previous_profile:
+                # R1-09: Retire any residual auto-upgrade units & clean service.profile.json with
+                # current Plan B code BEFORE switching symlink / handing off to an older rollback target.
+                _retire_auto_upgrade_before_rollback(
+                    repo_link=repo_link,
+                    runtime_root=runtime,
+                    raw_profile=raw_previous_profile,
+                    activation_policy=activation_policy,
+                    preserved_activation_states=preserved_activation_states,
+                    run_cmd=run_cmd,
+                    operations=operations,
                 )
             runtime_readiness = _runtime_readiness(release_dir=target_dir)
             if target_generation == "v3_builtin":
@@ -5671,38 +7384,106 @@ def service_rollback(
                     run_cmd=run_cmd,
                     operations=operations,
                 )
-            runtime_config_prepare = _prepare_runtime_configs_for_release(
-                previous_dir=repo,
-                target_dir=target_dir,
-                runtime_root=runtime,
-                releases_root=releases,
-                run_cmd=run_cmd,
-                operations=operations,
-            )
-            runtime_readiness = _runtime_readiness(release_dir=target_dir)
-            _preflight_service_transition(
-                profile=previous_profile, target_dir=target_dir, restart_services=restart_services,
-                snapshot=preserved_activation_states, run_cmd=run_cmd, operations=operations,
-            )
-            _switch_current_symlink(current_link=repo_link, target_dir=target_dir)
-            symlink_switched = True
-            runtime_config_commit = _commit_prepared_runtime_configs(
-                prepared=runtime_config_prepare,
-                operations=operations,
-            )
-            post_switch_runtime_config_validate = _validate_committed_runtime_configs(
-                prepared=runtime_config_prepare,
-                cwd=repo_link,
-                run_cmd=run_cmd,
-                operations=operations,
-            )
+            if recovering_pending_manifest is not None:
+                pending_manifest_path, pending_payload, committed_items = _validate_pending_manifest_for_recovery(
+                    pending_entry=recovering_pending_manifest,
+                    runtime_root=runtime,
+                    repo_dir=repo,
+                    expected_previous_version=target,
+                    target_dir=target_dir,
+                    profile=previous_profile or None,
+                )
+                _preflight_service_transition(
+                    profile=previous_profile, target_dir=target_dir, restart_services=restart_services,
+                    snapshot=preserved_activation_states, run_cmd=run_cmd, operations=operations,
+                )
+                if target_dir.resolve() != repo.resolve():
+                    _switch_current_symlink(current_link=repo_link, target_dir=target_dir)
+                    symlink_switched = True
+                if committed_items:
+                    pending_recovery_restore = _restore_committed_runtime_configs(
+                        commit={
+                            "status": str(pending_payload.get("state") or "committing"),
+                            "manifest_path": str(pending_manifest_path),
+                            "artifacts": committed_items,
+                        },
+                        operations=operations,
+                        mark_manifest=False,
+                    )
+                    if not pending_recovery_restore.get("ok"):
+                        _update_manifest_state(
+                            pending_manifest_path,
+                            state="restore_failed",
+                            restore_errors=list(pending_recovery_restore.get("errors") or []),
+                            now_fn=now_fn,
+                        )
+                        raise ServiceTransitionError(
+                            "failed to restore pending upgrade config backups during rollback recovery",
+                            status="rollback_config_restore_failed",
+                            remediation=[
+                                f"inspect_upgrade_manifest: {pending_manifest_path}",
+                                *(f"manual_restore_required: {err}" for err in pending_recovery_restore.get("errors") or []),
+                            ],
+                        )
+                targets = _profile_runtime_config_targets(previous_profile)
+                if targets:
+                    post_switch_runtime_config_validate = _validate_committed_runtime_configs(
+                        prepared={"targets": targets},
+                        cwd=repo_link,
+                        run_cmd=run_cmd,
+                        operations=operations,
+                    )
+                transition_manifest_path = pending_manifest_path
+            else:
+                runtime_config_prepare = _prepare_runtime_configs_for_release(
+                    previous_dir=repo,
+                    target_dir=target_dir,
+                    runtime_root=runtime,
+                    releases_root=releases,
+                    run_cmd=run_cmd,
+                    operations=operations,
+                )
+                runtime_readiness = _runtime_readiness(release_dir=target_dir)
+                _preflight_service_transition(
+                    profile=previous_profile, target_dir=target_dir, restart_services=restart_services,
+                    snapshot=preserved_activation_states, run_cmd=run_cmd, operations=operations,
+                )
+                transition_manifest_path = _ensure_transition_manifest(
+                    prepared=runtime_config_prepare,
+                    operation="rollback",
+                    repo_link=repo_link,
+                    previous_dir=repo,
+                    previous_version=current_version,
+                    target_dir=target_dir,
+                    target_version=target,
+                    runtime_root=runtime,
+                    releases_root=releases,
+                    state="switching",
+                    now_fn=now_fn,
+                )
+                _switch_current_symlink(current_link=repo_link, target_dir=target_dir)
+                symlink_switched = True
+                runtime_config_commit = _commit_prepared_runtime_configs(
+                    prepared=runtime_config_prepare,
+                    operations=operations,
+                )
+                post_switch_runtime_config_validate = _validate_committed_runtime_configs(
+                    prepared=runtime_config_prepare,
+                    cwd=repo_link,
+                    run_cmd=run_cmd,
+                    operations=operations,
+                )
             if previous_profile:
+                # Keep pre-retirement profile on disk through reconcile so launchd/systemd
+                # retain retirement ownership until bootout/disable/delete succeeds (R1-09).
                 try:
                     service_reconcile = _reconcile_services_from_current_release(
                         repo_link=repo_link,
                         target_dir=target_dir,
                         runtime=runtime,
                         activation_policy=activation_policy,
+                        preserved_activation_states=preserved_activation_states,
+                        allow_legacy_preserve_fallback=True,
                         run_cmd=run_cmd,
                     )
                 except ServiceTransitionError as exc:
@@ -5717,7 +7498,10 @@ def service_rollback(
                         status="rollback_service_reconcile_failed",
                         remediation=_service_reconcile_remediation(service_reconcile),
                     )
-                if preserve_activation_state:
+                reconcile_provider = str(
+                    service_reconcile.get("provider") or previous_profile.get("service_provider") or ""
+                ).strip().lower()
+                if preserve_activation_state and reconcile_provider != "launchd":
                     child_snapshot = service_reconcile.get("preserved_activation_states")
                     if not isinstance(child_snapshot, dict):
                         raise ServiceTransitionError(
@@ -5729,7 +7513,15 @@ def service_rollback(
                             "before_switch": preserved_activation_states,
                             "reconcile": child_snapshot,
                         }
-            rollback_profile = _load_service_profile(runtime) or previous_profile
+                # After confirmed reconcile/retirement, strip any resurrected auto_upgrade fields
+                # that an older rollback target release may have written into service.profile.json.
+                profile_file = runtime / "service.profile.json"
+                post_reconcile_raw = _load_service_profile(runtime)
+                if post_reconcile_raw and profile_file.is_file():
+                    post_reconcile_clean = strip_retired_auto_upgrade_from_profile(post_reconcile_raw)
+                    if post_reconcile_clean != post_reconcile_raw:
+                        _write_json_atomic_file(profile_file, post_reconcile_clean, mode=0o600)
+            rollback_profile = strip_retired_auto_upgrade_from_profile(_load_service_profile(runtime) or previous_profile)
             if rollback_profile.get("service_provider") == "launchd":
                 rollback_profile = {**rollback_profile, "_launchd_expected_states": preserved_activation_states}
             restarted = (
@@ -5760,7 +7552,9 @@ def service_rollback(
                     remediation=[str(item) for item in service_health.get("remediation") or []],
                 )
         except Exception as exc:
-            compensation_needed = symlink_switched
+            if isinstance(exc, RuntimeConfigPrepareError) and exc.config_commit is not None:
+                runtime_config_commit = exc.config_commit
+            compensation_needed = symlink_switched and recovering_pending_manifest is None
             if compensation_needed:
                 compensation = _compensate_service_transition(
                     repo_link=repo_link,
@@ -5768,6 +7562,7 @@ def service_rollback(
                     runtime_root=runtime,
                     previous_profile=previous_profile,
                     config_commit=runtime_config_commit,
+                    manifest_path=transition_manifest_path,
                     restart_services=restart_services,
                     activation_policy=activation_policy,
                     preserved_activation_states=preserved_activation_states,
@@ -5799,6 +7594,7 @@ def service_rollback(
                 "target_dir": str(target_dir),
                 "runtime_config_prepare": runtime_config_prepare,
                 "runtime_config_commit": runtime_config_commit,
+                **({"pending_recovery_restore": pending_recovery_restore} if pending_recovery_restore else {}),
                 "post_switch_runtime_config_validate": post_switch_runtime_config_validate,
                 "service_reconcile": service_reconcile,
                 "service_health": service_health,
@@ -5810,15 +7606,51 @@ def service_rollback(
             }
             if lock_error is None:
                 write_upgrade_status(runtime_root=runtime, payload=out)
+                # R1-05: Only unlock manifest to "restored" AFTER write_upgrade_status succeeds!
+                if (
+                    transition_manifest_path is not None
+                    and recovering_pending_manifest is None
+                    and (compensated or not symlink_switched)
+                ):
+                    _update_manifest_state(transition_manifest_path, state="restored", now_fn=now_fn)
             return out
         out = {
             **status_base,
             "ok": True,
             "status": "rolled_back",
             "changed": True,
+            "symlink_switched": bool(symlink_switched or target_dir.resolve() == repo_link.resolve()),
             "target_dir": str(target_dir),
+            **(
+                {
+                    "last_successful_transition": {
+                        "operation": "rollback",
+                        "previous_version": current_version,
+                        "current_version": target,
+                        "previous_dir": str(repo),
+                        "current_dir": str(target_dir),
+                        "confirmed_at": status_base["updated_at"],
+                    }
+                }
+                if current_version != target
+                else {}
+            ),
+            **(
+                {
+                    "last_successful_service_health": {
+                        "version": target,
+                        "updated_at": status_base["updated_at"],
+                        "service_health": service_health,
+                    }
+                }
+                if isinstance(service_health, dict)
+                and service_health.get("ok") is True
+                and service_health.get("status") not in {None, "", "unknown", "skipped"}
+                else {}
+            ),
             "runtime_config_prepare": runtime_config_prepare,
             "runtime_config_commit": runtime_config_commit,
+            **({"pending_recovery_restore": pending_recovery_restore} if pending_recovery_restore else {}),
             "post_switch_runtime_config_validate": post_switch_runtime_config_validate,
             "service_reconcile": service_reconcile,
             "service_health": service_health,
@@ -5827,6 +7659,11 @@ def service_rollback(
             "operations": operations,
         }
         write_upgrade_status(runtime_root=runtime, payload=out)
+        _update_manifest_state(
+            transition_manifest_path,
+            state="restored" if recovering_pending_manifest is not None else "completed",
+            now_fn=now_fn,
+        )
         return out
 
 

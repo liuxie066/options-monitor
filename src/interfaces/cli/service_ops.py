@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 import os
 from pathlib import Path
 import sqlite3
@@ -24,7 +25,6 @@ from src.application.service_drift import (
     SERVICE_ACTIVATION_POLICY_PRESERVE_EXISTING,
     service_drift,
     export_service_drift,
-    set_service_auto_upgrade,
 )
 from src.application.service_upgrade import (
     ServiceTransitionError,
@@ -86,7 +86,6 @@ def handle_service_update_command(
     service_status_from_profile_fn: Callable[..., dict[str, Any]] = service_status_from_profile,
     write_service_bundle_fn: Callable[..., list[str]] = write_service_bundle,
     service_drift_fn: Callable[..., dict[str, Any]] = service_drift,
-    set_service_auto_upgrade_fn: Callable[..., dict[str, Any]] = set_service_auto_upgrade,
     capture_preserved_timer_activation_states_fn: Callable[..., dict[str, dict[str, str]]] = capture_preserved_timer_activation_states,
     service_cleanup_fn: Callable[..., dict[str, Any]] = service_cleanup,
     service_lifecycle_fn: Callable[..., dict[str, Any]] = service_lifecycle,
@@ -182,7 +181,6 @@ def handle_service_update_command(
             deploy_user=args.deploy_user,
             deploy_home=args.deploy_home,
             timeout_seconds=args.timeout_seconds,
-            include_auto_upgrade=bool(args.include_auto_upgrade),
             opend_upgrade_units=args.opend_upgrade_units,
             opend_upgrade_send_receipt=bool(args.opend_upgrade_send_receipt),
             include_opend=bool(args.include_opend),
@@ -231,29 +229,45 @@ def handle_service_update_command(
             "profile_path": args.profile_path,
             "confirm": confirmed,
         }
-        if bool(getattr(args, "preserve_activation_state", False)):
+        preserved_file = getattr(args, "preserved_activation_file", None)
+        if preserved_file or bool(getattr(args, "preserve_activation_state", False)):
             profile_path = Path(
                 args.profile_path
                 or Path(args.runtime_root).expanduser() / "service.profile.json"
             ).expanduser()
             profile = load_service_profile_fn(profile_path)
-            try:
-                preserved_activation_states = (
-                    capture_preserved_timer_activation_states_fn(
-                        repo_root=Path(repo_root).expanduser(),
-                        runtime_root=Path(args.runtime_root).expanduser(),
-                        profile=profile,
+            if preserved_file:
+                try:
+                    raw_snapshot = json.loads(Path(preserved_file).expanduser().read_text(encoding="utf-8"))
+                except Exception as exc:
+                    raise AgentToolError(
+                        code="INPUT_ERROR",
+                        message=f"failed to read preserved activation file: {type(exc).__name__}: {exc}",
+                    ) from exc
+                if not isinstance(raw_snapshot, dict):
+                    raise AgentToolError(
+                        code="INPUT_ERROR",
+                        message="preserved activation file must contain a JSON object",
                     )
-                )
-            except ServiceTransitionError as exc:
-                raise AgentToolError(
-                    code="DEPENDENCY_MISSING",
-                    message=str(exc),
-                    details={
-                        "status": exc.status,
-                        "remediation": exc.remediation,
-                    },
-                ) from exc
+                preserved_activation_states = raw_snapshot
+            else:
+                try:
+                    preserved_activation_states = (
+                        capture_preserved_timer_activation_states_fn(
+                            repo_root=Path(repo_root).expanduser(),
+                            runtime_root=Path(args.runtime_root).expanduser(),
+                            profile=profile,
+                        )
+                    )
+                except ServiceTransitionError as exc:
+                    raise AgentToolError(
+                        code="DEPENDENCY_MISSING",
+                        message=str(exc),
+                        details={
+                            "status": exc.status,
+                            "remediation": exc.remediation,
+                        },
+                    ) from exc
             drift_kwargs.update(
                 profile_path=profile_path,
                 profile=profile,
@@ -271,27 +285,6 @@ def handle_service_update_command(
         ok = data.get("summary", {}).get("ok") is True
         return build_response(tool_name="service.drift", ok=ok, data=data)
 
-    if args.command == "service" and args.service_command == "auto-upgrade":
-        confirmed = bool(getattr(args, "confirm", False))
-        data = set_service_auto_upgrade_fn(
-            enabled=bool(args.enable),
-            repo_root=args.repo_root or repo_base_fn(),
-            runtime_root=args.runtime_root,
-            profile_path=args.profile_path,
-            confirm=confirmed,
-        )
-        data = _service_write_contract(
-            data,
-            confirmed=confirmed,
-            rollback_hint=(
-                "restore the reported service.profile.json backup and run service drift --confirm"
-            ),
-        )
-        return build_response(
-            tool_name="service.auto-upgrade",
-            ok=bool(data.get("ok")),
-            data=data,
-        )
     if args.command == "service" and args.service_command == "cleanup":
         confirmed = _confirmed(args)
         data = service_cleanup_fn(
@@ -347,11 +340,10 @@ def handle_service_update_command(
             target_version=args.target_version,
             remote_name=args.remote_name,
             confirm=confirmed,
-            auto=bool(args.auto),
             allow_major=bool(args.allow_major),
             restart_services=not bool(args.no_restart_services),
             preserve_activation_state=bool(args.preserve_activation_state),
-            cleanup_after_upgrade=bool(args.cleanup_after_upgrade),
+            cleanup_after_upgrade=True,
             cleanup_keep_releases=args.cleanup_keep_releases,
         )
         data = _service_write_contract(data, confirmed=confirmed, rollback_hint="./om update rollback --confirm")

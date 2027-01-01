@@ -505,151 +505,37 @@ def scheduled_upgrade(installed, request):
     return request.getfixturevalue('upgrade_instance')
 
 
-def test_scheduled_bundle_upgrade_retains_only_unchanged_controller(scheduled_upgrade):
-    from src.application import service_upgrade as upgrade
-    args, manager, old, new, runner, calls = scheduled_upgrade
-    label = 'com.options-monitor.upgrade'
-    payload, path, pid = manager.loaded[label]
-    before = path.stat(), path.read_bytes()
-    result = upgrade.service_upgrade(repo_root=args['repo_root'], runtime_root=args['runtime_root'],
-        releases_root=old.parent, confirm=True, auto=True, preserve_activation_state=True, run_cmd=runner)
-    assert result['ok'] is True, result
-    assert args['repo_root'].resolve() == new
-    assert manager.loaded[label] == (payload, path, pid)
-    assert (path.stat(), path.read_bytes()) == before
-    assert label not in result['restarted_services']
-    assert 'com.options-monitor.trade-intake' in result['restarted_services']
-    assert manager.loaded['com.options-monitor.trade-intake'][0]['EnvironmentVariables']['OM_RELEASE'] == '1.0.1'
-    assert not any(label in c[-1] for c in manager.calls if c[1] in {'bootout', 'bootstrap', 'enable', 'disable'})
-    assert any('launchd_upgrade_state' in part for call in calls for part in call)
-    assert result['service_health']['ok'] is True
-
-
-@pytest.mark.parametrize('change', ['arguments', 'environment', 'calendar', 'retired', 'unstable'])
-def test_scheduled_target_controller_changes_rejected_before_switch(scheduled_upgrade, monkeypatch, change):
+def test_running_legacy_launchd_auto_upgrade_job_blocks_before_switch(scheduled_upgrade):
     from src.application import service_upgrade as upgrade
     args, manager, old, _, runner, _ = scheduled_upgrade
-    probed = False
-    renderer = lifecycle._expected_bundle_from_profile
-    def changed(*a, **kw):
-        bundle = renderer(*a, **kw)
-        for item in list(bundle['files']):
-            if not item.get('relative_path', '').endswith('com.options-monitor.upgrade.plist'):
-                continue
-            data = plistlib.loads(item['content'].encode())
-            if change == 'retired':
-                bundle['files'].remove(item)
-                continue
-            if change == 'arguments':
-                data['ProgramArguments'].append('--allow-major')
-            elif change == 'environment':
-                data['EnvironmentVariables']['NEW_SETTING'] = 'changed'
-            elif change == 'calendar':
-                data['StartCalendarInterval']['Hour'] = 6
-            else:
-                data['ProgramArguments'][0] = str(old / 'om')
-                path = manager.loaded[data['Label']][1]
-                path.write_bytes(plistlib.dumps(data))
-                manager.loaded[data['Label']] = (data, path, 123)
-            item['content'] = plistlib.dumps(data).decode()
-        return bundle
-    def target_runner(command, **kw):
-        nonlocal probed
-        if any('launchd_upgrade_state' in part for part in command):
-            probed = True
-            assert args['repo_root'].resolve() == old
-            with monkeypatch.context() as context:
-                context.setattr(lifecycle, '_expected_bundle_from_profile', changed)
-                return runner(command, **kw)
-        return runner(command, **kw)
-    result = upgrade.service_upgrade(repo_root=args['repo_root'], runtime_root=args['runtime_root'],
-        releases_root=old.parent, confirm=True, auto=True, preserve_activation_state=True, run_cmd=target_runner)
+    result = upgrade.service_upgrade(
+        repo_root=args['repo_root'],
+        runtime_root=args['runtime_root'],
+        releases_root=old.parent,
+        confirm=True,
+        preserve_activation_state=True,
+        run_cmd=runner,
+    )
     assert result['ok'] is False, result
-    assert probed
     assert args['repo_root'].resolve() == old
     assert not any(c[1] in {'bootout', 'bootstrap', 'enable', 'disable'} for c in manager.calls)
 
 
-@pytest.mark.parametrize('unresolved', [False, True])
-def test_scheduled_upgrade_failure_compensation_reads_retained_controller(scheduled_upgrade, monkeypatch, unresolved):
-    from src.application import service_upgrade as upgrade
-    args, manager, old, _, runner, _ = scheduled_upgrade
+def test_idle_legacy_launchd_auto_upgrade_job_is_retired_and_deleted(installed):
+    args, manager, root, bundle = installed
     label = 'com.options-monitor.upgrade'
-    before = manager.loaded[label]
-    original = Launchctl.__call__
-    failed = False
-    def failing(self, command, **kw):
-        nonlocal failed
-        if command[:2] == ['launchctl', 'bootstrap'] and not failed:
-            failed = True
-            if unresolved:
-                payload, path, pid = self.loaded[label]
-                payload = {**payload, 'StartCalendarInterval': {'Hour': 7}}
-                path.write_bytes(plistlib.dumps(payload))
-                self.loaded[label] = (payload, path, pid)
-            return subprocess.CompletedProcess(command, 1, '', 'injected target bootstrap failure')
-        return original(self, command, **kw)
-    monkeypatch.setattr(Launchctl, '__call__', failing)
-    result = upgrade.service_upgrade(repo_root=args['repo_root'], runtime_root=args['runtime_root'],
-        releases_root=old.parent, confirm=True, auto=True, preserve_activation_state=True, run_cmd=runner)
-    assert failed
-    assert result['ok'] is False and args['repo_root'].resolve() == old
-    assert result['compensation']['ok'] is (not unresolved), result
-    assert result['rolled_back'] is (not unresolved)
-    assert not any(label in c[-1] for c in manager.calls if c[1] in {'bootout', 'bootstrap', 'enable', 'disable'})
-    if unresolved:
-        assert result['compensation']['errors']
-    else:
-        assert manager.loaded[label] == before
-        assert result['compensation']['service_health']['ok'] is True
-        assert manager.loaded['com.options-monitor.trade-intake'][0]['EnvironmentVariables']['OM_RELEASE'] == '1.0.0'
+    path = _install_upgrade_controller(installed)
+    # Mark retired job idle (not running) and omit it from target bundle.
+    payload, _, _ = manager.loaded[label]
+    manager.loaded[label] = (payload, path, None)
+    bundle['files'] = [item for item in bundle['files'] if not item.get('relative_path', '').endswith(label + '.plist')]
+    desired_profile = {**args['profile'], 'services': [s for s in args['profile']['services'] if s.get('name') != label]}
+    bundle['files'][-1]['content'] = json.dumps(desired_profile)
 
-
-@pytest.mark.parametrize('change', ['definition', 'loaded-program'])
-def test_retained_controller_target_readback_rejects_stale_state(installed, monkeypatch, change):
-    _install_upgrade_controller(installed)
-    args, manager, _, _ = installed
-    label = 'com.options-monitor.upgrade'
-    original = Launchctl.__call__
-    def changed(self, command, **kw):
-        result = original(self, command, **kw)
-        if command[:2] == ['launchctl', 'bootstrap']:
-            payload, path, pid = self.loaded[label]
-            payload = dict(payload)
-            if change == 'definition':
-                payload['StartCalendarInterval'] = {'Hour': 7}
-                path.write_bytes(plistlib.dumps(payload))
-            else:
-                payload['ProgramArguments'] = ['/stale/om']
-            self.loaded[label] = (payload, path, pid)
-        return result
-    monkeypatch.setattr(Launchctl, '__call__', changed)
     result = lifecycle.reconcile_launchd_services(**args, confirm=True)
-    assert result['ok'] is False
-    assert any('readback mismatch' in error for error in result['errors'])
-    assert label not in result['restarted_services']
-
-
-def test_scheduled_controller_finishing_before_health_still_requires_target_definition(scheduled_upgrade):
-    from src.application import service_upgrade as upgrade
-    args, manager, old, _, runner, _ = scheduled_upgrade
-    label = 'com.options-monitor.upgrade'
-    def finished(command, **kw):
-        result = runner(command, **kw)
-        if len(command) > 2 and command[1:3] == ['service', 'drift']:
-            payload, path, _ = manager.loaded[label]
-            payload = {**payload, 'StartCalendarInterval': {'Hour': 7}}
-            path.write_bytes(plistlib.dumps(payload))
-            manager.loaded[label] = (payload, path, None)
-        return result
-    result = upgrade.service_upgrade(repo_root=args['repo_root'], runtime_root=args['runtime_root'],
-        releases_root=old.parent, confirm=True, auto=True, preserve_activation_state=True, run_cmd=finished)
-    assert result['ok'] is False and result['rolled_back'] is True, result
-    assert result['failure_status'] == 'upgraded_service_health_failed'
-    assert result['compensation']['ok'] is True
-    assert result['compensation']['service_health']['ok'] is True
-    assert manager.loaded[label][0]['StartCalendarInterval'] == {'Hour': 5, 'Minute': 0}
-    assert args['repo_root'].resolve() == old
+    assert result['ok'] is True, result
+    assert label not in manager.loaded
+    assert not path.exists()
 
 
 @pytest.mark.parametrize('channel', ['feishu-ws', 'wechat-clawbot'])

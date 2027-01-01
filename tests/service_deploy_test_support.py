@@ -74,6 +74,12 @@ def _write_upgrade_release_skeleton(path: Path, version: str) -> None:
         (Path(__file__).resolve().parents[1] / "src/application/plugin_runtime.py").read_text(encoding="utf-8"),
         encoding="utf-8",
     )
+    (path / "src/application/service_drift.py").write_text(
+        "EXPLICIT_PAUSED_UNITS_SUPPORT = True\n\n"
+        "def _activation_preservation_status(profile):\n"
+        "    return profile.get('paused_units') or []\n",
+        encoding="utf-8",
+    )
     (path / "scripts").mkdir(exist_ok=True)
 
 
@@ -388,6 +394,7 @@ def _fake_release_drift_command(
                 confirm="--confirm" in flags,
                 yes=False,
                 preserve_activation_state="--preserve-activation-state" in flags,
+                preserved_activation_file=options.get("--preserved-activation-file"),
                 output=options.get("--output"),
             ),
             **handler_kwargs,
@@ -478,15 +485,45 @@ def _fake_systemd_query_runner(
     fallback: str = "ok\n",
 ):  # type: ignore[no-untyped-def]
     """RunCmd fake answering the systemctl queries service_drift issues."""
+    disabled_units: set[str] = set()
+    enabled_units: set[str] = set()
 
     def _run_cmd(command, **kwargs):  # type: ignore[no-untyped-def]
         command = list(command)
         if record is not None:
             record(command, kwargs)
+        unit = command[-1] if command else ""
+        if "disable" in command and "--now" in command and unit:
+            disabled_units.add(unit)
+            enabled_units.discard(unit)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if "enable" in command and "--now" in command and unit:
+            enabled_units.add(unit)
+            disabled_units.discard(unit)
+            return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
         if "is-enabled" in command:
+            if unit in disabled_units:
+                return subprocess.CompletedProcess(command, 1, stdout="disabled\n", stderr="")
+            if unit in enabled_units:
+                return subprocess.CompletedProcess(command, 0, stdout="enabled\n", stderr="")
             return subprocess.CompletedProcess(command, 0, stdout=enabled, stderr="")
         if "is-active" in command:
+            if unit in disabled_units:
+                return subprocess.CompletedProcess(command, 3, stdout="inactive\n", stderr="")
+            if unit in enabled_units:
+                return subprocess.CompletedProcess(command, 0, stdout="active\n", stderr="")
             return subprocess.CompletedProcess(command, 0, stdout=active, stderr="")
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            if unit in disabled_units or (
+                unit in {"options-monitor-upgrade.timer", "options-monitor-upgrade.service"}
+                and unit not in enabled_units
+            ):
+                return subprocess.CompletedProcess(
+                    command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+                )
+            return subprocess.CompletedProcess(
+                command, 0, stdout=f"LoadState=loaded\nUnitFileState={enabled.strip()}\nActiveState={active.strip()}\n", stderr=""
+            )
         if "show" in command and "--property=Result" in command:
             return subprocess.CompletedProcess(command, 0, stdout=result, stderr="")
         return subprocess.CompletedProcess(command, 0, stdout=fallback, stderr="")
@@ -585,7 +622,7 @@ def _synthetic_drift_context(monkeypatch, tmp_path: Path, *, target="systemd", s
     bundle = _render_bundle(
         repo, runtime, target=target, accounts=["fixture"], markets=["us"],
         config_paths={"us": config}, env_file=env, deploy_home=home,
-        use_default_deploy_user=False, include_auto_upgrade=False, include_opend=False,
+        use_default_deploy_user=False, include_opend=False,
         include_feishu_ws=False, include_wechat_clawbot=False, include_quality_monitoring=False,
         include_secret_credentials=False,
     )

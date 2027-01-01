@@ -367,10 +367,11 @@ def test_service_drift_confirm_writes_missing_timer_and_profile(tmp_path: Path) 
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"], config_yaml=config_yaml)
     _seed_missing_projection_units(bundle, runtime, systemd_root)
     calls: list[list[str]] = []
+    fake_systemd = _fake_systemd_query_runner()
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        return _fake_systemd_query_runner()(command, **_kwargs)
+        return fake_systemd(command, **_kwargs)
 
     out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
 
@@ -401,10 +402,11 @@ def test_service_drift_confirm_updates_mismatched_timer_content(tmp_path: Path) 
         encoding="utf-8",
     )
     calls: list[list[str]] = []
+    fake_systemd = _fake_systemd_query_runner()
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        return _fake_systemd_query_runner()(command, **_kwargs)
+        return fake_systemd(command, **_kwargs)
 
     out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
 
@@ -582,10 +584,11 @@ def test_service_drift_retires_installed_inbound_when_profile_no_longer_declares
     (runtime / "service.profile.json").write_text(json.dumps(profile, ensure_ascii=False), encoding="utf-8")
     _write_systemd_units_from_bundle(bundle, systemd_root)
     calls: list[list[str]] = []
+    fake_systemd = _fake_systemd_query_runner()
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        return _fake_systemd_query_runner()(command, **_kwargs)
+        return fake_systemd(command, **_kwargs)
 
     out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
     refreshed = json.loads((runtime / "service.profile.json").read_text(encoding="utf-8"))
@@ -791,12 +794,11 @@ def test_service_drift_retries_retirement_after_failure_and_profile_refresh(
     assert retired in failed["apply_errors"][0]
     assert "retirement blocked" in failed["apply_errors"][0]
     assert failed["applied"]["retired_units"] == []
-    assert failed["applied"]["profile_written"] is True
-    assert failed["extra_profile_units"] == []
+    assert failed["applied"]["profile_written"] is False
+    assert failed["extra_profile_units"] == [retired]
     assert failed["extra_installed_units"] == [retired]
     assert target.read_bytes() == original_content
-    refreshed_profile = profile_path.read_bytes()
-    assert retired not in {item["name"] for item in json.loads(refreshed_profile)["services"]}
+    assert retired in {item["name"] for item in json.loads(profile_path.read_bytes())["services"]}
     assert ["systemctl", "disable", "--now", retired] in calls
     if failure == "delete":
         assert ["sudo", "-n", "rm", "--", str(target)] in calls
@@ -807,15 +809,17 @@ def test_service_drift_retries_retirement_after_failure_and_profile_refresh(
     calls.clear()
     retried = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
 
-    assert retried["before"]["extra_profile_units"] == []
+    assert retried["before"]["extra_profile_units"] == [retired]
     assert retried["before"]["extra_installed_units"] == [retired]
     assert retried["summary"]["status"] == "ok"
     assert retried["apply_errors"] == []
-    assert retried["applied"]["profile_written"] is False
+    assert retried["applied"]["profile_written"] is True
     assert retried["applied"]["retired_units"] == [retired]
     assert retried["extra_installed_units"] == []
     assert retried["changed"] is True
     assert not target.exists()
+    refreshed_profile = profile_path.read_bytes()
+    assert retired not in {item["name"] for item in json.loads(refreshed_profile)["services"]}
     assert ["systemctl", "disable", "--now", retired] in calls
 
     calls.clear()
@@ -858,10 +862,11 @@ def test_service_drift_retires_removed_position_advice_promotion_units(
     for name in retired_units:
         (systemd_root / name).write_text("legacy\n", encoding="utf-8")
     calls: list[list[str]] = []
+    fake_systemd = _fake_systemd_query_runner()
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
         calls.append(list(command))
-        return _fake_systemd_query_runner()(command, **_kwargs)
+        return fake_systemd(command, **_kwargs)
 
     out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=_run_cmd)
     refreshed = json.loads(
@@ -975,6 +980,10 @@ def test_service_drift_repairs_enabled_but_inactive_expected_timer(tmp_path: Pat
                 stdout=f"{state}\n",
                 stderr="",
             )
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+            )
         if command[-3:] == ["enable", "--now", target]:
             active_states[target] = "active"
         if len(command) >= 2 and command[-2] == "is-active":
@@ -991,7 +1000,7 @@ def test_service_drift_repairs_enabled_but_inactive_expected_timer(tmp_path: Pat
     assert out["summary"]["status"] == "ok"
     assert ["systemctl", "enable", "--now", target] in calls
 
-@pytest.mark.parametrize("paused_activation", ["enabled", "disabled", "masked"])
+@pytest.mark.parametrize("paused_activation", ["disabled", "masked"])
 def test_service_drift_preserves_paused_timer_while_updating_definition(
     tmp_path: Path, paused_activation: str,
 ) -> None:
@@ -1001,7 +1010,8 @@ def test_service_drift_preserves_paused_timer_while_updating_definition(
     )
 
     repo, runtime, systemd_root = _drift_roots(tmp_path)
-    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["hk"])
+    target = "options-monitor-tick-hk.timer"
+    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["hk"], paused_units=[target])
     files = {item["relative_path"]: item for item in bundle["files"]}
     profile = json.loads(files["service.profile.json"]["content"])
     (runtime / "service.profile.json").write_text(
@@ -1009,7 +1019,6 @@ def test_service_drift_preserves_paused_timer_while_updating_definition(
         encoding="utf-8",
     )
     _write_systemd_units_from_bundle(bundle, systemd_root)
-    target = "options-monitor-tick-hk.timer"
     other_inactive = "options-monitor-projection-verify.timer"
     expected_target_content = next(
         item["content"]
@@ -1044,6 +1053,10 @@ def test_service_drift_preserves_paused_timer_while_updating_definition(
         if len(command) >= 2 and command[-2] == "is-active":
             return subprocess.CompletedProcess(
                 command, 0, stdout="active\n", stderr=""
+            )
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
             )
         if "show" in command and "--property=Result" in command:
             return subprocess.CompletedProcess(
@@ -1135,6 +1148,10 @@ def test_service_drift_removes_legacy_cursor_binding_without_resuming_paused_tim
         old_profile["secret_credentials"]["service_credentials"][service_name].append(
             "bot.cursor_hmac_key"
         )
+    old_profile["paused_units"] = [
+        "options-monitor-auto-close-hk.timer",
+        "options-monitor-tick-hk.timer",
+    ]
     (runtime / "service.profile.json").write_text(
         json.dumps(old_profile, ensure_ascii=False, indent=2) + "\n",
         encoding="utf-8",
@@ -1181,6 +1198,10 @@ def test_service_drift_removes_legacy_cursor_binding_without_resuming_paused_tim
                 3 if state == "inactive" else 0,
                 stdout=f"{state}\n",
                 stderr="",
+            )
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
             )
         if "show" in command and "--property=Result" in command:
             return subprocess.CompletedProcess(command, 0, stdout="success\n", stderr="")
@@ -1368,10 +1389,11 @@ def test_service_drift_retires_legacy_quality_http_and_keeps_local_quality(tmp_p
     dropin.parent.mkdir()
     dropin.write_text("[Service]\nLoadCredentialEncrypted=om-quality-read-token:/old/token\n")
     calls = []
+    fake_systemd = _fake_systemd_query_runner()
 
     def run_cmd(command, **_kwargs):
         calls.append(list(command))
-        return _fake_systemd_query_runner()(command, **_kwargs)
+        return fake_systemd(command, **_kwargs)
 
     out = _drift_at(repo, runtime, systemd_root, confirm=True, run_cmd=run_cmd)
     refreshed = json.loads((runtime / "service.profile.json").read_text())
@@ -1459,8 +1481,8 @@ def test_service_upgrade_verify_returns_compact_read_only_summary(tmp_path: Path
 
     out = service_upgrade_verify(repo_root=current, runtime_root=runtime, check_latest=False)
 
-    assert out["ok"] is True
-    assert out["status"] == "ok"
+    assert out["ok"] is False
+    assert out["status"] == "attention_required"
     assert out["repo_root"] == str(current)
     assert out["repo_root_resolved"] == str(release)
     assert out["version"]["current"] == "1.2.3"
@@ -1468,7 +1490,8 @@ def test_service_upgrade_verify_returns_compact_read_only_summary(tmp_path: Path
     assert out["config"]["us"]["ok"] is True
     assert out["config"]["hk"]["freshness_ok"] is True
     assert "event_source" not in out
-    assert out["services"]["status"] == "unknown"
+    assert out["services"]["status"] == "insufficient_evidence"
+    assert out["services"]["ok"] is False
     assert out["upgrade"] == {"available": False, "has_status_record": False, "last_status": None}
 
     write_upgrade_status(
@@ -1482,10 +1505,23 @@ def test_service_upgrade_verify_returns_compact_read_only_summary(tmp_path: Path
             "updated_at": "2026-06-09T00:00:00Z",
             "symlink_switched": True,
             "config_rebuilt": True,
+            "service_health": {
+                "ok": True,
+                "status": "ok",
+                "checked": 1,
+                "active": 1,
+                "failed": 0,
+                "checks": [
+                    {"service": "options-monitor-trade-intake.service", "check": "is-active", "ok": True},
+                ],
+            },
         },
     )
 
     with_status = service_upgrade_verify(repo_root=current, runtime_root=runtime, check_latest=False)
+    assert with_status["ok"] is True
+    assert with_status["status"] == "ok"
+    assert with_status["services"]["status"] == "ok"
     assert with_status["version"]["upgrade_available"] is None
     assert with_status["upgrade"]["available"] is True
     assert with_status["upgrade"]["has_status_record"] is True
@@ -1645,7 +1681,7 @@ def test_upgrade_activation_snapshot_captures_only_preexisting_paused_timers(
         observed_calls.append(dict(kwargs))
         return {
             "activation_states": {
-                "options-monitor-tick-hk.timer": "enabled",
+                "options-monitor-tick-hk.timer": "disabled",
                 "options-monitor-tick-us.timer": "enabled",
                 "options-monitor-quality-refresh.timer": "disabled",
                 "options-monitor-feishu-agent-credential.service": "disabled",
@@ -1662,17 +1698,16 @@ def test_upgrade_activation_snapshot_captures_only_preexisting_paused_timers(
     snapshot = service_upgrade_module.capture_preserved_timer_activation_states(
         repo_root=tmp_path / "current",
         runtime_root=tmp_path / "runtime",
-        profile={"service_provider": "systemd"},
+        profile={
+            "service_provider": "systemd",
+            "paused_units": ["options-monitor-tick-hk.timer", "options-monitor-quality-refresh.timer"],
+        },
         run_cmd=lambda *_args, **_kwargs: None,
     )
 
     assert snapshot == {
-        "options-monitor-quality-refresh.timer": {
-            "activation_state": "disabled",
-            "active_state": "active",
-        },
         "options-monitor-tick-hk.timer": {
-            "activation_state": "enabled",
+            "activation_state": "disabled",
             "active_state": "inactive",
         },
     }
@@ -1711,7 +1746,7 @@ def test_upgrade_activation_snapshot_fails_closed_when_timer_state_is_unknown(
         service_upgrade_module.capture_preserved_timer_activation_states(
             repo_root=tmp_path / "current",
             runtime_root=tmp_path / "runtime",
-            profile={"service_provider": "systemd"},
+            profile={"service_provider": "systemd", "paused_units": [target]},
             run_cmd=lambda *_args, **_kwargs: None,
         )
 
@@ -1737,6 +1772,7 @@ def test_service_upgrade_reuses_paused_timer_snapshot_for_compensation(
     target = "options-monitor-tick-hk.timer"
     profile = {
         "service_provider": "systemd",
+        "paused_units": [target],
         "services": [{"name": target}],
     }
     (runtime / "service.profile.json").write_text(
@@ -1750,7 +1786,7 @@ def test_service_upgrade_reuses_paused_timer_snapshot_for_compensation(
         if not kwargs.get("confirm"):
             transition_events.append("capture")
             return {
-                "activation_states": {target: "enabled"},
+                "activation_states": {target: "disabled"},
                 "active_states": {target: "inactive"},
             }
         confirmed_count = sum(bool(item.get("confirm")) for item in drift_calls)
@@ -1837,7 +1873,7 @@ def test_service_upgrade_reuses_paused_timer_snapshot_for_compensation(
 
     expected_snapshot = {
         target: {
-            "activation_state": "enabled",
+            "activation_state": "disabled",
             "active_state": "inactive",
         }
     }
@@ -1870,7 +1906,7 @@ def test_service_upgrade_preview_reports_preserved_timer_snapshot(
     current.symlink_to(current_release, target_is_directory=True)
     runtime = tmp_path / "runtime"
     runtime.mkdir()
-    target = "options-monitor-upgrade.timer"
+    target = "options-monitor-tick-us.timer"
     profile = {
         "service_provider": "systemd",
         "services": [{"name": target}],
@@ -1911,11 +1947,9 @@ def test_service_upgrade_preview_reports_preserved_timer_snapshot(
     assert out["operations"] == []
 
 
-@pytest.mark.parametrize("auto", [False, True])
 def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
     monkeypatch,
     tmp_path: Path,
-    auto: bool,
 ) -> None:
     from src.application.service_upgrade import service_upgrade
 
@@ -1956,13 +1990,11 @@ def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
         repo_root=current,
         runtime_root=runtime,
         releases_root=releases,
-        auto=auto,
         run_cmd=_run_cmd,
     )
     assert dry["status"] == "dry_run"
     assert dry["changed"] is False
     assert dry["repo_root_is_symlink"] is True
-    assert dry["auto"] is auto
     assert dry["warnings"] == []
     assert current.resolve() == v100.resolve()
 
@@ -1971,13 +2003,11 @@ def test_service_upgrade_dry_run_and_confirm_switches_current_symlink(
         runtime_root=runtime,
         releases_root=releases,
         confirm=True,
-        auto=auto,
         run_cmd=_run_cmd,
     )
 
     assert out["status"] == "upgraded"
     assert out["changed"] is True
-    assert out["auto"] is auto
     assert current.resolve() == (releases / "1.0.1").resolve()
     cache_repo = install / "_cache" / "git" / "options-monitor.git"
     assert ["git", "clone", "--mirror", "--origin", "origin", "https://github.com/example/options-monitor.git", str(cache_repo)] in calls
@@ -2394,7 +2424,6 @@ def test_service_upgrade_restart_failure_is_non_success_and_restores_previous_sy
         runtime_root=runtime,
         releases_root=releases,
         confirm=True,
-        auto=True,
         run_cmd=_run_cmd,
     )
 
@@ -2780,9 +2809,11 @@ def test_service_upgrade_rebuild_failure_fails_before_switch_with_remediation(tm
     assert any(item.startswith("manual_rebuild: ") for item in out["remediation"])
     assert ["systemctl", "restart", "options-monitor-trade-intake.service"] not in calls
 
-def test_service_upgrade_uses_yaml_authoring_source_for_runtime_rebuild(tmp_path: Path) -> None:
+def test_service_upgrade_uses_yaml_authoring_source_for_runtime_rebuild(monkeypatch, tmp_path: Path) -> None:
     from src.application.config_yaml import build_yaml_runtime_config_file
     from src.application.service_upgrade import service_upgrade
+
+    monkeypatch.setenv("OM_SYSTEMD_UNIT_ROOT", str(tmp_path / "systemd"))
 
     install = tmp_path / "opt" / "options-monitor"
     releases = install / "releases"
@@ -2887,9 +2918,11 @@ markets:
     refreshed_profile = json.loads((runtime / "service.profile.json").read_text(encoding="utf-8"))
     assert refreshed_profile["config_authoring"]["config_yaml"] == str(config_yaml)
 
-def test_service_upgrade_post_switch_config_validation_failure_restores_symlink_and_bundle(tmp_path: Path) -> None:
+def test_service_upgrade_post_switch_config_validation_failure_restores_symlink_and_bundle(monkeypatch, tmp_path: Path) -> None:
     from src.application.service_upgrade import service_upgrade
 
+    monkeypatch.setenv("OM_SYSTEMD_UNIT_ROOT", str(tmp_path / "systemd"))
+    fake_systemd = _fake_systemd_query_runner()
     install = tmp_path / "opt" / "options-monitor"
     releases = install / "releases"
     v100 = releases / "1.0.0"
@@ -2946,7 +2979,7 @@ def test_service_upgrade_post_switch_config_validation_failure_restores_symlink_
         if command[:4] == ["./om", "config", "validate", "--config-path"] and command[4] == str(us_runtime) and current.resolve().name == "1.0.1":
             return subprocess.CompletedProcess(command, 1, stdout="", stderr="target validation failed")
         _fake_dependency_wheel(command)
-        return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
+        return fake_systemd(command, **_kwargs)
 
     out = service_upgrade(
         repo_root=current,
@@ -3107,8 +3140,10 @@ def test_service_upgrade_coerces_release_entity_repo_root_to_current_symlink(mon
     assert current.resolve() == (releases / "1.0.1").resolve()
 
 @pytest.mark.parametrize("restart_services", [False, True])
-def test_service_upgrade_cleanup_after_success_deletes_older_releases(tmp_path: Path, restart_services: bool) -> None:
+def test_service_upgrade_cleanup_after_success_deletes_older_releases(monkeypatch, tmp_path: Path, restart_services: bool) -> None:
     from src.application.service_upgrade import service_upgrade
+
+    monkeypatch.setenv("OM_SYSTEMD_UNIT_ROOT", str(tmp_path / "systemd"))
 
     install = tmp_path / "opt" / "options-monitor"
     releases = install / "releases"
@@ -3273,6 +3308,7 @@ def test_service_rollback_preserves_paused_timer_snapshot(
     profile = {
         "service_provider": "systemd",
         "services": [{"name": target}],
+        "paused_units": [target],
     }
     (runtime / "service.profile.json").write_text(
         json.dumps(profile), encoding="utf-8"
@@ -3286,7 +3322,7 @@ def test_service_rollback_preserves_paused_timer_snapshot(
         if not kwargs.get("confirm"):
             transition_events.append("capture")
             return {
-                "activation_states": {target: "enabled"},
+                "activation_states": {target: "disabled"},
                 "active_states": {target: "inactive"},
             }
         return {
@@ -3316,7 +3352,7 @@ def test_service_rollback_preserves_paused_timer_snapshot(
     monkeypatch.setattr(service_upgrade_module, "service_drift", _service_drift)
 
     child_snapshot = {
-        "options-monitor-target-only.timer": {
+        target: {
             "activation_state": "disabled", "active_state": "inactive",
         }
     }
@@ -3328,6 +3364,10 @@ def test_service_rollback_preserves_paused_timer_snapshot(
             and "detect_retired_plugin_distributions" in str(command[4])
         ):
             return subprocess.CompletedProcess(command, 0, stdout="", stderr="")
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+            )
         child_calls.append(list(command))
         if child_error:
             return subprocess.CompletedProcess(command, 2, stdout=json.dumps({
@@ -3336,7 +3376,15 @@ def test_service_rollback_preserves_paused_timer_snapshot(
             }), stderr="unknown option --preserve-activation-state")
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
             "tool_name": "service.drift", "ok": True,
-            "data": {"summary": {"status": "ok", "ok": True}, "preserved_activation_states": child_snapshot},
+            "data": {
+                "checked": True,
+                "supported": True,
+                "provider": "systemd",
+                "summary": {"status": "ok", "ok": True},
+                "activation_states": {target: "disabled"},
+                "active_states": {target: "inactive"},
+                "preserved_activation_states": child_snapshot,
+            },
         }), stderr="")
 
     if child_error:
@@ -3359,13 +3407,15 @@ def test_service_rollback_preserves_paused_timer_snapshot(
     confirmed_calls = [item for item in drift_calls if item.get("confirm")]
     assert transition_events[:2] == ["capture", "prepare"]
     assert confirmed_calls == []
-    assert child_calls == [[
+    assert len(child_calls) == 1
+    assert child_calls[0][:10] == [
         str(v100 / "om"), "service", "drift",
         "--repo-root", str(current),
         "--runtime-root", str(runtime),
         "--profile-path", str(runtime / "service.profile.json"),
-        "--confirm", "--preserve-activation-state",
-    ]]
+        "--confirm",
+    ]
+    assert "--preserved-activation-file" in child_calls[0]
     assert out["activation_policy"] == "preserve-existing"
     assert out["preserved_activation_units"] == [target]
     if child_error:
@@ -3378,15 +3428,7 @@ def test_service_rollback_preserves_paused_timer_snapshot(
 
     assert out["status"] == "rolled_back"
     assert current.resolve() == v100.resolve()
-    assert out["preserved_activation_state_difference"] == {
-        "before_switch": {
-            target: {
-                "activation_state": "enabled",
-                "active_state": "inactive",
-            }
-        },
-        "reconcile": child_snapshot,
-    }
+    assert "preserved_activation_state_difference" not in out
 
 
 @pytest.mark.parametrize("confirm", [False, True])
@@ -3400,7 +3442,19 @@ def test_rollback_identity_rejects_invalid_target(transition_case, monkeypatch, 
     from src.application import service_upgrade as upgrade
 
     case = transition_case()
-    case.status.write_text(json.dumps({"current_version": target if implicit else "1.0.0"}))
+    case.status.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "upgraded",
+                "confirmed": True,
+                "changed": True,
+                "symlink_switched": True,
+                "current_version": target if implicit else "1.0.0",
+                "target_version": "1.0.1",
+            }
+        )
+    )
     session = case.runtime / "output_shared/state/pi_sessions.sqlite3"
     session.parent.mkdir(parents=True)
     session.write_bytes(b"isolated-session-sentinel")
@@ -3501,7 +3555,19 @@ def test_rollback_identity_admits_supported_versions(transition_case, target, im
     version = target.strip().removeprefix("v")
     release = case.releases / version
     _write_upgrade_release_skeleton(release, version)
-    case.status.write_text(json.dumps({"current_version": target}))
+    case.status.write_text(
+        json.dumps(
+            {
+                "ok": True,
+                "status": "upgraded",
+                "confirmed": True,
+                "changed": True,
+                "symlink_switched": True,
+                "current_version": target,
+                "target_version": "1.0.1",
+            }
+        )
+    )
     before = case.snapshot()
     out = case.invoke("rollback", None if implicit else target, confirm=confirm)
     data = out["data"]
@@ -3613,7 +3679,15 @@ def test_service_rollback_switches_current_symlink(tmp_path: Path) -> None:
     session_db.write_bytes(session_sentinel)
     write_upgrade_status(
         runtime_root=runtime,
-        payload={"status": "upgraded", "current_version": "1.0.0", "target_version": "1.0.1"},
+        payload={
+            "ok": True,
+            "status": "upgraded",
+            "confirmed": True,
+            "changed": True,
+            "symlink_switched": True,
+            "current_version": "1.0.0",
+            "target_version": "1.0.1",
+        },
     )
 
     dry = service_rollback(repo_root=current, runtime_root=runtime, releases_root=releases)
@@ -3669,6 +3743,10 @@ def test_service_rollback_rebuilds_and_commits_target_runtime_config_bundle(tmp_
     drift_commands: list[list[str]] = []
 
     def _run_cmd(command, **_kwargs):  # type: ignore[no-untyped-def]
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+            )
         if command[:7] == ["./om", "config", "build", "--source", "yaml", "--market", "us"]:
             assert current.resolve() == v101.resolve()
             assert json.loads(us_runtime.read_text(encoding="utf-8")) == {"release": "1.0.1"}
@@ -3679,7 +3757,7 @@ def test_service_rollback_rebuilds_and_commits_target_runtime_config_bundle(tmp_
             drift_commands.append(list(command))
             return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
                 "tool_name": "service.drift", "ok": True,
-                "data": {"summary": {"status": "ok", "ok": True}},
+                "data": {"checked": True, "supported": True, "summary": {"status": "ok", "ok": True}},
             }), stderr="")
         return subprocess.CompletedProcess(command, 0, stdout="ok\n", stderr="")
 
@@ -4156,13 +4234,19 @@ def test_preserved_drift_returns_success_through_public_cli(monkeypatch, capsys,
     repo, runtime, systemd_root = _drift_roots(tmp_path)
     bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["hk"])
     files = {item["relative_path"]: item for item in bundle["files"]}
-    (runtime / "service.profile.json").write_text(files["service.profile.json"]["content"])
-    _write_systemd_units_from_bundle(bundle, systemd_root)
     target = "options-monitor-tick-hk.timer"
+    profile_data = json.loads(files["service.profile.json"]["content"])
+    profile_data["paused_units"] = [target]
+    (runtime / "service.profile.json").write_text(json.dumps(profile_data, ensure_ascii=False))
+    _write_systemd_units_from_bundle(bundle, systemd_root)
     commands = []
 
     def run_cmd(command, **_kwargs):
         commands.append(list(command))
+        if "show" in command and "--property=LoadState,UnitFileState,ActiveState" in command:
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+            )
         if "is-active" in command:
             state = "inactive" if command[-1] == target else "active"
             return subprocess.CompletedProcess(command, 3 if state == "inactive" else 0, stdout=state, stderr="")
@@ -4692,6 +4776,7 @@ def transition_case(monkeypatch, tmp_path):
         profile_path.write_text(json.dumps({
             "service_provider": "systemd", "repo_root": str(current), "runtime_root": str(runtime),
             "generation": "1.0.1", "activation_name": "fixture-1.0.1.timer",
+            "paused_units": ["fixture-1.0.1.timer"],
             "markets": ["us", "hk"],
             "config_paths": {"us": str(configs[0]), "hk": str(configs[1])},
             "config_authoring": {"source": "yaml", "config_yaml": str(authoring), "markets": ["us", "hk"]},
@@ -4761,10 +4846,26 @@ def transition_case(monkeypatch, tmp_path):
                 emit("reconcile")
                 profile = json.loads(profile_path.read_text())
                 snapshot = {profile["activation_name"]: {"activation_state": "disabled", "active_state": "inactive"}}
-                profile.update(generation=current.resolve().name, activation_name=f"fixture-{current.resolve().name}.timer")
+                next_activation = f"fixture-{current.resolve().name}.timer"
+                profile.update(
+                    generation=current.resolve().name,
+                    activation_name=next_activation,
+                    paused_units=[next_activation],
+                )
                 profile_path.write_text(json.dumps(profile))
-                data = {"summary": {"ok": True}, "apply_errors": [], "preserved_activation_states": snapshot}
+                data = {
+                    "checked": True,
+                    "supported": True,
+                    "provider": "systemd",
+                    "summary": {"ok": True},
+                    "apply_errors": [],
+                    "activation_states": {k: "disabled" for k in snapshot},
+                    "active_states": {k: "inactive" for k in snapshot},
+                    "preserved_activation_states": snapshot,
+                }
                 return result(stdout=json.dumps({"tool_name": "service.drift", "ok": True, "data": data}))
+            if command[:1] == ["systemctl"] and command[1] == "show":
+                return result(0, "LoadState=not-found\nUnitFileState=\nActiveState=inactive\n")
             if command[:1] == ["systemctl"] and command[1] in {"restart", "is-active", "is-enabled"}:
                 emit("restart" if command[1] == "restart" else "health")
                 failed = case.failure == "restart" and command[1] == "restart"
@@ -4802,8 +4903,6 @@ def transition_case(monkeypatch, tmp_path):
             if operation == "apply":
                 argv += ["--cache-root", str(root / "cache")]
                 argv += ["--cleanup-keep-releases", str(keep_releases)]
-                if cleanup:
-                    argv += ["--cleanup-after-upgrade"]
             if not restart:
                 argv.append("--no-restart-services")
             if confirm:
@@ -5386,6 +5485,13 @@ def unknown_drift_case(monkeypatch, tmp_path, capsys, request):
         commands.append(command)
         if kwargs != {"capture_output": True, "text": True, "timeout": 60, "check": False}:
             fixture["fail"]("runner kwargs")()
+        if (
+            command[:3] == ["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState"]
+            and command[-1] in {"options-monitor-upgrade.timer", "options-monitor-upgrade.service"}
+        ):
+            return subprocess.CompletedProcess(
+                command, 0, stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n", stderr=""
+            )
         if (len(command) == 3 and command[0] == "systemctl"
                 and command[1] in {"is-enabled", "is-active"} and command[2] in query_units):
             kind, unit = command[1:]
@@ -5422,7 +5528,12 @@ def unknown_drift_case(monkeypatch, tmp_path, capsys, request):
         "run_cmd": run_cmd, "public_check": public_check,
     }
     assert fixture["forbidden"] == []
-    assert fixture["inventory"]() == before
+    after_inventory = {
+        k: v
+        for k, v in fixture["inventory"]().items()
+        if k not in {"runtime/locks", "runtime/locks/upgrade.lock.guard", "runtime/locks/upgrade.lock.owner"}
+    }
+    assert after_inventory == before
 
 
 @pytest.mark.parametrize("query_kind", ["enabled", "active"])
@@ -5456,7 +5567,7 @@ def test_service_drift_unknown_query_through_public_cli(unknown_drift_case, quer
     assert result["changed"] is False and result["operations"] == []
     assert result["write_applied"] is False
     assert command in fixture["commands"]
-    assert all(cmd[1] in {"is-enabled", "is-active"} for cmd in fixture["commands"])
+    assert all(cmd[1] in {"is-enabled", "is-active", "show"} for cmd in fixture["commands"])
 
 
 def test_service_drift_unknown_only_confirm_and_recovery(unknown_drift_case):
@@ -5499,7 +5610,7 @@ def test_service_drift_unknown_only_confirm_and_recovery(unknown_drift_case):
     assert recovered["data"]["activation_unknown_units"] == []
     assert recovered["data"]["summary"]["activation_unknown_count"] == 0
     assert recovered["data"]["manual_actions"] == []
-    assert all(cmd[1] in {"is-enabled", "is-active"} for cmd in fixture["commands"])
+    assert all(cmd[1] in {"is-enabled", "is-active", "show"} for cmd in fixture["commands"])
 
 
 @pytest.mark.parametrize("activation, active", [
@@ -5535,7 +5646,7 @@ def test_service_drift_unknown_activation_isolated_from_known_repairs(unknown_dr
     assert result["apply_errors"] == []
     assert len(result["operations"]) == 1
     assert result["operations"][0]["command"] == ["systemctl", "enable", "--now", known]
-    mutations = [cmd for cmd in fixture["commands"] if cmd[1] not in {"is-enabled", "is-active"}]
+    mutations = [cmd for cmd in fixture["commands"] if cmd[1] not in {"is-enabled", "is-active", "show"}]
     assert mutations == [["systemctl", "enable", "--now", known]]
     assert not any(unknown in action and "enable --now" in action for action in result["before"]["manual_actions"])
 
@@ -5548,12 +5659,19 @@ def test_service_drift_unknown_preserved_activation_remains_unresolved(unknown_d
     fixture = unknown_drift_case
     target = "options-monitor-projection-verify.timer"
     fixture["observed"].update({("is-enabled", target): activation, ("is-active", target): active})
-    out = _drift_at(
-        fixture["repo"], fixture["runtime"], fixture["units"], confirm=True,
-        activation_policy="preserve-existing",
-        preserved_activation_states={target: {"activation_state": "disabled", "active_state": "inactive"}},
-        run_cmd=fixture["run_cmd"],
-    )
+    original_profile = fixture["profile_path"].read_text(encoding="utf-8")
+    profile_with_pause = json.loads(original_profile)
+    profile_with_pause["paused_units"] = [target]
+    fixture["profile_path"].write_text(json.dumps(profile_with_pause), encoding="utf-8")
+    try:
+        out = _drift_at(
+            fixture["repo"], fixture["runtime"], fixture["units"], confirm=True,
+            activation_policy="preserve-existing",
+            preserved_activation_states={target: {"activation_state": "disabled", "active_state": "inactive"}},
+            run_cmd=fixture["run_cmd"],
+        )
+    finally:
+        fixture["profile_path"].write_text(original_profile, encoding="utf-8")
     assert out["summary"]["ok"] is False and out["summary"]["status"] == "error"
     assert out["summary"]["activation_unknown_count"] == 1
     assert out["activation_unknown_units"] == [target]
@@ -5564,7 +5682,7 @@ def test_service_drift_unknown_preserved_activation_remains_unresolved(unknown_d
     assert out["activation_drift_units"] == []
     assert out["changed"] is False and out["operations"] == []
     assert out["applied"]["profile_written"] is False
-    assert all(cmd[1] in {"is-enabled", "is-active"} for cmd in fixture["commands"])
+    assert all(cmd[1] in {"is-enabled", "is-active", "show"} for cmd in fixture["commands"])
 
 
 @pytest.mark.parametrize("unknown_drift_case", ["launchd", "missing-timer"], indirect=True)
@@ -5641,7 +5759,7 @@ def test_published_release_failure_blocks_real_service_apply(monkeypatch, tmp_pa
     assert check["ok"] is False and check["status"] == "upgrade_check_failed"
     assert check["upgrade_available"] is False and check["release_tag"] is None
     out = upgrade.service_upgrade(**args, target_version="1.0.1" if explicit else None,
-                                   confirm=True, auto=True, allow_major=True, run_cmd=runner)
+                                   confirm=True, allow_major=True, run_cmd=runner)
     assert out["ok"] is False and out["status"] == "no_target_version"
     assert out["changed"] is False and out["target_version"] is out["release_tag"] is None
     assert out["check"]["status"] == "upgrade_check_failed"

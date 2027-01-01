@@ -771,12 +771,26 @@ print(json.dumps({{"result": result, "trace": trace}}, default=str))
     result = payload["result"]
     trace = payload["trace"]
 
-    assert trace["ensure_runtime_completed"] is True, (result, trace)
     if deploy_mode == "bundle":
-        assert trace["bundle_validate_runtime_ok"] is True, (result, trace)
-        assert trace["ensure_runtime_installer"] == "runtime_bundle"
-    else:
-        assert trace["ensure_runtime_installer"] == "cache"
+        # Plan B R1-03 intercepts legacy v4.6.124 holding upgrade.lock.guard during
+        # runtime_bundle.validate_runtime (`./om --version --json`), refusing even earlier
+        # before ensure_runtime completes or .om-plugins is touched.
+        assert trace["ensure_runtime_completed"] is False, (result, trace)
+        assert trace["bundle_validate_runtime_ok"] is False, (result, trace)
+        assert result["ok"] is False
+        assert result.get("symlink_switched") is not True
+        error_text = json.dumps(result, ensure_ascii=False)
+        assert "cross_boundary_upgrade_controller_required" in error_text, (
+            result.get("status"),
+            result.get("error"),
+            result.get("message"),
+        )
+        assert _snapshot_invariants(dep) == before
+        assert _snapshot_tree_digests(dep["releases"] / ".om-plugins") == before_stores
+        return
+
+    assert trace["ensure_runtime_completed"] is True, (result, trace)
+    assert trace["ensure_runtime_installer"] == "cache"
 
     assert result["ok"] is False
     assert result.get("symlink_switched") is not True
@@ -1019,13 +1033,25 @@ print(json.dumps({{"result": result, "trace": trace}}, default=str))
     result = payload["result"]
     trace = payload["trace"]
 
+    if deploy_mode == "bundle":
+        # Plan B R1-03 intercepts legacy v4.6.124 holding upgrade.lock.guard during
+        # runtime_bundle.validate_runtime (`./om --version --json`), refusing even earlier
+        # before ensure_runtime completes or .om-plugins is touched.
+        assert trace["ensure_runtime_completed"] is False, (result, trace)
+        assert trace["bundle_validate_runtime_ok"] is False, (result, trace)
+        assert trace["validate_target_managed_entered"] is False
+        if not preseed_target_receipt:
+            assert trace["target_plugin_dir_exists"] is False
+        assert result["ok"] is False
+        assert result.get("symlink_switched") is not True
+        assert "cross_boundary_upgrade_controller_required" in json.dumps(result, ensure_ascii=False)
+        assert _snapshot_invariants(dep) == before
+        assert _snapshot_tree_digests(dep["releases"] / ".om-plugins") == before_stores
+        return
+
     # Full runtime preparation & validation genuinely succeeded before managed-plugin refusal!
     assert trace["ensure_runtime_completed"] is True, (result, trace)
-    if deploy_mode == "bundle":
-        assert trace["bundle_validate_runtime_ok"] is True, (result, trace)
-        assert trace["ensure_runtime_installer"] == "runtime_bundle"
-    else:
-        assert trace["ensure_runtime_installer"] == "cache"
+    assert trace["ensure_runtime_installer"] == "cache"
 
     # Anti-false-positive: catalog & wheel validation both succeeded!
     assert trace["catalog_validated"] is True, (result.get("status"), result.get("error"), result.get("message"), trace)

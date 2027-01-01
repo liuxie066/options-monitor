@@ -122,8 +122,77 @@ def _systemd_status_payload(name: str, fields: dict[str, str], *, enabled: bool 
         }
     unit_result = str(fields.get("Result") or "").strip()
     exec_main_status = str(fields.get("ExecMainStatus") or "").strip()
+    unit_file_state = str(fields.get("UnitFileState") or "").strip().lower()
+    active_state = value.lower()
     is_service_unit = str(name or "").strip().endswith(".service")
-    if value in {"active", "reloading", "refreshing"}:
+    is_timer_unit = str(name or "").strip().endswith(".timer")
+    if is_timer_unit:
+        disabled_file = unit_file_state in {"disabled", "masked", "masked-runtime"}
+        valid_file_states = {
+            "enabled", "enabled-runtime", "linked", "linked-runtime", "alias",
+            "static", "indirect", "generated", "transient",
+            "disabled", "masked", "masked-runtime",
+        }
+        if active_state == "failed":
+            status_val, timer_state, rc = "warn", "failed", 3
+        elif not unit_file_state or unit_file_state not in valid_file_states:
+            payload = {
+                "status": "unknown",
+                "command": command,
+                "reason": "probe_failed",
+                "stdout": value,
+                "stderr": "",
+                "active_state": active_state or "unknown",
+                "unit_file_state": unit_file_state or "unknown",
+                "timer_state": "unobserved",
+            }
+            if unit_result:
+                payload["result"] = unit_result
+            if exec_main_status:
+                payload["exec_main_status"] = exec_main_status
+            return payload
+        elif active_state in {"activating", "reloading", "refreshing", "deactivating"}:
+            if disabled_file:
+                status_val, timer_state, rc = "warn", "intent_conflict", 3
+            else:
+                status_val, timer_state, rc = "transient", "transient", 0
+        elif active_state == "active":
+            if disabled_file:
+                status_val, timer_state, rc = "warn", "intent_conflict", 3
+            else:
+                status_val, timer_state, rc = "ok", "active", 0
+        elif active_state == "inactive":
+            status_val, timer_state, rc = "warn", "inactive", 3
+        else:
+            payload = {
+                "status": "unknown",
+                "command": command,
+                "reason": "probe_failed",
+                "stdout": value,
+                "stderr": "",
+                "active_state": active_state,
+                "timer_state": "unobserved",
+            }
+            if unit_file_state:
+                payload["unit_file_state"] = unit_file_state
+            return payload
+        payload = {
+            "status": status_val,
+            "command": command,
+            "returncode": rc,
+            "stdout": value,
+            "stderr": "",
+            "active_state": active_state,
+            "timer_state": timer_state,
+        }
+        if unit_file_state:
+            payload["unit_file_state"] = unit_file_state
+        if unit_result:
+            payload["result"] = unit_result
+        if exec_main_status:
+            payload["exec_main_status"] = exec_main_status
+        return payload
+    if active_state in {"active", "reloading", "refreshing"}:
         if is_service_unit and not unit_result:
             payload = {
                 "status": "unknown",
@@ -151,6 +220,8 @@ def _systemd_status_payload(name: str, fields: dict[str, str], *, enabled: bool 
         "stdout": value,
         "stderr": "",
     }
+    if unit_file_state:
+        payload["unit_file_state"] = unit_file_state
     if unit_result:
         payload["result"] = unit_result
     if exec_main_status:
@@ -167,8 +238,14 @@ _SHARED_TIMER_NAMES = frozenset(
         "options-monitor-quality-refresh.timer",
         "options-monitor-runtime-status.timer",
         "options-monitor-trade-intake-heartbeat.timer",
-        "options-monitor-upgrade.timer",
         "options-monitor-futu-update.timer",
+    }
+)
+RETIRED_AUTO_UPGRADE_UNITS = frozenset(
+    {
+        "options-monitor-upgrade.timer",
+        "options-monitor-upgrade.service",
+        "com.options-monitor.upgrade",
     }
 )
 
@@ -183,8 +260,6 @@ AUTO_CLOSE_SYSTEMD_CALENDARS = {
 }
 PROJECTION_VERIFY_SYSTEMD_CALENDAR = "*-*-* 09:30:00 Asia/Shanghai"
 PROJECTION_VERIFY_LAUNCHD_CALENDAR = {"Hour": 9, "Minute": 30}
-AUTO_UPGRADE_SYSTEMD_CALENDAR = "*-*-* 06:10:00 Asia/Shanghai"
-AUTO_UPGRADE_LAUNCHD_CALENDAR = {"Hour": 6, "Minute": 10}
 DEFAULT_OPEND_EXECUTABLE = "FutuOpenD"
 OPEND_UPGRADE_SERVICE = "options-monitor-futu-update.service"
 OPEND_UPGRADE_TIMER = "options-monitor-futu-update.timer"
@@ -426,8 +501,31 @@ _MANAGED_SYSTEMD_TIMERS: frozenset[str] = frozenset(
     | {
         "options-monitor-position-advice-promotion.timer",
         "options-monitor-ai-evidence-collector.timer",
+        "options-monitor-upgrade.timer",
     }
 )
+
+
+def strip_retired_auto_upgrade_from_profile(profile: dict[str, Any]) -> dict[str, Any]:
+    """Return a copy of profile with retired scheduled auto-upgrade fields and units removed."""
+    cleaned = dict(profile)
+    cleaned.pop("auto_upgrade", None)
+    raw_services = cleaned.get("services")
+    if isinstance(raw_services, list):
+        cleaned["services"] = [
+            item
+            for item in raw_services
+            if str(item.get("name") if isinstance(item, dict) else item or "").strip()
+            not in RETIRED_AUTO_UPGRADE_UNITS
+        ]
+    raw_paused = cleaned.get("paused_units")
+    if isinstance(raw_paused, list):
+        cleaned["paused_units"] = [
+            str(item).strip()
+            for item in raw_paused
+            if str(item or "").strip() and str(item or "").strip() not in RETIRED_AUTO_UPGRADE_UNITS
+        ]
+    return cleaned
 MANAGED_SYSTEMD_UNIT_ROLES: dict[str, ManagedSystemdUnitRole] = {
     **{name: "timer" for name in sorted(_MANAGED_SYSTEMD_TIMERS)},
     **{
@@ -1125,7 +1223,7 @@ def build_service_profile(
     env_file: Path | None = None,
     deploy_user: str | None = None,
     deploy_home: Path | None = None,
-    auto_upgrade_enabled: bool = False,
+    paused_units: list[str] | None = None,
     opend: dict[str, Any] | None = None,
     feishu_ws: dict[str, Any] | None = None,
     wechat_clawbot: dict[str, Any] | None = None,
@@ -1194,11 +1292,15 @@ def build_service_profile(
             "command_prefix": ["systemctl"],
             "services": restartable_services,
         }
-    if auto_upgrade_enabled:
-        profile["auto_upgrade"] = {
-            "enabled": True,
-            "schedule_beijing": "06:10",
-        }
+    if paused_units is not None:
+        normalized_paused = sorted(
+            {
+                str(unit).strip()
+                for unit in paused_units
+                if str(unit or "").strip() and str(unit or "").strip() not in RETIRED_AUTO_UPGRADE_UNITS
+            }
+        )
+        profile["paused_units"] = normalized_paused
     if opend is not None:
         profile["opend"] = dict(opend)
     if feishu_ws is not None:
@@ -1226,7 +1328,7 @@ def render_service_bundle(
     deploy_home: str | Path | None = None,
     use_default_deploy_user: bool = True,
     timeout_seconds: int = DEFAULT_TIMEOUT_SECONDS,
-    include_auto_upgrade: bool = False,
+    paused_units: list[str] | None = None,
     opend_upgrade_units: list[str] | None = None,
     opend_upgrade_send_receipt: bool = False,
     include_opend: bool = False,
@@ -1279,7 +1381,7 @@ def render_service_bundle(
     opend_executable_value = str(opend_executable or DEFAULT_OPEND_EXECUTABLE).strip() or DEFAULT_OPEND_EXECUTABLE
     account_values = normalize_accounts(accounts)
     market_values = normalize_markets(markets)
-    config_default_root = runtime if include_auto_upgrade else None
+    config_default_root = None
     config_by_market = {
         market: _config_path_for_market(
             market,
@@ -1874,48 +1976,6 @@ def render_service_bundle(
                 service_name=OPEND_UPGRADE_TIMER,
             )
 
-        if include_auto_upgrade:
-            upgrade_service = "options-monitor-upgrade.service"
-            upgrade_timer = "options-monitor-upgrade.timer"
-            upgrade_args = [
-                om,
-                "update",
-                "apply",
-                "--repo-root",
-                str(repo),
-                "--runtime-root",
-                str(runtime),
-                "--auto",
-                "--confirm",
-                "--preserve-activation-state",
-            ]
-            add(
-                f"systemd/{upgrade_service}",
-                _systemd_unit(
-                    description="Options Monitor release upgrade",
-                    repo_root=repo,
-                    runtime_root=runtime,
-                    env_file=env_file_path,
-                    deploy_user=systemd_user,
-                    deploy_home=systemd_home,
-                    exec_args=upgrade_args,
-                ),
-                install_path=f"/etc/systemd/system/{upgrade_service}",
-                kind="systemd_service",
-                service_name=upgrade_service,
-            )
-            add(
-                f"systemd/{upgrade_timer}",
-                _systemd_timer(
-                    description="Options Monitor release upgrade timer",
-                    unit_name=upgrade_service,
-                    calendar=AUTO_UPGRADE_SYSTEMD_CALENDAR,
-                ),
-                install_path=f"/etc/systemd/system/{upgrade_timer}",
-                kind="systemd_timer",
-                service_name=upgrade_timer,
-            )
-
         if include_feishu_ws:
             assert feishu_ws_config_key_value is not None
             ws_service = "options-monitor-feishu-ws.service"
@@ -2218,36 +2278,6 @@ def render_service_bundle(
             kind="launchd_plist",
             service_name=status_label,
         )
-        if include_auto_upgrade:
-            upgrade_label = "com.options-monitor.upgrade"
-            upgrade_args = [
-                om,
-                "update",
-                "apply",
-                "--repo-root",
-                str(repo),
-                "--runtime-root",
-                str(runtime),
-                "--auto",
-                "--confirm",
-                "--preserve-activation-state",
-            ]
-            add(
-                f"launchd/{upgrade_label}.plist",
-                _launchd_plist(
-                    label=upgrade_label,
-                    repo_root=repo,
-                    runtime_root=runtime,
-                    program_args=upgrade_args,
-                    log_root=log_root,
-                    env_file=env_file_path,
-                    start_calendar_interval=AUTO_UPGRADE_LAUNCHD_CALENDAR,
-                ),
-                install_path=f"~/Library/LaunchAgents/{upgrade_label}.plist",
-                kind="launchd_plist",
-                service_name=upgrade_label,
-            )
-
         if include_feishu_ws:
             assert feishu_ws_config_key_value is not None
             ws_label = "com.options-monitor.feishu-ws"
@@ -2337,7 +2367,7 @@ def render_service_bundle(
         env_file=env_file_path,
         deploy_user=systemd_user,
         deploy_home=systemd_home,
-        auto_upgrade_enabled=bool(include_auto_upgrade),
+        paused_units=paused_units,
         opend=_opend_profile(target_key, opend_service_plans),
         feishu_ws={
             "enabled": True,
@@ -2699,6 +2729,21 @@ def service_status_from_profile(
         "services": normalized_services,
         "status_checked": bool(include_status),
     }
+    if isinstance(profile.get("markets"), list):
+        out["markets"] = [str(m).strip().lower() for m in profile["markets"] if str(m or "").strip()]
+    if isinstance(profile.get("paused_units"), list):
+        out["paused_units"] = sorted(
+            {
+                str(unit).strip()
+                for unit in profile["paused_units"]
+                if str(unit or "").strip() and str(unit or "").strip() not in RETIRED_AUTO_UPGRADE_UNITS
+            }
+        )
+    if (
+        isinstance(profile.get("auto_upgrade"), dict)
+        or any(item["name"] in RETIRED_AUTO_UPGRADE_UNITS for item in normalized_services)
+    ):
+        out["has_retired_auto_upgrade"] = True
     if has_group_query_deployment(profile):
         out["manual_review_required"] = GROUP_QUERY_REVIEW
     if not include_status:
@@ -3051,18 +3096,17 @@ def render_service_bundle_from_profile(
     secret_credentials = secret_credentials_raw if isinstance(secret_credentials_raw, dict) else {}
     services = _service_names_from_profile(profile)
     opend_upgrade = profile.get("opend_upgrade") or {}
-    auto_upgrade_raw = profile.get("auto_upgrade")
-    auto_upgrade_explicit = (
-        auto_upgrade_raw.get("enabled")
-        if isinstance(auto_upgrade_raw, dict) and "enabled" in auto_upgrade_raw
-        else None
-    )
-    if auto_upgrade_explicit is not None:
-        include_auto_upgrade = bool(auto_upgrade_explicit)
-    else:
-        include_auto_upgrade = bool(
-            "options-monitor-upgrade.timer" in services
-            or "com.options-monitor.upgrade" in services
+    raw_paused = profile.get("paused_units")
+    paused_units: list[str] | None = None
+    if raw_paused is not None:
+        if not isinstance(raw_paused, list) or any(not isinstance(item, str) or not item.strip() for item in raw_paused):
+            raise ValueError("paused_units must be a list of non-empty unit names")
+        paused_units = sorted(
+            {
+                item.strip()
+                for item in raw_paused
+                if item.strip() not in RETIRED_AUTO_UPGRADE_UNITS
+            }
         )
     include_feishu_ws = bool(
         feishu_ws.get("enabled")
@@ -3103,7 +3147,7 @@ def render_service_bundle_from_profile(
         "deploy_home": profile.get("deploy_home"),
         "use_default_deploy_user": False,
         "timeout_seconds": profile.get("timeout_seconds", DEFAULT_TIMEOUT_SECONDS),
-        "include_auto_upgrade": include_auto_upgrade,
+        "paused_units": paused_units,
         "opend_upgrade_units": opend_upgrade.get("units"),
         "opend_upgrade_send_receipt": bool(opend_upgrade.get("send_receipt")),
         "include_opend": include_opend,

@@ -320,6 +320,28 @@ def test_stage2_blocks_unmigrated_inert_yaml_then_migrate_upgrade_verify_and_rol
     )
     assert len(post) == 2
     assert {item["market"] for item in post} == {"us", "hk"}
+    upgrade._update_manifest_state(commit.get("manifest_path"), state="completed")
+    upgrade.write_upgrade_status(
+        runtime_root=env["runtime"],
+        payload={
+            "ok": True,
+            "status": "upgraded",
+            "current_version": OLD_VERSION,
+            "target_version": TARGET_VERSION,
+            "symlink_switched": True,
+            "config_rebuilt": True,
+            "service_health": {
+                "ok": True,
+                "status": "ok",
+                "checked": 1,
+                "active": 1,
+                "failed": 0,
+                "checks": [
+                    {"service": "options-monitor-trade-intake.service", "check": "is-active", "ok": True},
+                ],
+            },
+        },
+    )
 
     # 5. Independently verify active version, identity, freshness, and absence of combo_yield / combo_reconciliation.
     verify = upgrade.service_upgrade_verify(

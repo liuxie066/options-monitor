@@ -534,8 +534,9 @@ confirmed 升级/回滚先取得该 guard，再绑定 current、版本、profile
 `files` 的键是相对于 `/etc/systemd/system` 的改写路径，每项含现有文件的 `before` 和
 已审阅目标内容的 `after` SHA-256。先准备并核验已发布的目标源码和解释器，升级入口复用
 `liuxie` 的升级器，仅在本次执行期间代理清单内的修改和 systemd 重启。入口排除两套外部 OpenD。
-外置插件目录参数已随全内置收编退役，升级计划仅接受 `from`、`to`、`profile_sha256`、`files` 四个字段。
-如果预览要求新增、退役、启用服务或变更特殊文件权限，入口会在切换前拒绝升级。
+外置插件目录参数已随全内置收编退役，升级计划仅接受 `from`、`to`、`profile_sha256`、`files` 以及可选的 `retire` 字段。
+其中 `retire` 必须成对完整声明已退役的定时自升级单元（`options-monitor-upgrade.timer` 与 `options-monitor-upgrade.service`）及其现网精确 `before` SHA-256（若残缺重试时其中一项已删，须显式标为 `"absent"` 并经 `LoadState=not-found` 核实；拒绝无配对声明的任意单项退役），并在代理内仅开放对应的 `systemctl disable --now`、`rm --` 与 `systemctl daemon-reload`（仍严禁触碰外部 OpenD）。
+如果预览要求新增、退役计划外单元、启用服务或变更特殊文件权限，入口会在切换前拒绝升级。
 旧版飞书凭据物化单元会触发额外启动，仅使用没有该单元改写的升级计划。
 确认时入口在读取计划和重新预检前取得项目原有的升级锁。若 `runtime/locks` 已存在但
 `upgrade.lock.guard` 尚未初始化，入口独占创建权限为 0600、归部署用户所有的 guard 后取锁；
@@ -554,13 +555,13 @@ profile 更新保留原账号声明，不把渲染默认值变成退役归属证
 
 升级会根据 `/var/lib/options-monitor/service.profile.json` 里的 `markets` / `config_paths` 重建 runtime config。profile 必须记录 `config_authoring.source=yaml` 和 `config_authoring.config_yaml`，升级时执行 `./om config build --source yaml --config-yaml <path>` 重建对应 market 的 runtime config。旧 profile 缺少 YAML authoring source 时会 fail closed；直接建立 `config.yaml`，再执行 `service render --config-yaml <path>`。切换 symlink 前缺失来源或 rebuild/validate 失败时会在 `upgrade_status.json` 写入 remediation。切换 symlink 后会再用 current symlink 重建/校验一次，保证 tick 看到的 runtime config freshness 与当前代码一致。
 
-systemd 目标切换 symlink 后会执行 service drift reconcile：当前 release 的 `render_service_bundle()` 是期望状态，旧 profile 只提供账号、市场、env file、deploy user、Feishu WS、auto-upgrade 和已显式收编的 Feishu Agent credential 等部署意图。reconcile 会写入缺失的 systemd unit/profile 和 profile-owned helper/drop-in、修复 helper 模式、`daemon-reload`，并启用缺失 timer 或 credential oneshot。credential oneshot 还要求 `Result=success`。升级流程随后会用 reconcile 后的 profile 重启长期 service，并检查 `is-active` / `is-enabled`；Feishu WS 还会额外执行 `./om inbound feishu-ws --check`。`./om service drift --runtime-root /var/lib/options-monitor` 是同一逻辑的只读检查，`--confirm` 才会应用修复。
+systemd 目标切换 symlink 后会执行 service drift reconcile：当前 release 的 `render_service_bundle()` 是期望状态，旧 profile 只提供账号、市场、env file、deploy user、Feishu WS、WeChat ClawBot、显式 `paused_units` 和已显式收编的 Feishu Agent credential 等部署意图（历史 `auto_upgrade` 字段与 `options-monitor-upgrade.{timer,service}` 单元已退役，reconcile 会一次性安全停用、清理并校验不再加载）。reconcile 会写入缺失的 systemd unit/profile 和 profile-owned helper/drop-in、修复 helper 模式、`daemon-reload`，并基于 `UnitFileState` 与 `ActiveState` 双轴读回验证缺失 timer 启用及旧单元退役。升级流程随后会用 reconcile 后的 profile 重启长期 service，并检查 `is-active` / `is-enabled`；Feishu WS 还会额外执行 `./om inbound feishu-ws --check`。`./om service drift --runtime-root /var/lib/options-monitor` 是同一逻辑的只读检查，`--confirm` 会在共享升级锁下应用修复。
 
 launchd 目标走同一升级事务中的平台分支：先读取原 loaded/enabled 状态，核对归属及目标定义，已加载任务须 bootout 并读回缺席后才加载目标；保留暂停状态，失败补偿使用原快照。未知归属、目标能力不足或服务回读失败必须明确失败。该源码路径和 fake-manager 测试不证明原生 launchd 服务升级已验收，仍需另行授权的目标环境证据。
 
-**launchd 自升级边界：** 运行中的 `com.options-monitor.upgrade` 仅在完整 plist 与目标定义逐字节一致、入口为稳定 `repo_root/om` 时保留，让瞬时控制器完成本次升级和失败补偿。其他已加载任务仍须卸载、确认旧进程退出、发布目标定义并重新加载；最终读回核对完整定义、实例和启停状态。控制器定义变化、退役或入口不稳定会在切换前返回 `SERVICE_UPGRADE_BUSY`，须待该任务空闲后重试。隔离管理器已覆盖自动升级和失败补偿，原生 launchd 执行仍待实机验收；不由源码测试推断所有平台兼容。
+**launchd 退役自升级边界：** OM 定时自动升级已整体退役，不再渲染 `com.options-monitor.upgrade`。若宿主机仍存在历史遗留的 `com.options-monitor.upgrade` 且正在运行，会在切换前返回 `SERVICE_UPGRADE_BUSY`，须待该任务空闲后再由受控升级/reconcile 一次性停用并移除。隔离管理器已覆盖退役和失败补偿，原生 launchd 执行仍待实机验收；不由源码测试推断所有平台兼容。
 
-`--no-restart-services` 只跳过长期 service 的 restart 和后续 health check，不会关闭 timer activation drift 修复。维护窗口如果已经显式暂停某个 timer，应同时传 `--preserve-activation-state`。升级器会在切换 symlink 前快照既有 systemd timer；原本 inactive、disabled 或 masked 的 timer 可以更新 unit/profile 并执行 `daemon-reload`，但不会执行 `enable --now`、`start`、`restart` 或 `unmask`。升级失败补偿复用这同一份快照。显式 rollback 也在切换 symlink 前采集一次快照，作为切换前的 fail-fast 闸门和结果中 `preserved_activation_units` 的来源；切换后由回滚目标 release 自己的 `om service drift --confirm` 重新采集快照并执行对账，两份快照不一致时在结果中记录差异。新增 timer 没有旧运行态，仍按 release 期望状态安装和激活。
+`--no-restart-services` 只跳过长期 service 的 restart 和后续 health check，不会关闭 timer activation drift 修复。维护窗口如果已经显式暂停某个 timer，应同时传 `--preserve-activation-state`（或在 `service.profile.json` 显式维护 `paused_units`，不做到期自动恢复）。升级器会在切换 symlink 前冻结切换前可核实的暂停快照并通过私有 `--preserved-activation-file` 传给子进程，不再在子进程重采样 systemd；`failed`、未知状态或目标 release 新增异常单元永不豁免。原本 inactive、disabled 或 masked 的既有 timer 可以更新 unit/profile 并执行 `daemon-reload`，但不会执行 `enable --now`、`start`、`restart` 或 `unmask`。升级失败补偿复用同一份冻结快照。显式 rollback 同样冻结切换前快照并透传给子进程（回滚到更早历史版本时若旧版不识别该参数，仍由父进程严格校验返回集合未越出切换前快照），且绝不复活已退役的定时自动升级意图。
 
 ```bash
 ./om update apply \
@@ -639,7 +640,7 @@ pip 路径在共享虚拟环境缓存未命中时，先用 `pip wheel` 按目标
 - **残留包清理、隔离与回滚保护**：升级仅清理 `target_dir` 自身精确 `releases_root/.om-plugins/<sha256(target_dir.resolve())[:24]>` 与 `target_dir/.om-source-plugins`（校验非软链且无 `group-query-bot` 残留），完整保留 `previous_dir` 及所有其他保留 release 的 `.om-plugins/<hash>` 与 `.venv` 供失败补偿与回滚使用；目标 `.venv` 若存在任一已退役 `om-*-plugin` distribution，升级校验直接拒绝（`retired_plugin_distribution_residual`）。共享 venv 缓存盐已升至 `om-dependency-venv-v3`（仅绑定核心与配置选中的可选 SDK 声明，不复用旧 v1/v2 缓存）；旧 release 淘汰后的 `.om-plugins/<hash>` 由 `service cleanup` 在对应 release 实际删除成功后精确回收，孤立 24-hex 目录须满足五重归属证据门禁（非软链、无现存/保留 owner、无 `group-query-bot`、至少 1 个已知插件子目录且仅允许常规 `.lock` 附属文件、每个插件子目录 `receipt.json` 归属已删 release 且 hash 一致）方可回收，`.om-plugins/` 仅在完全为空时 `rmdir`。
 - **历史回滚保护**：回滚不下载、安装或补装任何插件或 SDK。回滚至 v3 目标时验证全部 7 项内置能力、零旧 `om-*-plugin` distribution 残留以及当前有效配置所需的必选 SDK（允许目标环境中已按官方安装选项如 `--with-feishu`/`--with-broker-longbridge` 预装但当前未启用的可选第三方 SDK）；回滚至 pre-v3（如 `v4.6.124` 或 v1）历史目标时，先严格辨识历史代际（损坏或未知目录直接拒绝），再委派目标自身解释器以 `-I -B`（`sys.dont_write_bytecode = True`）只读自检（预览仅核回执不加载插件，确认限时 180 秒校验托管与 pip/source 提供方），损坏或缺失即在切换前中止。
 
-首次进入全内置 v3 版本时，须由**新版升级控制器**驱动旧实例：将已核验的新 release 源码放入独立目录，先 `cd` 到该独立新版目录再执行 `./om update apply`，显式传入旧实例的绝对路径 `--repo-root <abs-current-symlink>`（保留软链）、`--runtime-root <abs-runtime-root>` 和目标版本，先预览再确认（勿从含旧 `src/` 的工作目录直接调用绝对路径新版 `om`）。
+首次进入全内置 v3 版本时，须由**新版升级控制器**驱动旧实例：将已核验的新 release 源码放入独立目录，先 `cd` 到该独立新版目录再执行 `./om update apply`，显式传入旧实例的绝对路径 `--repo-root <abs-current-symlink>`（保留软链）、`--runtime-root <abs-runtime-root>` 和目标版本，先预览再确认（勿从含旧 `src/` 的工作目录直接调用绝对路径新版 `om`）。从旧版 `v4.6.127` 跨代升级时，标准/ECS 布局或含配置重建目标的实例已在切链前自动拦截旧控制器；若使用非标准深层自定义 runtime 目录且无配置重建目标，必须显式设置 `OM_RUNTIME_ROOT` 或直接由新版本控制器发起升级。
 
 依赖哈希使用 v3 格式标记（`om-dependency-venv-v3`），输入包括根 `requirements.txt`、`constraints.txt` 及引用链，按有效配置纳入 `requirements/server.txt`、`constraints/server.txt`、`requirements/feishu.txt`、`requirements/longbridge.txt`，并绑定 Python 实现、主次版本、平台、架构与安装器模式。成功升级收尾自动清理未保留的共享 venv，默认当前加最近两个其它缓存，并保护仍被保留 release 引用的缓存；配置及审计字段见 [配置契约](../CONFIGS.md#升级共享-venv-保留数)。
 
@@ -679,9 +680,9 @@ release 清理默认 dry-run，不删除文件：
 
 后置清理只在升级成功、symlink 已切到目标 release、runtime config rebuild/validate 成功、active release 可确认且至少保留 2 个 release 时执行。默认保留当前版本及版本号最高的另一个 release，并额外保护本次升级前实际运行的 release；历史状态和未知归属目录沿用原保护规则，保留数可能超过 `--cleanup-keep-releases`（默认 2）。仅清理旧 release 和 `_downloads`，不清理运行数据、日志或 pip 缓存。升级失败或回滚不会触发清理；清理失败不回滚成功升级，单独记录到 `upgrade_status.json.post_upgrade_cleanup`。正常清理回执包含删除路径和文件字节数，后者不等同于磁盘实际空闲增量。
 
-预览包含清理操作但不删除，`--cleanup-after-upgrade` 仅保留兼容；Bot 将清理选项冻结到待确认操作，缺少字段的旧待确认操作仍不自动清理。使用 `--no-restart-services` 时不自动清理 release，保留旧进程可能使用的目录，回执为 `status=skipped`、`reason=service_restart_required`。默认行为由发起升级的控制器执行，从新版本发起的后续升级才采用新默认。`--repo-root` 不是 symlink 字面路径时，确认升级会 fail fast，不会提前 clone 到错误的 release 布局。
+预览包含清理操作但不删除；Bot 将清理选项冻结到待确认操作，缺少字段的旧待确认操作仍不自动清理。使用 `--no-restart-services` 时不自动清理 release，保留旧进程可能使用的目录，回执为 `status=skipped`、`reason=service_restart_required`。默认行为由发起升级的控制器执行，从新版本发起的后续升级才采用新默认。`--repo-root` 不是 symlink 字面路径时，确认升级会 fail fast，不会提前 clone 到错误的 release 布局。
 
-回滚同样默认 dry-run：
+回滚同样默认 dry-run。`upgrade_status.json` 将最后一次确认成功的版本切换（`last_successful_transition`）与最近一次检查/尝试状态分开记录；默认 `update rollback` 仅采信与当前运行版本一致的上一确认成功版本，目标等于当前运行版本时明确拒绝（`rollback_target_is_current`），缺少可信前版本记录时 fail-closed 要求显式 `--to-version`。若 `upgrade_staging/*/manifest.json` 存在未决切换或恢复失败记录，升级与清理将被阻断（`pending_upgrade_recovery_required`），须显式核验并按 `--to-version <previous_version>` 完成恢复。
 
 ```bash
 ./om update rollback \
@@ -695,7 +696,7 @@ release 清理默认 dry-run，不删除文件：
   --confirm
 ```
 
-`./om service render --include-auto-upgrade` 会额外渲染每天北京时间 06:10 的升级 timer。这个开关是显式 opt-in；普通 `service render` 不会默认启用自动升级。自动升级部署应让 `--repo-root` 指向 `current` symlink，并让生产 config 位于 runtime root，例如 `/var/lib/options-monitor/config.yaml`、`/var/lib/options-monitor/config.us.json` 和 `/var/lib/options-monitor/config.hk.json`。使用 YAML authoring 时，render 命令要同时传 `--config-yaml /var/lib/options-monitor/config.yaml`，让 profile 后续驱动 YAML-aware rebuild。
+OM 每日定时自动安装（历史 `options-monitor-upgrade.timer` / `options-monitor-upgrade.service`、`--include-auto-upgrade`、`service auto-upgrade` 开关及 `update apply --auto`）已彻底退役，统一收口为显式受控升级（只读 `update check` 与人工 CLI / 经用户确认的 Bot 共用唯一 `update apply` 入口；OpenD 周日维护策略保留并继续共享升级互斥锁）。升级或 `service drift --confirm` 会一次性检测、双轴停用并删除宿主机残留的历史升级 timer/service 及旧 `service.profile.json` 中的 `auto_upgrade` 条目，并校验旧单元不再加载。部署应让 `--repo-root` 指向 `current` symlink，并让生产 config 位于 runtime root，例如 `/var/lib/options-monitor/config.yaml`、`/var/lib/options-monitor/config.us.json` 和 `/var/lib/options-monitor/config.hk.json`。使用 YAML authoring 时，render 命令要同时传 `--config-yaml /var/lib/options-monitor/config.yaml`，让 profile 后续驱动 YAML-aware rebuild。
 
 ---
 

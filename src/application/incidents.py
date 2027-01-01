@@ -69,6 +69,7 @@ _HIGH_ERROR_CODES = frozenset({
     "TICK_PREFLIGHT_FAILED",
     "TICK_START_FAILED",
     "TICK_EVIDENCE_INCOMPLETE",
+    "TIMER_FAILED",
     "TIMER_INACTIVE",
     "OPEND_UNHEALTHY",
     "OPEND_PORT_CLOSED",
@@ -1056,15 +1057,18 @@ def _quality_check_error_reason(
             return sanitize_error_reason("; ".join(parts))
         return None
     if check_id == "RT-OM-003":
-        units = _extract_safe_unit_list(
-            observed,
-            "inactive_timers",
-            "failed_timers",
-            "inactive_units",
-            "failed_units",
-        )
-        if units:
-            return sanitize_error_reason(f"inactive_timers={','.join(units)}")
+        failed = _extract_safe_unit_list(observed, "failed_timers", "failed_units")
+        inactive = _extract_safe_unit_list(observed, "inactive_timers", "inactive_units")
+        conflicts = _extract_safe_unit_list(observed, "intent_conflict_timers", "missing_expected_timers")
+        parts: list[str] = []
+        if failed:
+            parts.append(f"failed_timers={','.join(failed)}")
+        if inactive:
+            parts.append(f"inactive_timers={','.join(inactive)}")
+        if conflicts:
+            parts.append(f"intent_conflict_timers={','.join(conflicts)}")
+        if parts:
+            return sanitize_error_reason("; ".join(parts))
         return None
     if check_id == "RT-OM-002":
         listener_status = sanitize_stage(observed.get("listener_status"), fallback="")

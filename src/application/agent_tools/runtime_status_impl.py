@@ -690,7 +690,7 @@ def _merge_service_profile_payload(payload: dict[str, Any], *, profile: dict[str
         "bot_config_path",
         "deploy_user",
         "deploy_home",
-        "auto_upgrade",
+        "paused_units",
         "feishu_ws",
         "wechat_clawbot",
     ):
@@ -748,7 +748,7 @@ def _service_profile_from_payload(payload: dict[str, Any]) -> dict[str, Any]:
         "env_file",
         "deploy_user",
         "deploy_home",
-        "auto_upgrade",
+        "paused_units",
         "feishu_ws",
         "wechat_clawbot",
     ):
