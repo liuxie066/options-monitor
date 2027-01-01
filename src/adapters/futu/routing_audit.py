@@ -4,7 +4,7 @@ from pathlib import Path
 from typing import Any, Mapping
 
 from src.application.account_config import resolve_account_broker_binding_sets
-from src.application.futu_quote_routing import resolve_shared_futu_quote_route, runtime_config_market
+from src.adapters.futu.quote_routing import resolve_shared_futu_quote_route, runtime_config_market
 from src.application.trades.account_mapping import resolve_trade_intake_sources
 
 

@@ -59,3 +59,8 @@ def find_unique_near_miss_expiration(
     if len(matches) != 1:
         return None
     return matches[0]
+
+
+def within_option_chain_window(start: str, end: str) -> bool:
+    # OpenD's maximum is 30 calendar days, including both endpoints.
+    return 0 <= (date.fromisoformat(end) - date.fromisoformat(start)).days < 30

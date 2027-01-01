@@ -37,14 +37,14 @@ def measure(call, *, iterations: int = 100) -> dict:
 def run(root: Path) -> dict:
     sys.path.insert(0, str(root))
     import pandas as pd
-    from src.application import opend_market_snapshot_fetching as snapshots
+    from src.adapters.futu import market_snapshot_fetching as snapshots
     from src.application.opend_fetch_config import OpenDEndpointRateLimit
     from src.application.ledger.api import open_position_ledger
     from src.application.trades.auto_intake import _bind_push_payload_to_source
     from src.application.trades.deal_identity import broker_deal_key_from_payload
     from src.application.trades.inbox import enqueue_trade_payload, TRADE_INTAKE_ADAPTER_VERSIONS
     from src.application.trades.inbox_authority import resolve_execution_inbox_path
-    from src.infrastructure import futu_trade_push
+    from src.adapters.futu import trade_push as futu_trade_push
 
     result = {"source_root": str(root), "python": platform.python_version(),
               "pandas": pd.__version__, "machine": platform.machine(), "scenarios": {}}

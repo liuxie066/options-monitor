@@ -804,7 +804,7 @@ def test_r1_07_longbridge_gateway_validates_pinned_sdk_version_before_trade_cont
     """Finding 07: LongbridgeGateway lazy load checks pinned SDK version before constructing TradeContext."""
     import importlib.metadata as importlib_metadata
     import types
-    from src.application.plugins.broker_longbridge import LongbridgeGateway
+    from src.adapters.longbridge import LongbridgeGateway
 
     constructed = {"config": False, "trade_ctx": False}
 

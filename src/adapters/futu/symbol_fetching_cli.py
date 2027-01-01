@@ -9,18 +9,18 @@ import json
 from pathlib import Path
 import time
 
-from src.application.opend_symbol_fetching import (
+from src.adapters.futu.symbol_fetching import (
     FetchSymbolRequest,
     fetch_symbol_request,
 )
 from src.application.opend_fetch_config import DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT, OpenDBatchConfig
-from src.application.opend_symbol_chain_fetching import prune_chain_cache
+from src.adapters.futu.symbol_chain_fetching import prune_chain_cache
 from src.application.opend_symbol_outputs import append_metrics_json, save_outputs
 from src.application.required_data_observability import extract_fetch_payload_metrics
 from src.application.runtime_paths import resolve_runtime_root
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 
 def main() -> None:

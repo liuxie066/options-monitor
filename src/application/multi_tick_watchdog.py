@@ -7,24 +7,22 @@ from dataclasses import dataclass, field
 from time import monotonic
 from typing import Any, Callable
 
-from src.application.account_config import build_account_portfolio_source_plan, resolve_futu_account_ids
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings
-from src.application.provider_admission import require_market_quote_port
+from src.application.provider_admission import (
+    build_market_broker_probe_owners,
+    classify_market_watchdog_exception,
+    is_market_skip_consecutive_gate_code,
+    require_market_quote_port,
+    resolve_required_market_probes,
+)
 from src.application.multi_tick.opend_guard import (
     mark_opend_phone_verify_pending as _default_mark_opend_phone_verify_pending,
     opend_probe_scope_id,
     send_opend_alert as _default_send_opend_alert,
     send_opend_recovery_notice as _default_send_opend_recovery_notice,
 )
-from src.application.plugin_runtime import plugin_installed
 from src.infrastructure.fetch_control import _FetchControlTimeout
 
 _ProbeKey = tuple[str, int, str, tuple[str, ...], str]
-_SKIP_CONSECUTIVE_GATE_CODES = frozenset({
-    "OPEND_LOGIN_INVALID",
-    "OPEND_NEEDS_PHONE_VERIFY",
-    "OPEND_NEEDS_PIC_VERIFY",
-})
 
 
 def _broker_probe_owners(
@@ -33,27 +31,11 @@ def _broker_probe_owners(
     *,
     require_installed_plugin: bool = True,
 ) -> dict[_ProbeKey, list[str]]:
-    owners_by_probe: dict[_ProbeKey, list[str]] = {}
-    if require_installed_plugin and not plugin_installed("broker-futu"):
-        return owners_by_probe
-    for raw_account in accounts:
-        account = str(raw_account).strip()
-        if not account:
-            continue
-        if build_account_portfolio_source_plan(base_cfg, account=account).primary_source != "futu":
-            continue
-        settings = infer_futu_portfolio_settings(base_cfg, account=account)
-        key: _ProbeKey = (
-            str(settings.get("host") or "127.0.0.1"),
-            int(settings.get("port") or 11111),
-            "broker",
-            tuple(sorted(resolve_futu_account_ids(base_cfg, account=account))),
-            str(settings.get("trd_env") or "REAL"),
-        )
-        owners = owners_by_probe.setdefault(key, [])
-        if account not in owners:
-            owners.append(account)
-    return owners_by_probe
+    return build_market_broker_probe_owners(
+        base_cfg,
+        accounts,
+        require_installed_plugin=require_installed_plugin,
+    )
 
 
 def required_opend_probes(
@@ -65,21 +47,14 @@ def required_opend_probes(
     require_installed_broker_plugin: bool = True,
 ):
     """Quote selection and broker authority are independent capability requirements."""
-    probes: set[_ProbeKey] = set()
-    if require_market_quote_port(base_cfg).provider_name == "opend":
-        for sym in resolve_watchlist_config(base_cfg):
-            fetch = (sym or {}).get("fetch") or {}
-            if is_futu_fetch_source(fetch.get("source")):
-                probes.add((str(fetch.get("host") or "127.0.0.1"),
-                            int(fetch.get("port") or 11111), "quote", (), "REAL"))
-    probes.update(
-        _broker_probe_owners(
-            base_cfg,
-            accounts,
-            require_installed_plugin=require_installed_broker_plugin,
-        ).keys()
+    return resolve_required_market_probes(
+        base_cfg,
+        accounts,
+        quote_provider_name=require_market_quote_port(base_cfg).provider_name,
+        resolve_watchlist_config=resolve_watchlist_config,
+        is_futu_fetch_source=is_futu_fetch_source,
+        require_installed_broker_plugin=require_installed_broker_plugin,
     )
-    return sorted(probes)
 
 
 @dataclass(frozen=True)
@@ -212,11 +187,10 @@ def _execute_single_probe(
     except _FetchControlTimeout:
         raise
     except Exception as exc:
-        watchdog_timed_out = isinstance(exc, subprocess.TimeoutExpired)
         classified = classify_failure(
             exc=exc,
             upstream="opend",
-            error_code=("OPEND_TIMEOUT" if watchdog_timed_out else "OPEND_API_ERROR"),
+            error_code=classify_market_watchdog_exception(exc),
             message=str(exc),
         )
         return {
@@ -554,7 +528,7 @@ def run_multi_tick_watchdog(
                         message_text=record["alert_message_text"],
                         detail=record["alert_detail"],
                         no_send=no_send,
-                        skip_consecutive_gate=error_code in _SKIP_CONSECUTIVE_GATE_CODES,
+                        skip_consecutive_gate=is_market_skip_consecutive_gate_code(error_code),
                         audit_fn=audit_fn,
                         runlog=runlog,
                         safe_data_fn=safe_data_fn,
@@ -842,7 +816,7 @@ def run_multi_tick_watchdog(
                                 message_text=rec["alert_message_text"],
                                 detail=rec["alert_detail"],
                                 no_send=no_send,
-                                skip_consecutive_gate=rec["error_code"] in _SKIP_CONSECUTIVE_GATE_CODES,
+                                skip_consecutive_gate=is_market_skip_consecutive_gate_code(rec["error_code"]),
                                 audit_fn=audit_fn,
                                 runlog=runlog,
                                 safe_data_fn=safe_data_fn,
@@ -940,7 +914,7 @@ def run_multi_tick_watchdog(
                                 message_text=rec["alert_message_text"],
                                 detail=rec["alert_detail"],
                                 no_send=no_send,
-                                skip_consecutive_gate=rec["error_code"] in _SKIP_CONSECUTIVE_GATE_CODES,
+                                skip_consecutive_gate=is_market_skip_consecutive_gate_code(rec["error_code"]),
                                 scope=f"account:{acct0}",
                                 account=acct0,
                                 audit_fn=audit_fn,

@@ -5,8 +5,12 @@ import os
 import pandas as pd
 import pytest
 
-from src.application import earnings_calendar, opend_symbol_chain_fetching, required_data_blobs
-from src.application.opend_expiration_cache import option_expiration_cache_path
+from src.adapters.futu import (
+    earnings_calendar as futu_earnings_calendar,
+    symbol_chain_fetching as opend_symbol_chain_fetching,
+)
+from src.application import earnings_calendar, required_data_blobs
+from src.adapters.futu.expiration_cache import option_expiration_cache_path
 from src.application.required_data_coverage import _validated_option_chain_scope_evidence
 
 
@@ -86,7 +90,7 @@ def test_earnings_cache_reuses_validation_and_rejects_same_size_rewrite(tmp_path
         def get_earnings_calendar(self, **_kwargs):
             return [{"security": "US.NVDA", "earnings_date": expiry}]
 
-    snapshot = earnings_calendar.fetch_market_earnings_calendar(
+    snapshot = futu_earnings_calendar.fetch_market_earnings_calendar(
         gateway=Gateway(), market="US", scan_date=date(2026, 8, 6), scan_at_utc=now,
         expirations_by_underlier={"US.NVDA": [expiry]}, now_fn=lambda: now,
     )

@@ -82,7 +82,7 @@ def test_accounts_select_only_their_own_installed_broker(monkeypatch, missing):
     "get_deal_list", "get_history_orders", "get_history_deals", "get_order_fees", "get_positions_with_receipt",
 ])
 def test_market_only_gateway_cannot_access_accounts_even_with_injected_client(monkeypatch, method):
-    from src.infrastructure.futu_gateway import FutuGateway
+    from src.adapters.futu.gateway import FutuGateway
     assert runtime.plugin_installed("market-opend")
     absent(monkeypatch, "broker-futu")
     def deny(*args, **kwargs):
@@ -100,8 +100,8 @@ def test_market_only_gateway_cannot_access_accounts_even_with_injected_client(mo
 
 
 def test_missing_broker_blocks_trade_context_before_sdk_and_longbridge_factory(monkeypatch):
-    from src.infrastructure import futu_gateway as futu
-    from src.infrastructure.longbridge_gateway import LongbridgeGateway
+    from src.adapters.futu import gateway as futu
+    from src.adapters.longbridge.gateway import LongbridgeGateway
     absent(monkeypatch, "broker-futu", "broker-longbridge")
     monkeypatch.setattr(futu, "_ensure_futu_api_importable", lambda: pytest.fail("SDK touched"))
     with pytest.raises(runtime.PluginUnavailableError, match="broker-futu"):
@@ -120,7 +120,7 @@ def test_missing_broker_blocks_trade_context_before_sdk_and_longbridge_factory(m
 
 
 def test_quote_readiness_works_without_broker_and_does_not_probe_it(monkeypatch):
-    from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway
+    from src.adapters.futu.gateway import build_ready_futu_quote_gateway
     absent(monkeypatch, "broker-futu", "broker-longbridge")
     class Backend:
         def __init__(self, **kwargs):
@@ -145,7 +145,7 @@ def test_quote_readiness_works_without_broker_and_does_not_probe_it(monkeypatch)
     ("request_history_kline", {}),
 ])
 def test_broker_package_cannot_grant_raw_quote_access(monkeypatch, method, kwargs):
-    from src.infrastructure.futu_gateway import FutuGateway
+    from src.adapters.futu.gateway import FutuGateway
     absent(monkeypatch, "market-opend")
     assert runtime.plugin_installed("broker-futu")
     def deny(*args, **kwargs):
@@ -157,7 +157,7 @@ def test_broker_package_cannot_grant_raw_quote_access(monkeypatch, method, kwarg
 
 
 def test_raw_quote_transport_and_cached_clients_require_market_package(monkeypatch):
-    from src.infrastructure import futu_gateway as futu
+    from src.adapters.futu import gateway as futu
     absent(monkeypatch, "market-opend")
     monkeypatch.setattr(futu, "_ensure_futu_api_importable", lambda: pytest.fail("SDK touched"))
     backend = futu._FutuAPIBackend(host="offline.invalid", port=1)
@@ -172,8 +172,8 @@ def test_raw_quote_transport_and_cached_clients_require_market_package(monkeypat
 
 
 def test_longbridge_package_uses_core_environment_owner_after_import(monkeypatch):
-    from src.application.plugins import broker_longbridge  # Load before patching to detect a captured alias.
-    from src.infrastructure import longbridge_gateway as core
+    from src.adapters import longbridge as broker_longbridge  # Load before patching to detect a captured alias.
+    from src.adapters.longbridge import gateway as core
     from tests.test_longbridge_portfolio_context import bound_config, binding_env, Client
     monkeypatch.setattr(core, "build_effective_env", lambda: SimpleNamespace(values=binding_env()))
     settings = bound_config()["account_settings"]["demo"]["longbridge"]
@@ -188,8 +188,8 @@ def test_longbridge_package_uses_core_environment_owner_after_import(monkeypatch
 
 @pytest.mark.parametrize("failure", [RuntimeError("not ready"), TimeoutError("deadline")])
 def test_futu_package_builder_preserves_injection_and_closes_on_failure(monkeypatch, failure):
-    from src.infrastructure import futu_gateway
-    from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
+    from src.adapters.futu import gateway as futu_gateway
+    from src.adapters.futu.gateway import build_ready_futu_broker_gateway
     calls = []
     gateway = SimpleNamespace(ensure_broker_ready=lambda **kw: calls.append(kw), close=lambda: calls.append("close"))
     def fail(**kwargs):
@@ -250,12 +250,15 @@ def test_prepared_worker_absence_stops_before_cache_fx_or_valuation(tmp_path, mo
     assert "portfolio_context" not in result
 
 
-@pytest.mark.parametrize("broker", ["futu", "longbridge"])
-def test_official_installed_broker_metadata_has_no_dependencies(broker):
+@pytest.mark.parametrize("broker,expected_module", [
+    ("futu", "src.adapters.futu.broker_futu"),
+    ("longbridge", "src.adapters.longbridge"),
+])
+def test_official_installed_broker_metadata_has_no_dependencies(broker, expected_module):
     plugin_id = f"broker-{broker}"
     spec = runtime.PLUGINS[plugin_id]
     assert spec["delivery"] == "builtin"
-    assert spec["module"] == f"src.application.plugins.broker_{broker}"
+    assert spec["module"] == expected_module
     with pytest.raises(importlib.metadata.PackageNotFoundError):
         importlib.metadata.distribution(f"om-broker-{broker}-plugin")
     module = importlib.import_module(spec["module"])

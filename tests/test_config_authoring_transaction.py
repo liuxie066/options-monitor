@@ -1833,3 +1833,171 @@ def test_backup_failure_with_unavailable_path_observation_reports_unknown_effect
     assert exc.value.details["transaction_write_applied"] is False
     assert exc.value.details["write_applied"] is None
     assert "injected backup failure" in exc.value.details["error"]
+
+
+def test_r3_07_config_validate_related_config_path_uses_real_routing_audit_kwarg(
+    tmp_path: Path,
+) -> None:
+    """R3-07: `om config validate --source runtime --config-path us.json --related-config-path hk.json`
+    (both with and without `--allow-empty-symbols`) passes `configs=loaded` to real
+    `provider_admission.build_provider_routing_audit` -> `build_futu_routing_audit`,
+    merges `audit['ok']` into overall `ok`, and leaves single-market validation unaffected.
+    """
+    doc = _config_doc()
+    doc["markets"]["hk"] = {
+        "accounts": ["lx"],
+        "symbols": ["00700"],
+    }
+    source = tmp_path / "config.yaml"
+    _write_yaml(source, doc)
+
+    parser = argparse.ArgumentParser()
+    add_config_commands(parser.add_subparsers(dest="command", required=True))
+
+    us_path = tmp_path / "config.us.json"
+    hk_path = tmp_path / "config.hk.json"
+    for market, out_path in (("us", us_path), ("hk", hk_path)):
+        built = handle_config_command(
+            parser.parse_args(
+                [
+                    "config",
+                    "build",
+                    "--source",
+                    "yaml",
+                    "--market",
+                    market,
+                    "--config-yaml",
+                    str(source),
+                    "--output",
+                    str(out_path),
+                ]
+            ),
+            repo_base_fn=lambda: REPO_ROOT,
+        )
+        assert built["ok"] is True
+
+    # 1. Multi-market validate WITHOUT --allow-empty-symbols (consistent US + HK)
+    res_plain = handle_config_command(
+        parser.parse_args(
+            [
+                "config",
+                "validate",
+                "--source",
+                "runtime",
+                "--config-path",
+                str(us_path),
+                "--related-config-path",
+                str(hk_path),
+            ]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_plain["ok"] is True, res_plain
+    audit_plain = res_plain["futu_routing_audit"]
+    assert audit_plain["schema_version"] == "futu_routing_audit.v1"
+    assert audit_plain["ok"] is True, audit_plain
+    assert audit_plain["errors"] == []
+    assert {row["market"] for row in audit_plain["configs"]} == {"US", "HK"}
+    assert audit_plain["quote"]["member_count"] == 2
+
+    # 2. Multi-market validate WITH --allow-empty-symbols (consistent US + HK)
+    res_empty = handle_config_command(
+        parser.parse_args(
+            [
+                "config",
+                "validate",
+                "--source",
+                "runtime",
+                "--config-path",
+                str(us_path),
+                "--related-config-path",
+                str(hk_path),
+                "--allow-empty-symbols",
+            ]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_empty["ok"] is True, res_empty
+    audit_empty = res_empty["data"]["futu_routing_audit"]
+    assert audit_empty["schema_version"] == "futu_routing_audit.v1"
+    assert audit_empty["ok"] is True, audit_empty
+    assert audit_empty["errors"] == []
+    assert {row["market"] for row in audit_empty["configs"]} == {"US", "HK"}
+    assert audit_empty["quote"]["member_count"] == 2
+
+    # 3. Conflicting quote port between US and HK propagates audit["ok"]=False into top-level ok=False
+    hk_conflict_path = tmp_path / "config.hk.conflict.json"
+    hk_conflict_cfg = json.loads(hk_path.read_text(encoding="utf-8"))
+    hk_conflict_cfg.setdefault("account_settings", {}).setdefault("lx", {}).setdefault("futu", {})["port"] = 22222
+    hk_conflict_path.write_text(json.dumps(hk_conflict_cfg), encoding="utf-8")
+
+    res_conflict_plain = handle_config_command(
+        parser.parse_args(
+            [
+                "config",
+                "validate",
+                "--source",
+                "runtime",
+                "--config-path",
+                str(us_path),
+                "--related-config-path",
+                str(hk_conflict_path),
+            ]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_conflict_plain["ok"] is False, res_conflict_plain
+    assert res_conflict_plain["futu_routing_audit"]["ok"] is False
+    assert res_conflict_plain["futu_routing_audit"]["errors"]
+
+    res_conflict_empty = handle_config_command(
+        parser.parse_args(
+            [
+                "config",
+                "validate",
+                "--source",
+                "runtime",
+                "--config-path",
+                str(us_path),
+                "--related-config-path",
+                str(hk_conflict_path),
+                "--allow-empty-symbols",
+            ]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_conflict_empty["ok"] is False, res_conflict_empty
+    assert res_conflict_empty["data"]["ok"] is False
+    assert res_conflict_empty["data"]["futu_routing_audit"]["ok"] is False
+    assert res_conflict_empty["data"]["futu_routing_audit"]["errors"]
+
+    # 4. Single-market control (no --related-config-path) unaffected
+    us_empty_path = tmp_path / "config.us.empty.json"
+    us_empty_cfg = json.loads(us_path.read_text(encoding="utf-8"))
+    us_empty_cfg["symbols"] = []
+    us_empty_path.write_text(json.dumps(us_empty_cfg), encoding="utf-8")
+    res_single_plain = handle_config_command(
+        parser.parse_args(
+            ["config", "validate", "--source", "runtime", "--config-path", str(us_path)]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_single_plain["ok"] is True
+    assert "futu_routing_audit" not in res_single_plain
+
+    res_single_empty = handle_config_command(
+        parser.parse_args(
+            [
+                "config",
+                "validate",
+                "--source",
+                "runtime",
+                "--config-path",
+                str(us_empty_path),
+                "--allow-empty-symbols",
+            ]
+        ),
+        repo_base_fn=lambda: REPO_ROOT,
+    )
+    assert res_single_empty["ok"] is True
+    assert "futu_routing_audit" not in res_single_empty["data"]

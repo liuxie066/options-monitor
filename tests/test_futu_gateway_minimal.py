@@ -8,7 +8,7 @@ import pytest
 
 
 def _build_gateway(backend_cls, client_cls, **overrides):
-    from src.infrastructure.futu_gateway import build_futu_gateway
+    from src.adapters.futu.gateway import build_futu_gateway
 
     return build_futu_gateway(backend_cls=backend_cls, client_cls=client_cls, **overrides)
 
@@ -30,7 +30,7 @@ class _BrokerClient:
 @pytest.mark.parametrize("right", ["LV1", "LV2", "LV3", "BMP", "NO", "N/A"])
 def test_quote_rights_use_only_quote_context_and_discard_user_data(market, right):
     from types import SimpleNamespace
-    from src.infrastructure.futu_gateway import FutuGateway
+    from src.adapters.futu.gateway import FutuGateway
 
     class Backend:
         def _ensure_quote_client(self):
@@ -53,7 +53,7 @@ def test_quote_rights_use_only_quote_context_and_discard_user_data(market, right
 @pytest.mark.parametrize("response", [(1, "private-secret"), (0, []), {"user_id": "private-user"}])
 def test_quote_rights_incompatible_sdk_responses_are_unavailable(response):
     from types import SimpleNamespace
-    from src.infrastructure.futu_gateway import FutuGateway
+    from src.adapters.futu.gateway import FutuGateway
 
     backend = SimpleNamespace(_ensure_quote_client=lambda: SimpleNamespace(get_user_info=lambda: response))
     gateway = FutuGateway(host="isolated.invalid", port=1, backend=backend, client=None)
@@ -70,7 +70,7 @@ def test_quote_rights_incompatible_sdk_responses_are_unavailable(response):
 ])
 def test_history_query_rejects_repeated_cursor_without_partial_receipt(keys, initial, expected_calls):
     from types import SimpleNamespace
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     calls = []
 
@@ -89,7 +89,7 @@ def test_history_query_rejects_repeated_cursor_without_partial_receipt(keys, ini
 def test_history_query_preserves_complete_multi_page_receipt(last_key):
     from types import SimpleNamespace
     import pandas as pd
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     calls = []
 
@@ -138,7 +138,7 @@ def test_build_gateway_with_mock_backend_and_snapshot_call() -> None:
 
 
 def test_futu_api_client_stock_basicinfo_unwraps_quote_result() -> None:
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     class FakeQuote:
         def __init__(self) -> None:
@@ -195,7 +195,7 @@ def test_futu_api_client_annotates_only_exact_native_expiry_order_shape(
     create_time: str | None,
     expected_auto: bool,
 ) -> None:
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     base_row = {
         "order_id": "synthetic-expiry-order",
@@ -287,7 +287,7 @@ def test_get_trading_days_normalizes_market_label() -> None:
 def test_trading_calendar_receipt_requires_complete_success_response(
     response, error,
 ) -> None:
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     class FakeQuote:
         def request_trading_days(self, **_kwargs):
@@ -337,7 +337,7 @@ def test_get_trading_days_rejects_unknown_market() -> None:
 
 def test_gateway_error_mapping_need_2fa() -> None:
 
-    from src.infrastructure.futu_gateway import FutuGatewayNeed2FAError
+    from src.adapters.futu.gateway import FutuGatewayNeed2FAError
 
     class FakeBackend:
         def __init__(self, *, host: str, port: int) -> None:
@@ -362,7 +362,7 @@ def test_gateway_error_mapping_need_2fa() -> None:
 
 def test_build_ready_gateway_ensures_quote_ready() -> None:
 
-    from src.infrastructure.futu_gateway import build_ready_futu_gateway
+    from src.adapters.futu.gateway import build_ready_futu_gateway
 
     class FakeQuote:
         def __init__(self) -> None:
@@ -394,7 +394,7 @@ def test_build_ready_gateway_ensures_quote_ready() -> None:
 
 def test_retry_futu_gateway_call_retries_transient_once(monkeypatch) -> None:
 
-    from src.infrastructure.futu_gateway import FutuGatewayTransientError, retry_futu_gateway_call
+    from src.adapters.futu.gateway import FutuGatewayTransientError, retry_futu_gateway_call
 
     calls = {"count": 0}
     monkeypatch.setattr("time.sleep", lambda _seconds: None)
@@ -416,7 +416,7 @@ def test_retry_futu_gateway_call_retries_transient_once(monkeypatch) -> None:
     "FutuGatewayAuthExpiredError", "FutuGatewayNeed2FAError", "FutuGatewayNeedPicVerifyError",
 ])
 def test_retry_futu_gateway_call_stops_on_login_action_required(error_name: str, monkeypatch) -> None:
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import gateway as futu_gateway
 
     attempts = []
     monkeypatch.setattr(futu_gateway.time, "sleep", lambda _seconds: pytest.fail("auth failure must not retry"))
@@ -590,7 +590,7 @@ def test_gateway_earnings_calendar_delegates_exact_market_window() -> None:
 
 
 def test_futu_api_client_earnings_calendar_unwraps_empty_result() -> None:
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     class FakeQuote:
         def __init__(self) -> None:
@@ -621,7 +621,7 @@ def test_futu_api_client_earnings_calendar_unwraps_empty_result() -> None:
 
 
 def test_futu_api_client_earnings_calendar_fails_with_stable_capability_reason() -> None:
-    from src.infrastructure.futu_gateway import (
+    from src.adapters.futu.gateway import (
         FutuGatewayCapabilityUnavailableError,
         _FutuAPIClient,
     )
@@ -641,7 +641,7 @@ def test_futu_api_client_earnings_calendar_fails_with_stable_capability_reason()
 
 
 def test_inspect_futu_sdk_earnings_calendar_capability_requires_version_and_method(tmp_path: Path) -> None:
-    from src.infrastructure.futu_gateway import (
+    from src.adapters.futu.gateway import (
         FUTU_EARNINGS_CALENDAR_MIN_VERSION,
         inspect_futu_sdk_earnings_calendar_capability,
     )
@@ -677,7 +677,7 @@ def test_inspect_futu_sdk_earnings_calendar_capability_requires_version_and_meth
 
 
 def test_broker_ready_builder_never_constructs_quote_context() -> None:
-    from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
+    from src.adapters.futu.gateway import build_ready_futu_broker_gateway
 
     class Trade:
         def get_global_state(self):
@@ -718,7 +718,7 @@ def test_broker_ready_builder_never_constructs_quote_context() -> None:
 
 def test_default_broker_adapter_converts_canonical_string_account_id_to_sdk_integer(
 ) -> None:
-    from src.infrastructure.futu_gateway import build_futu_gateway
+    from src.adapters.futu.gateway import build_futu_gateway
 
     account_id = "999000000000000001"
 
@@ -794,7 +794,7 @@ def test_default_broker_adapter_converts_canonical_string_account_id_to_sdk_inte
 
 
 def test_broker_readiness_requires_every_identity_in_requested_environment() -> None:
-    from src.infrastructure.futu_gateway import FutuGatewayError, build_ready_futu_broker_gateway
+    from src.adapters.futu.gateway import FutuGatewayError, build_ready_futu_broker_gateway
 
     class Trade:
         def get_global_state(self):
@@ -832,7 +832,7 @@ def test_broker_readiness_requires_every_identity_in_requested_environment() -> 
 
 
 def test_account_metadata_reads_only_exact_simulated_account_list_match() -> None:
-    from src.infrastructure.futu_gateway import build_futu_gateway
+    from src.adapters.futu.gateway import build_futu_gateway
 
     class Trade:
         calls = 0
@@ -879,7 +879,7 @@ def test_account_metadata_reads_only_exact_simulated_account_list_match() -> Non
 
 
 def test_broker_readiness_rejects_missing_explicit_global_state_facts() -> None:
-    from src.infrastructure.futu_gateway import FutuGatewayError, build_ready_futu_broker_gateway
+    from src.adapters.futu.gateway import FutuGatewayError, build_ready_futu_broker_gateway
 
     class Trade:
         def get_global_state(self):
@@ -916,8 +916,8 @@ def test_default_backend_quote_readiness_does_not_construct_trade_context(monkey
     import sys
     from types import SimpleNamespace
 
-    from src.infrastructure import futu_gateway
-    from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway
+    from src.adapters.futu import gateway as futu_gateway
+    from src.adapters.futu.gateway import build_ready_futu_quote_gateway
 
     monkeypatch.setattr(futu_gateway, "port_open", lambda host, port: True)
 
@@ -971,7 +971,7 @@ def test_unreachable_backend_fails_fast_without_sdk_context(monkeypatch) -> None
     import time
     from types import SimpleNamespace
 
-    from src.infrastructure import futu_gateway as mod
+    from src.adapters.futu import gateway as mod
 
     monkeypatch.setattr(mod, "port_open", lambda host, port: False)
     constructed: list[tuple[str, int]] = []
@@ -1000,7 +1000,7 @@ def test_unreachable_trade_client_fails_fast(monkeypatch) -> None:
     import time
     from types import SimpleNamespace
 
-    from src.infrastructure import futu_gateway as mod
+    from src.adapters.futu import gateway as mod
 
     monkeypatch.setattr(mod, "port_open", lambda host, port: False)
     constructed: list[tuple[str, int]] = []
@@ -1028,7 +1028,7 @@ def test_port_open_preserves_original_sdk_path(monkeypatch) -> None:
     import sys
     from types import SimpleNamespace
 
-    from src.infrastructure import futu_gateway as mod
+    from src.adapters.futu import gateway as mod
 
     monkeypatch.setattr(mod, "port_open", lambda host, port: True)
     constructed: list[tuple[str, int]] = []
@@ -1057,7 +1057,7 @@ def test_port_open_preserves_original_sdk_path(monkeypatch) -> None:
 def test_history_kline_bounds_inflight_sdk_call_and_keeps_controls_out_of_sdk(stop):
     from threading import Event
     from time import monotonic
-    from src.infrastructure import futu_gateway as mod
+    from src.adapters.futu import gateway as mod
 
     entered, release = Event(), Event()
     seen = []

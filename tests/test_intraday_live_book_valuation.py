@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.application.opend_market_snapshot_fetching import (
+from src.adapters.futu.market_snapshot_fetching import (
     OpenDUnderlierObservation, _extract_raw_snapshot_diagnostics, get_stock_valuation_quote,
 )
 from src.application.opening_quote_evidence import (
@@ -351,7 +351,7 @@ def test_both_markets_revalidate_full_fail_closed_book_matrix(tmp_path, market, 
 
 def test_provider_bool_last_price_cannot_be_laundered_by_normalization(tmp_path):
     from src.application.opend_fetch_config import OpenDEndpointRateLimit
-    from src.application.opend_market_snapshot_fetching import get_underlier_observations_opend
+    from src.adapters.futu.market_snapshot_fetching import get_underlier_observations_opend
 
     class BoolSnapshotGateway(Gateway):
         def get_snapshot(self, codes, **_kwargs):

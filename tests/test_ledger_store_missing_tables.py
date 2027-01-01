@@ -67,7 +67,7 @@ def _case(monkeypatch: pytest.MonkeyPatch, root: Path) -> tuple[Path, Path, Path
     monkeypatch.setattr(diagnostics, "run_futu_doctor", lambda **kw: {
         "ok": True, "sdk": {"ok": True}, "watchdog": {"ok": True},
     })
-    monkeypatch.setattr(diagnostics, "build_ready_futu_broker_gateway", lambda **kw: Gateway())
+    monkeypatch.setattr(diagnostics, "probe_broker_readiness", lambda **kw: Gateway())
     monkeypatch.setattr(diagnostics, "load_option_positions_repo", no_bootstrap)
     data = repository / "portfolio.runtime.json"
     data.write_text("{}")

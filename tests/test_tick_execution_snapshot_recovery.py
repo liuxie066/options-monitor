@@ -8,8 +8,8 @@ import socket
 import pandas as pd
 import pytest
 
-from src.application import opend_market_snapshot_fetching as snapshots
-from src.application import opend_symbol_fetching as symbols
+from src.adapters.futu import market_snapshot_fetching as snapshots
+from src.adapters.futu import symbol_fetching as symbols
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.opend_symbol_outputs import finalize_required_data_quote_candidate
 from src.application.required_data_snapshot import (
@@ -41,8 +41,8 @@ def _payload(monkeypatch, tmp_path, case):
     monkeypatch.setattr(snapshots, "datetime", Clock)
     monkeypatch.setattr(symbols, "datetime", Clock)
     monkeypatch.setattr(symbols, "_utc_now_iso", lambda: NOW.isoformat())
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching._utc_now_iso", lambda: NOW.isoformat())
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.datetime", Clock)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching._utc_now_iso", lambda: NOW.isoformat())
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.datetime", Clock)
     monkeypatch.setattr(symbols, "rate_limited_opend_call", lambda **kw: kw["call"]())
     monkeypatch.setattr(symbols, "get_trading_date", lambda _market: NOW.date())
     monkeypatch.setattr("src.application.opend_utils.load_runtime_symbol_aliases", lambda *_: {})
@@ -58,7 +58,7 @@ def _payload(monkeypatch, tmp_path, case):
     if case == "rv_missing":
         rv = RealizedVolatilitySnapshot(status="missing", reason="synthetic_history_gap")
     monkeypatch.setattr(symbols, "fetch_realized_volatility_snapshot", lambda *_, **__: rv)
-    monkeypatch.setattr("src.application.option_chain_fetching.datetime", Clock)
+    monkeypatch.setattr("src.adapters.futu.option_chain_fetching.datetime", Clock)
     row = {
         "code": CODE, "last_price": 1.1, "bid_price": 1.0, "ask_price": 1.2,
         "volume": 50, "option_open_interest": 100, "option_implied_volatility": 25,

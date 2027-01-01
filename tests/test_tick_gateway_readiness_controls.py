@@ -15,8 +15,8 @@ import pytest
 
 from src.application import plugin_runtime, roll_quote_refresh
 from src.application.multi_tick import required_data_prefetch as prefetch
-from src.infrastructure import futu_gateway as gateway
-from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool
+from src.adapters.futu import gateway as gateway
+from src.adapters.futu.gateway_pool import ThreadLocalFutuGatewayPool
 
 
 class _ReadinessSDK:
@@ -68,8 +68,8 @@ def _operations(proof):
 @pytest.fixture
 def readiness(monkeypatch, tmp_path):
     root = next(parent for parent in Path(__file__).resolve().parents
-                if (parent / "src/infrastructure/futu_gateway.py").is_file())
-    provider_path = root / "src/application/plugins/market_opend/__init__.py"
+                if (parent / "src/adapters/futu/gateway.py").is_file())
+    provider_path = root / "src/adapters/futu/market_opend/__init__.py"
     spec = importlib.util.spec_from_file_location("_readiness_market_opend_source", provider_path)
     provider_module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(provider_module)
@@ -135,7 +135,15 @@ def readiness(monkeypatch, tmp_path):
 
     def quote_rows(*, base, request):
         quote_requests.append(request)
-        return {"rows": [{"expiration": "2026-12-18", "option_type": "put"}]}
+        return {
+            "rows": [{"expiration": "2026-12-18", "option_type": "put"}],
+            "meta": {
+                "status": "ok",
+                "source": "opend",
+                "host": request.host,
+                "port": request.port,
+            },
+        }
 
     monkeypatch.setattr(roll_quote_refresh, "execute_required_data_opend", quote_rows)
 
@@ -254,7 +262,7 @@ def test_warmup_cold_gateway_inherits_earlier_stop_and_original_cancel(readiness
         return SimpleNamespace(opend_call_count=0, rate_gate_wait_sec=0,
                                expiration_statuses={"2026-12-18": "cache"})
 
-    monkeypatch.setattr("src.application.option_chain_fetching.fetch_option_chains", cached_chain)
+    monkeypatch.setattr("src.adapters.futu.option_chain_fetching.fetch_option_chains", cached_chain)
     cancelled = threading.Event().is_set
     caller_deadline = time.monotonic() + (30 if earlier == "worker" else 10)
     stop = (datetime.now(timezone.utc) + timedelta(seconds=10 if earlier == "worker" else 30)).isoformat()

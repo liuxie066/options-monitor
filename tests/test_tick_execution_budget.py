@@ -16,7 +16,7 @@ from src.infrastructure import external_services
 def test_required_data_bridge_preserves_deadline_and_cancellation(monkeypatch, tmp_path):
     observed = []
     cancelled = threading.Event().is_set
-    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", lambda request: observed.append(request) or {})
+    monkeypatch.setattr("src.adapters.futu.symbol_fetching.fetch_symbol_request", lambda request: observed.append(request) or {})
     deadline = time.monotonic() + 1
     required_data_fetching.execute_required_data_opend(
         base=tmp_path,
@@ -30,7 +30,8 @@ def test_required_data_bridge_preserves_deadline_and_cancellation(monkeypatch, t
 
 
 def test_market_facade_builder_passes_controls_to_the_real_fetch_request(monkeypatch, tmp_path):
-    from src.application import opend_symbol_fetching, provider_admission
+    from src.adapters.futu import symbol_fetching as opend_symbol_fetching
+    from src.application import provider_admission
 
     observed = []
     deadline = time.monotonic() + 5

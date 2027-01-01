@@ -79,7 +79,7 @@ from src.application.daily_decision_brief_renderer import (
     select_daily_brief_notification,
 )
 from src.application.opening_candidate_snapshot import seal_opening_candidate_snapshot
-from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
 from src.application.opening_quote_evidence import OPENING_UNDERLIER_OBSERVATION_SCHEMA
 from src.application.portfolio_assignment_scenario import (
     collect_assignment_portfolio_evidence,
@@ -451,7 +451,7 @@ def _patch_real_adapter(
     calendars_by_market: Mapping[str, dict[str, Any]] | None = None,
 ) -> None:
     """Patch only gateway I/O so real _read_futu_quotes + get_stock_valuation_quote + revalidation run."""
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kwargs: _DummyGateway(calendars_by_market))
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kwargs: _DummyGateway(calendars_by_market))
 
     def _fake_obs(_gw, codes, *, market, **kwargs):
         out = {}
@@ -460,7 +460,7 @@ def _patch_real_adapter(
                 out[code] = obs_by_provider_code[code]
         return out
 
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", _fake_obs)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", _fake_obs)
 
 
 def _hk_lunch_calendar(day: str = "2026-07-17") -> dict[str, Any]:
@@ -3378,7 +3378,7 @@ def test_finding02_real_opend_fetch_diagnostics_bind_endpoint_and_symbol(
     expect_recover: bool,
 ) -> None:
     """Finding 02: Run real get_underlier_observations_opend swapping get_snapshot vs get_market_state failures."""
-    from src.application import opend_market_snapshot_fetching as omf
+    from src.adapters.futu import market_snapshot_fetching as omf
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
 
@@ -3401,11 +3401,11 @@ def test_finding02_real_opend_fetch_diagnostics_bind_endpoint_and_symbol(
     # Skip real sleep & rate limit wait while executing real retry + diagnostic tagging logic
     orig_get_obs = omf.get_underlier_observations_opend
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend",
         lambda gw, codes, **kw: orig_get_obs(gw, codes, rate_limited_call=lambda *, call, **_: call(), **kw),
     )
-    monkeypatch.setattr("src.infrastructure.futu_gateway.time.sleep", lambda _s: None)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: _FakeTransportGateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.time.sleep", lambda _s: None)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: _FakeTransportGateway())
     monkeypatch.setattr(app, "repo_base", lambda: tmp_path)
 
     cfg = _runtime_config(symbols=["0700.HK"])

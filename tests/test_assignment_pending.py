@@ -51,7 +51,7 @@ def verified_mmf_payload(observed):
 
 def fetch_live(monkeypatch, cnh_row, *, account="lx"):
     """Run the real Futu funds entry with a gateway that rejects order-history evidence."""
-    from src.application import futu_portfolio_context as fc
+    from src.adapters.futu import portfolio_context as fc
     monkeypatch.setattr("src.application.withdrawal_reserve.observe", lambda **_: {
         "status": "available", "reserved_by_currency": {}, "flow_complete": True})
 
@@ -109,7 +109,7 @@ def fetch_live(monkeypatch, cnh_row, *, account="lx"):
     (float("inf"), None),
 ])
 def test_retained_number_parser_accepts_finite_decimals_only(raw, expected):
-    from src.application.futu_portfolio_context import _finite_decimal
+    from src.application.portfolio_context_qualification import _finite_decimal
 
     assert _finite_decimal(raw) == expected
 
@@ -164,7 +164,7 @@ def test_brief_service_preserves_pending_warning_without_invalidating_cash(monke
 
 
 def test_confirmed_shared_funding_is_preserved_but_stale_file_does_not_gate_new_policy(tmp_path, monkeypatch):
-    from src.application.futu_portfolio_context import verified_shared_funding
+    from src.application.portfolio_context_qualification import verified_shared_funding
     balance = cnh_balance()
     observed = datetime.now(timezone.utc)
     payload = verified_mmf_payload(observed)

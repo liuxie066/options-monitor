@@ -288,7 +288,7 @@ def test_put_cross_zero_preserves_nonstandard_multiplier(tmp_path, side, multipl
 def test_post_trade_quality_uses_shared_snapshot_verdict(tmp_path, condition, expected):
     from datetime import datetime, timedelta, timezone
     from src.application.quality.service import check_post_trade_positions
-    from src.application.quality.opend_position_adapter import OpenDOptionSnapshot
+    from src.adapters.futu.position_adapter import OpenDOptionSnapshot
     repo = SQLiteOptionPositionsRepository(tmp_path / 'ledger.sqlite3')
     apply(repo, fill('seed', effect='open'))
     before = repo.list_trade_events()

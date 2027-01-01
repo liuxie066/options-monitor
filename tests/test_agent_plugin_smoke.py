@@ -351,6 +351,7 @@ def _patch_agent_tool_dependencies(monkeypatch, **overrides: Any) -> None:
 
     targets = {
         "run_futu_doctor": (diagnostics_tools,),
+        "probe_broker_readiness": (diagnostics_tools,),
         "build_ready_futu_broker_gateway": (diagnostics_tools,),
         "load_option_positions_repo": (diagnostics_tools,),
         "load_portfolio_context": (materialization_tools,),
@@ -363,12 +364,14 @@ def _patch_agent_tool_dependencies(monkeypatch, **overrides: Any) -> None:
         "fetch_symbol_opend": (materialization_tools,),
         "save_required_data_opend": (materialization_tools,),
     }
+    attr_aliases = {"build_ready_futu_broker_gateway": "probe_broker_readiness"}
     for name, value in overrides.items():
         modules = targets.get(name)
         if modules is None:
             raise AssertionError(f"unknown agent tool dependency override: {name}")
+        target_attr = attr_aliases.get(name, name)
         for module in modules:
-            monkeypatch.setattr(module, name, value)
+            monkeypatch.setattr(module, target_attr, value)
 
 
 def _patch_healthcheck_dependencies(monkeypatch, **overrides: Any) -> None:
@@ -1031,7 +1034,7 @@ def test_get_portfolio_context_materializes_futu_account(monkeypatch, tmp_path: 
     cfg_path = _write_healthcheck_config(tmp_path, cfg=_public_cfg_with_futu("portfolio.runtime.json", market="hk"), file_name="config.hk.json")
     monkeypatch.setattr(pipeline_context, "_persist_source_snapshot", lambda *_args: None)
     monkeypatch.setattr(
-        "src.application.futu_portfolio_context.fetch_futu_portfolio_context",
+        "src.adapters.futu.portfolio_context.fetch_futu_portfolio_context",
         lambda **_kwargs: {
             "filters": {"broker": "富途", "account": "user1"},
             "cash_by_currency": {"HKD": 10000.0},
@@ -1294,7 +1297,7 @@ def _assigned_stock_refresh_case(monkeypatch, tmp_path, *, elapsed_ms=1000, outc
     from src.application.ledger.commands import record_manual_assignment
     from src.application.agent_tools import operations_impl
     from src.application.positions import assigned_stock_quotes
-    from src.application import opend_market_snapshot_fetching
+    from src.adapters.futu import market_snapshot_fetching as opend_market_snapshot_fetching
     from src.application.tool_execution import execute_tool
 
     def ms(value):
@@ -1368,7 +1371,7 @@ def _assigned_stock_refresh_case(monkeypatch, tmp_path, *, elapsed_ms=1000, outc
 
     monkeypatch.setattr(operations_impl, "datetime", Clock)
     monkeypatch.setattr(opend_market_snapshot_fetching, "datetime", Clock)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", gateway)
     _patch_agent_tool_dependencies(monkeypatch, refresh_assigned_stock_quotes=refresh)
     case.facts = lambda: {
         "trade_events": ledger_api.trade_event_log(repo),
@@ -5127,7 +5130,7 @@ def test_scheduler_status_exposes_processed_scan_target_watermark(tmp_path: Path
 ])
 def test_healthcheck_quote_causes_reach_public_cli(monkeypatch, tmp_path, capsys, command, case, expected):
     from datetime import datetime, timedelta, timezone
-    from src.application import futu_doctor
+    from src.adapters.futu import doctor as futu_doctor
     import src.interfaces.cli.main as cli
 
     cfg_path = _write_healthcheck_config(tmp_path)

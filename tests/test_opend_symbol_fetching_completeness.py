@@ -7,8 +7,8 @@ from zoneinfo import ZoneInfo
 import pandas as pd
 import pytest
 
-from src.application.opend_market_snapshot_fetching import MarketSnapshotFetchResult
-from src.application.opend_symbol_chain_fetching import SymbolOptionChainResult
+from src.adapters.futu.market_snapshot_fetching import MarketSnapshotFetchResult
+from src.adapters.futu.symbol_chain_fetching import SymbolOptionChainResult
 from src.application.short_vol_metrics import (
     RealizedVolatilitySnapshot,
     TermMatchedRVObservation,
@@ -126,7 +126,7 @@ class _DteSelectionGateway:
 def test_fetch_symbol_preserves_completed_empty_expiration_selection(monkeypatch, tmp_path: Path, case: str) -> None:
     import socket
 
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     today = date(2026, 7, 28)
     in_scope = "2026-08-21"
@@ -191,8 +191,8 @@ def test_fetch_symbol_preserves_completed_empty_expiration_selection(monkeypatch
 
 
 def test_raw_chain_request_retains_unscoped_full_chain_contract(tmp_path: Path) -> None:
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
-    from src.infrastructure.futu_gateway import retry_futu_gateway_call
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+    from src.adapters.futu.gateway import retry_futu_gateway_call
 
     gateway = _DteSelectionGateway([])
     result = fetch_option_chains(
@@ -212,7 +212,7 @@ def test_raw_chain_request_retains_unscoped_full_chain_contract(tmp_path: Path) 
 
 
 def _install_symbol_dependencies(monkeypatch, *, chain_bundle: SymbolOptionChainResult) -> None:  # type: ignore[no-untyped-def]
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     monkeypatch.setattr(mod, "get_trading_date", lambda _market: date(2026, 5, 20))
     monkeypatch.setattr(mod, "fetch_symbol_option_chain", lambda **_kwargs: chain_bundle)
@@ -220,7 +220,7 @@ def _install_symbol_dependencies(monkeypatch, *, chain_bundle: SymbolOptionChain
 
 
 def _fetch_symbol_request(tmp_path: Path, **overrides):
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     kwargs = {
         "symbol": "NVDA",
@@ -249,7 +249,7 @@ def test_required_realized_volatility_failure_is_typed_overall_error(
     rv_status: str,
     rv_estimate: float | None,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     code = "US.NVDA.2026-06-19.P100"
     chain_bundle = _chain_bundle(
@@ -322,7 +322,7 @@ def test_required_realized_volatility_failure_is_typed_overall_error(
 
 
 def test_partial_realized_volatility_only_blocks_dependent_expiration() -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     ready = TermMatchedRVObservation(
         schema_version="term_matched_rv.v1",
@@ -385,7 +385,7 @@ def test_success_empty_marks_rv_not_applicable_without_provider_call(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     _install_symbol_dependencies(
         monkeypatch,
@@ -411,7 +411,7 @@ def test_fully_fetched_chain_filtered_to_empty_is_normalized_to_success_empty(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     _install_symbol_dependencies(
         monkeypatch,
@@ -458,7 +458,7 @@ def test_fully_fetched_chain_filtered_to_empty_is_normalized_to_success_empty(
 
 
 def test_scope_coverage_deduplicates_per_side_and_expiration_in_request_order():
-    from src.application.opend_symbol_fetching import _build_option_chain_scope_coverage
+    from src.adapters.futu.symbol_fetching import _build_option_chain_scope_coverage
 
     chain = pd.DataFrame([
         ("put", "2026-06-19", " P1 "), ("put", "2026-06-19", "P1"),
@@ -478,7 +478,7 @@ def test_observed_missing_spot_is_not_fetched_again(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     _install_symbol_dependencies(
         monkeypatch,
@@ -503,7 +503,7 @@ def test_malformed_chain_filter_input_is_a_provider_error(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     _install_symbol_dependencies(
         monkeypatch,
@@ -537,7 +537,7 @@ def test_malformed_chain_filter_input_is_a_provider_error(
 def test_option_chain_filter_rejects_non_exact_option_type(
     option_type: str,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     chain = pd.DataFrame(
         [
@@ -564,7 +564,7 @@ def test_duplicate_snapshot_code_is_a_typed_overall_error(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     code = "US.NVDA.2026-06-19.P100"
     _install_symbol_dependencies(
@@ -619,7 +619,7 @@ def test_provider_shaped_contract_rows_preserve_ready_and_minimal_failure_scope(
     monkeypatch,
     tmp_path: Path,
 ) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     ready_code = "US.NVDA260821P00170000"
     conflict_code = "US.NVDA260821P00160000"
@@ -725,7 +725,7 @@ def test_provider_shaped_contract_rows_preserve_ready_and_minimal_failure_scope(
 
 
 def test_opening_mid_requires_a_valid_two_sided_quote() -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     assert mod.calc_mid(1.0, 1.2, 9.9) == 1.1
     assert mod.calc_mid(None, None, 9.9) is None
@@ -735,7 +735,7 @@ def test_opening_mid_requires_a_valid_two_sided_quote() -> None:
 @pytest.mark.parametrize("copies", [1, 2])
 def test_symbol_releases_raw_data_between_fetch_stages(monkeypatch, tmp_path, copies):
     import weakref
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     code = "US.NVDA260619P00100000"
     _install_symbol_dependencies(monkeypatch, chain_bundle=_chain_bundle(rows=[], source_outcome="success_empty"))

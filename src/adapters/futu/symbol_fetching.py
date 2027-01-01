@@ -4,7 +4,7 @@ from src.infrastructure.io_utils import utc_now as _utc_now_iso
 """Fetch required option data using Futu OpenD.
 
 This module owns the reusable OpenD symbol-fetch orchestration. The CLI adapter
-is ``python -m src.application.opend_symbol_fetching_cli``.
+is ``python -m src.adapters.futu.symbol_fetching_cli``.
 
 This is intentionally **minimal and pragmatic**:
 - Fetch option contracts via `get_option_chain(underlier_code)`
@@ -35,17 +35,17 @@ import pandas as pd
 # Allow running as a script (python scripts/xxx.py) without package install
 # by ensuring repo root is on sys.path.
 import sys
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.adapters.futu.gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
 from src.infrastructure.fetch_control import check_fetch_control
 from src.application.opend_utils import normalize_underlier, get_trading_date
-from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.adapters.futu.call_coordinator import rate_limited_opend_call
 from src.application.expiration_normalization import normalize_expiration_ymd
 from src.application.opend_fetch_config import OpenDFetchLimits
-from src.application.opend_market_snapshot_fetching import (
+from src.adapters.futu.market_snapshot_fetching import (
     MarketSnapshotFetchResult,
     fetch_market_calendar_receipts,
     fetch_option_snapshots,
@@ -58,11 +58,11 @@ from src.application.opening_quote_evidence import (
     OpeningUnderlierObservation,
     normalize_option_observation,
 )
-from src.application.opend_symbol_chain_fetching import (
+from src.adapters.futu.symbol_chain_fetching import (
     fetch_symbol_option_chain, list_option_expirations_with_gateway,
     select_symbol_expirations, SymbolOptionChainResult,
 )
-from src.application.option_chain_fetching import (
+from src.adapters.futu.option_chain_fetching import (
     classify_option_chain_error, QueryFetchCache, FetchRangeExceeded,
     OptionChainFetchRequest, fetch_option_chains,
 )
@@ -957,13 +957,11 @@ def fetch_symbol_request(
                     if snapshots is not None and rv_scope in snapshots:
                         rv_snapshot = deepcopy(snapshots[rv_scope])
                     else:
-                        from src.application.provider_admission import (
-                            market_data_source,
-                            resolve_market_quote_port,
-                        )
+                        from src.adapters.futu.market_quote_port import OpenDMarketQuoteAdapter
 
                         rv_provider = str(request.market_data_provider or "opend").strip() or "opend"
-                        rv_quote_port = resolve_market_quote_port(provider=rv_provider)
+                        rv_quote_port = OpenDMarketQuoteAdapter()
+                        rv_source = "opend" if rv_provider == "opend" else rv_provider
                         rv_snapshot = fetch_realized_volatility_snapshot(
                             gateway,
                             underlier_code=u.code,
@@ -974,7 +972,7 @@ def fetch_symbol_request(
                             history_kline_max_wait_sec=opend_limits.history_kline.max_wait_sec,
                             history_kline_window_sec=opend_limits.history_kline.window_sec,
                             history_kline_max_calls=opend_limits.history_kline.max_calls,
-                            provider_source=market_data_source(rv_provider),
+                            provider_source=rv_source,
                             quote_port=rv_quote_port,
                             **({"facts_cache": facts_cache} if facts_cache is not None else {}),
                             **controls,

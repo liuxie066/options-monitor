@@ -12,7 +12,10 @@ import time
 if TYPE_CHECKING:
     import pandas as pd
 
-from .expiration_normalization import normalize_expiration_ymd
+from src.application.expiration_normalization import (
+    normalize_expiration_ymd,
+    within_option_chain_window,
+)
 from src.application.opend_fetch_config import (
     DEFAULT_OPTION_CHAIN_MAX_CALLS,
     DEFAULT_OPTION_CHAIN_MAX_WAIT_SEC,
@@ -21,7 +24,7 @@ from src.application.opend_fetch_config import (
 from src.application.opend_normalize import normalize_opend_option_type
 from src.infrastructure.io_utils import atomic_write_json
 from src.infrastructure.tabular_records import dataframe_records
-from src.infrastructure.futu_gateway import FutuGateway
+from src.adapters.futu.gateway import FutuGateway
 from src.infrastructure.fetch_control import check_fetch_control
 
 
@@ -412,11 +415,6 @@ def _validate_query_chain_rows(rows: list[dict[str, Any]], expiration: str | Non
             raise ValueError("option chain contains an invalid strike")
 
 
-def within_option_chain_window(start: str, end: str) -> bool:
-    # OpenD's maximum is 30 calendar days, including both endpoints.
-    return 0 <= (date.fromisoformat(end) - date.fromisoformat(start)).days < 30
-
-
 def _expiration_windows(expirations: list[str]) -> list[list[str]]:
     windows: list[list[str]] = []
     for expiration in sorted(set(expirations)):
@@ -780,12 +778,12 @@ def classify_option_chain_error(exc: Any) -> str:
 
 
 def _classify_opend_error(exc: Any) -> Any:
-    module = importlib.import_module("src.infrastructure.opend_retcodes")
+    module = importlib.import_module("src.adapters.futu.retcodes")
     return module.classify_opend_error(exc)
 
 
 def _load_opend_rate_gate_class() -> Any:
-    module = importlib.import_module("src.application.opend_rate_gate")
+    module = importlib.import_module("src.adapters.futu.rate_gate")
     return module.OpenDRateGate
 
 

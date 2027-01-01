@@ -38,6 +38,7 @@ def execution(monkeypatch, tmp_path):
     monkeypatch.setattr(app, "time", clock)
     monkeypatch.setattr(read_execution, "time", clock)
     monkeypatch.setattr(earnings_calendar, "monotonic", clock.monotonic)
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.monotonic", clock.monotonic)
     monkeypatch.setattr(app, "_now", lambda: state.now)
 
     def unexpected(*args, **kwargs):
@@ -144,8 +145,8 @@ def execution(monkeypatch, tmp_path):
 
     state.execute = execute
     monkeypatch.setattr(app, "_prepare", prepare)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", gateway)
-    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fetch)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", gateway)
+    monkeypatch.setattr("src.adapters.futu.symbol_fetching.fetch_symbol_request", fetch)
     monkeypatch.setattr(app, "current_exchange_rate_snapshot", fx)
     return state
 
@@ -311,7 +312,7 @@ def test_final_stale_recheck_removes_candidates_and_recounts_without_refetch(exe
 @pytest.mark.parametrize("stop", ["deadline", "cancelled"])
 def test_late_financial_fetch_preserves_prior_query_and_closes_after_sdk_returns(execution, monkeypatch, stop):
     entered, release, returned, cancelled = (threading.Event() for _ in range(4))
-    from src.application import opend_symbol_fetching as _osf
+    from src.adapters.futu import symbol_fetching as _osf
     original_fetch = _osf.fetch_symbol_request
     responses = []
 

@@ -1683,31 +1683,14 @@ def _validate_physical_binding(
                 f"required-data {subject} physical binding mismatch"
             )
         actual_route_key = str(observed.get("route_key") or "").strip()
-        if subject == "operational fetch policy":
-            if not actual_route_key:
-                raise SourceReceiptError(
-                    f"required-data {subject} physical binding is invalid"
-                )
-            if actual_route_key != expected_route_key:
-                raise SourceReceiptError(
-                    f"required-data {subject} physical binding mismatch"
-                )
-        else:
-            if actual_route_key:
-                if actual_route_key != expected_route_key:
-                    raise SourceReceiptError(
-                        f"required-data {subject} physical binding mismatch"
-                    )
-            else:
-                has_legacy_addr = (
-                    bool(str(observed.get("host") or "").strip())
-                    and isinstance(observed.get("port"), int)
-                    and not isinstance(observed.get("port"), bool)
-                )
-                if not has_legacy_addr:
-                    raise SourceReceiptError(
-                        f"required-data {subject} physical binding is invalid"
-                    )
+        if not actual_route_key:
+            raise SourceReceiptError(
+                f"required-data {subject} physical binding is invalid"
+            )
+        if actual_route_key != expected_route_key:
+            raise SourceReceiptError(
+                f"required-data {subject} physical binding mismatch"
+            )
         if "host" in expected and "port" in expected:
             actual_port = observed.get("port")
             expected_port = expected.get("port")

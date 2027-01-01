@@ -272,8 +272,8 @@ def test_phone_verify_stays_a_failure_and_records_account_reason(fake_runlog_fac
 
 
 def test_watchdog_probe_hard_timeout_and_login_classification(monkeypatch, tmp_path) -> None:
-    from src.infrastructure import external_services
-    from src.infrastructure.opend_watchdog import classify_watchdog_result
+    from src.adapters.futu import watchdog as opend_watchdog
+    from src.adapters.futu.watchdog import classify_watchdog_result
 
     calls = []
 
@@ -282,8 +282,8 @@ def test_watchdog_probe_hard_timeout_and_login_classification(monkeypatch, tmp_p
         raise subprocess.TimeoutExpired(command, kwargs["timeout_sec"],
             output="init connect fail: msg=登录密码被修改,已退出登录".encode())
 
-    monkeypatch.setattr(external_services, "run_command", timed_out)
-    result = external_services.run_opend_watchdog(
+    monkeypatch.setattr(opend_watchdog, "run_command", timed_out)
+    result = opend_watchdog.run_opend_watchdog(
         vpy=tmp_path / "python", base=tmp_path, host="127.0.0.1", port=11111,
         timeout_sec=4, required_capability="quote",
     )
@@ -296,7 +296,7 @@ def test_watchdog_probe_hard_timeout_and_login_classification(monkeypatch, tmp_p
 
 
 def test_watchdog_probe_kills_stuck_sdk_process(tmp_path) -> None:
-    from src.infrastructure.external_services import run_opend_watchdog
+    from src.adapters.futu.watchdog import run_opend_watchdog
 
     fake_python = tmp_path / "stuck-sdk"
     fake_python.write_text(

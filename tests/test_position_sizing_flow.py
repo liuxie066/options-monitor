@@ -34,7 +34,7 @@ SIZING_KEYS = ("symbol_concentration_current", "symbol_concentration_after_exist
 @pytest.mark.parametrize("mode", ["put", "call"])
 def test_single_account_sizing_survives_real_decision_seal_and_brief(tmp_path, mode) -> None:
     account_dir = _write_labeled_put_candidates(tmp_path)
-    from src.application.futu_portfolio_context import build_futu_portfolio_context
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context
 
     context = _account_nvda_context()
     recovery_proof = {"source_snapshot_id": "prepared-old", "run_id": "run-1", "quotes": [{"code": "NVDA", "price_native": "70"}]}

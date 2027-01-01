@@ -13,7 +13,7 @@ from src.application import opend_symbol_outputs as outputs
 
 
 def _mod():
-    return importlib.import_module("src.application.opend_symbol_fetching_cli")
+    return importlib.import_module("src.adapters.futu.symbol_fetching_cli")
 
 
 def _request(value: object) -> Any:

@@ -2,7 +2,7 @@
 from copy import deepcopy
 from datetime import datetime, timezone
 
-from src.application.futu_portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
 from src.application.portfolio_context_service import evaluate_account_cash_snapshot
 
 

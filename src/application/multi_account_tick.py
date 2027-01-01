@@ -80,12 +80,12 @@ from src.application.tick_scheduler_context import (
     build_tick_scheduler_context,
 )
 from src.application.experience_mode import validate_experience_request
-from src.application.provider_admission import require_market_quote_port
-from src.infrastructure.fetch_control import check_fetch_control
-from src.infrastructure.external_services import (
-    run_opend_watchdog,
-    run_scan_scheduler_cli,
+from src.application.provider_admission import (
+    require_market_quote_port,
+    run_market_watchdog as run_opend_watchdog,
 )
+from src.infrastructure.fetch_control import check_fetch_control
+from src.infrastructure.external_services import run_scan_scheduler_cli
 
 from domain.storage.repositories import state_repo
 

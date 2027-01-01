@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.infrastructure import futu_gateway as gateway
+from src.adapters.futu import gateway as gateway
 
 
 class _SDKContext:
@@ -117,7 +117,7 @@ def test_abandoned_sdk_process_does_not_delay_normal_cli_exit():
     env.pop("OM_TICK_HANG_TRACEBACK_PATH", None)
     script = """
 from test_futu_query_process_timeout import _context
-from src.infrastructure import futu_gateway as g
+from src.adapters.futu import gateway as g
 proxy, remote = _context()
 g.FUTU_QUERY_TIMEOUT_SEC = 0.1
 try:
@@ -174,7 +174,7 @@ def test_default_production_query_process_uses_subprocess_without_resource_track
     script = """
 import multiprocessing.connection as mpconn
 import os, subprocess
-from src.infrastructure import futu_gateway as g
+from src.adapters.futu import gateway as g
 
 def child_procs():
     out = subprocess.check_output(["ps", "-eo", "pid=,ppid=,args="], text=True)

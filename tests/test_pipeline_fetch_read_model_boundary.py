@@ -223,7 +223,7 @@ def _fetch_spec_for_side_plans(
 
 
 def _nvda_put_fetch_plan(*, expirations: list[str]):  # type: ignore[no-untyped-def]
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
     from src.application.required_data_planning import (
@@ -280,7 +280,7 @@ def _nvda_put_fetch_plan(*, expirations: list[str]):  # type: ignore[no-untyped-
 
 
 def _nvda_split_side_fetch_plan():  # type: ignore[no-untyped-def]
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
     from src.application.required_data_planning import (
@@ -363,7 +363,7 @@ def _success_rows_expiration_discovery(
     expirations: list[str],
     trading_date: str,
 ):  # type: ignore[no-untyped-def]
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
 
@@ -387,7 +387,7 @@ def _success_rows_expiration_discovery(
 
 
 def _nvda_empty_fetch_plan(*, spot_reference=None, underlier_observation=None):  # type: ignore[no-untyped-def]
-    from src.application.opend_symbol_chain_fetching import OptionExpirationDiscoveryResult
+    from src.adapters.futu.symbol_chain_fetching import OptionExpirationDiscoveryResult
     from src.application.required_data_planning import RequiredDataFetchPlanBundle
 
     discovery = OptionExpirationDiscoveryResult(
@@ -970,7 +970,7 @@ def test_ensure_required_data_rejects_direct_contract_coverage_gap(
     from src.application.source_receipts import (
         SourceReceiptError,
     )
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
     from src.application.required_data_planning import (
@@ -1371,7 +1371,7 @@ def test_single_symbol_facade_preserves_complete_and_partial_overlap_evidence(
     monkeypatch: pytest.MonkeyPatch,
     tmp_path: Path,
 ) -> None:
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
     from src.application.required_data_planning import (
@@ -1657,7 +1657,7 @@ def test_ensure_required_data_rejects_partial_payload_with_usable_rows(
 
 def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp_path: Path) -> None:
     from src.application.required_data_fetching import RequiredDataFetchRequest
-    import src.application.opend_symbol_fetching as osf
+    import src.adapters.futu.symbol_fetching as osf
     import src.application.required_data_fetching as mod
 
     old_fetch = osf.fetch_symbol_request
@@ -1692,7 +1692,7 @@ def test_fetch_required_data_opend_normalizes_timestamp_explicit_expirations(tmp
 
 def test_fetch_required_data_opend_forwards_side_strike_windows(tmp_path: Path) -> None:
     from src.application.required_data_fetching import RequiredDataFetchRequest
-    import src.application.opend_symbol_fetching as osf
+    import src.adapters.futu.symbol_fetching as osf
     import src.application.required_data_fetching as mod
 
     old_fetch = osf.fetch_symbol_request
@@ -2181,12 +2181,12 @@ def test_tcom_shared_required_data_is_account_order_invariant(
     from datetime import date
 
     import src.application.opend_utils as opend_utils
-    import src.application.opend_symbol_chain_fetching as chain_fetching
+    import src.adapters.futu.symbol_chain_fetching as chain_fetching
     import src.application.required_data_planning as planning
     import src.application.required_data_steps as steps
 
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 7, 22))
     monkeypatch.setattr(chain_fetching, "get_trading_date", lambda market: date(2026, 7, 22))
 
@@ -2281,12 +2281,12 @@ def test_tcom_concurrent_plan_construction_is_account_invariant(
     from datetime import date
 
     import src.application.opend_utils as opend_utils
-    import src.application.opend_symbol_chain_fetching as chain_fetching
+    import src.adapters.futu.symbol_chain_fetching as chain_fetching
     import src.application.required_data_planning as planning
     from src.application.tick_account_execution import run_account_outcomes
 
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-21", "2026-09-18"])
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 43.07)
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 7, 22))
     monkeypatch.setattr(chain_fetching, "get_trading_date", lambda market: date(2026, 7, 22))
 

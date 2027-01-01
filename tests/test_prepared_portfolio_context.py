@@ -1264,7 +1264,7 @@ def test_prepared_cash_replay_preserves_original_verdict(tmp_path, monkeypatch, 
     from cash_evidence_helpers import cash_portfolio
     from src.application.daily_decision_brief_service import _build_funds
     from src.application.wheel.candidate_snapshot import load_wheel_candidate_cash_fact
-    import src.application.futu_portfolio_context as futu
+    import src.adapters.futu.portfolio_context as futu
 
     class CashWorker(_CompletedWorker):
         def __init__(self, command, **kwargs):
@@ -1332,7 +1332,7 @@ def test_failed_cash_evidence_survives_real_worker_manifest_and_brief(tmp_path, 
     def fail(**kwargs):
         calls.append(kwargs)
         raise RuntimeError("offline fixture")
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fail)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", fail)
     class RealWorker(_CompletedWorker):
         def __init__(self, command, **kwargs):
             assert prepared.run_worker(Path(command[-1])) == 0
@@ -1366,7 +1366,7 @@ def _prepare_cached_holdings_receipts(tmp_path, monkeypatch, *, run_id, ages):
     from tests.cash_evidence_helpers import cash_config, cash_portfolio
     from src.application import portfolio_context_service as service
     from src.application import prepared_portfolio_context as prepared
-    from src.application.futu_portfolio_context import build_futu_portfolio_context
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context
     from src.infrastructure import exchange_rates
 
     evaluation = datetime(2026, 10, 11, tzinfo=timezone.utc)
@@ -1425,7 +1425,7 @@ def _prepare_cached_holdings_receipts(tmp_path, monkeypatch, *, run_id, ages):
             return dict(cached[kwargs["account"]])
         raise OSError("synthetic holdings refresh failure")
 
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", failed_refresh)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", failed_refresh)
     authorities, states, cached, cache_bytes = {}, {}, {}, {}
     for account, age in ages.items():
         data_path = tmp_path / f"{account}.data.json"

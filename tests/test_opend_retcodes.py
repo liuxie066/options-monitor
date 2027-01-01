@@ -1,11 +1,11 @@
 from __future__ import annotations
 
-from src.infrastructure.futu_gateway import (
+from src.adapters.futu.gateway import (
     FutuGatewayAuthExpiredError, FutuGatewayNeed2FAError,
     FutuGatewayNeedPicVerifyError, FutuGatewayRateLimitError,
 )
-from src.infrastructure.opend_retcodes import OpenDRetCode, classify_opend_error
-from src.infrastructure.opend_watchdog import classify_watchdog_result
+from src.adapters.futu.retcodes import OpenDRetCode, classify_opend_error
+from src.adapters.futu.watchdog import classify_watchdog_result
 
 
 def test_classify_opend_error_prefers_exception_code() -> None:

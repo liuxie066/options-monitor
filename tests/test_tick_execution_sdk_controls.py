@@ -12,7 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.application import plugin_runtime
-from src.infrastructure import futu_gateway as gateway
+from src.adapters.futu import gateway as gateway
 
 
 def _write_json_atomic(path: Path, payload: dict[str, object]) -> None:

@@ -4,14 +4,14 @@ from decimal import Decimal
 
 import pytest
 
-from src.application.quality import opend_position_adapter as adapter
+from src.adapters.futu import position_adapter as adapter
 from src.application.quality.gate import QualityGateBlocked, assert_quality_allows
 from src.application.quality.position_checks import (
     _contract_terms_drifts,
     build_position_dataset,
     normalize_opend_positions,
 )
-from src.infrastructure.futu_gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
+from src.adapters.futu.gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
 
 
 NOW = datetime(2026, 7, 13, 10, tzinfo=timezone.utc)

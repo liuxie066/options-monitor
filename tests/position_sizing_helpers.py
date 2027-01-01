@@ -8,7 +8,7 @@ def with_sizing_evidence(context, *, quotes=(), positions=()):
     snapshot = context.get("position_snapshot_input")
     stocks = context.get("stocks_by_symbol")
     if isinstance(snapshot, dict) and not snapshot.get("rows") and isinstance(stocks, dict) and stocks:
-        from src.application.futu_portfolio_context import build_futu_position_snapshot
+        from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 
         context["position_snapshot_input"] = build_futu_position_snapshot(
             rows=[

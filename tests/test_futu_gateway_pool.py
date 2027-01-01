@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool, is_gateway_connection_error
+from src.adapters.futu.gateway_pool import ThreadLocalFutuGatewayPool, is_gateway_connection_error
 
 
 class _Gateway:
@@ -23,7 +23,7 @@ def test_gateway_pool_reuses_per_endpoint_and_closes(monkeypatch) -> None:
         built.append(gateway)
         return gateway
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", _build)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_gateway", _build)
     pool = ThreadLocalFutuGatewayPool()
 
     first = pool.get_gateway(host="127.0.0.1", port=11111, chain_cache=True)
@@ -44,7 +44,7 @@ def test_gateway_pool_replaces_disconnected_gateway(monkeypatch) -> None:
     def _build(**_kwargs):
         return built.pop(0)
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", _build)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_gateway", _build)
     pool = ThreadLocalFutuGatewayPool()
 
     first = pool.get_gateway(host="127.0.0.1", port=11111, chain_cache=True)
@@ -63,7 +63,7 @@ def test_gateway_pool_closes_after_repeated_connection_failures(monkeypatch) -> 
         built.append(gateway)
         return gateway
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_gateway", _build)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_gateway", _build)
     pool = ThreadLocalFutuGatewayPool()
     pool.get_gateway(host="127.0.0.1", port=11111, chain_cache=True)
 

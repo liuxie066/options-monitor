@@ -383,7 +383,7 @@ remaining_max_annualized_return =
 
 ### 复用和新增契约
 
-检索范围是 `domain/domain/close_advice.py`、`src/application/close_advice_runner.py`、`src/application/close_advice_required_data.py`、`src/application/tick_account_execution.py`、`src/application/opend_symbol_fetching.py`、`src/application/short_vol_metrics.py`、`src/application/opening_quote_evidence.py`、`src/application/agent_tools/materialization_impl.py`、`src/infrastructure/futu_gateway.py` 和本文件；关键词为 `remaining_trading_sessions`、`term_matched_rv`、`get_trading_days`、`market_state`、`business_date`、`legacy_mutable`。未找到独立于 RV 的封存 Close Advice 日历字段；现有 `remaining_trading_sessions` 是领域入参/报告列，不是独立取数证据。
+检索范围是 `domain/domain/close_advice.py`、`src/application/close_advice_runner.py`、`src/application/close_advice_required_data.py`、`src/application/tick_account_execution.py`、`src/adapters/futu/symbol_fetching.py`、`src/application/short_vol_metrics.py`、`src/application/opening_quote_evidence.py`、`src/application/agent_tools/materialization_impl.py`、`src/adapters/futu/gateway.py` 和本文件；关键词为 `remaining_trading_sessions`、`term_matched_rv`、`get_trading_days`、`market_state`、`business_date`、`legacy_mutable`。未找到独立于 RV 的封存 Close Advice 日历字段；现有 `remaining_trading_sessions` 是领域入参/报告列，不是独立取数证据。
 
 | 概念或实现 | 归属决定 |
 |---|---|

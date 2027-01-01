@@ -17,7 +17,8 @@ def test_entry_imports_service_module() -> None:
     cli = _read("src/interfaces/cli/main.py")
     run_ops = _read("src/interfaces/cli/run_ops.py")
 
-    assert "from src.infrastructure.external_services import (" in multi_tick
+    assert "from src.infrastructure.external_services import run_scan_scheduler_cli" in multi_tick
+    assert "from src.application.provider_admission import (" in multi_tick
     assert "handle_run_command(" in cli
     assert "from src.application.multi_account_tick import run_tick" in run_ops
 
@@ -131,47 +132,11 @@ def test_trading_calendar_endpoint_fails_closed_on_route_conflict(monkeypatch) -
         assert tick._is_trading_day_guard_for_market(cfg, "US") == (None, "US")
 
 
-def test_trading_day_via_futu_port_closed_returns_unavailable_without_sdk_context(monkeypatch) -> None:
-    import time
-
+def test_external_services_is_vendor_free_and_retired_trading_day_via_futu() -> None:
     from src.infrastructure import external_services as svc
 
-    monkeypatch.setattr(
-        svc,
-        "build_futu_gateway",
-        lambda **_kwargs: (_ for _ in ()).throw(
-            AssertionError("closed port must not build a gateway")
-        ),
-    )
-    monkeypatch.setattr(svc, "port_open", lambda host, port: False)
-
-    t0 = time.monotonic()
-    result = svc.trading_day_via_futu(host="127.0.0.9", port=11119, market="HK")
-    assert result == (None, "HK")
-    assert time.monotonic() - t0 < 1.0
-
-
-def test_trading_day_via_futu_uses_gateway(monkeypatch) -> None:
-    from datetime import date
-
-    from src.infrastructure import external_services as svc
-
-    calls: list[dict[str, object]] = []
-
-    class _Gateway:
-        def get_trading_days(self, **kwargs):  # noqa: ANN003, ANN201
-            calls.append(kwargs)
-            return [{"time": "2026-08-26", "trade_date_type": "WHOLE"}]
-
-        def close(self) -> None:
-            calls.append({"closed": True})
-
-    monkeypatch.setattr(svc, "port_open", lambda _host, _port: True)
-    monkeypatch.setattr(svc, "build_futu_gateway", lambda **_kwargs: _Gateway())
-    monkeypatch.setattr(svc, "_trading_date", lambda _market: date(2026, 8, 26))
-
-    assert svc.trading_day_via_futu(host="127.0.0.1", port=11111, market="US") == (True, "US")
-    assert calls == [
-        {"market": "US", "start": "2026-08-26", "end": "2026-08-26"},
-        {"closed": True},
-    ]
+    assert not hasattr(svc, "trading_day_via_futu")
+    assert not hasattr(svc, "run_opend_watchdog")
+    src_text = _read("src/infrastructure/external_services.py")
+    assert "futu_gateway" not in src_text
+    assert "opend_watchdog" not in src_text

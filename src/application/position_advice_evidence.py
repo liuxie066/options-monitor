@@ -20,6 +20,19 @@ QUOTE_RIGHTS_FIELDS = (
     "quote_rights_option", "quote_rights_received_at_utc",
 )
 
+REALTIME_QUOTE_RIGHT_LEVELS = frozenset({"LV1", "LV2", "LV3"})
+
+
+def quote_rights_proven(requirement: Mapping[str, Any] | None, *, market: str) -> bool:
+    """Single authoritative check for proven realtime quote rights on both underlier and option."""
+    req = requirement or {}
+    return (
+        req.get("quote_rights_status") == "ok"
+        and req.get("quote_rights_market") == market
+        and req.get("quote_rights_underlier") in REALTIME_QUOTE_RIGHT_LEVELS
+        and req.get("quote_rights_option") in REALTIME_QUOTE_RIGHT_LEVELS
+    )
+
 
 def current_position_advice_evidence(
     *, position: Mapping[str, Any], quote: Mapping[str, Any] | None,
@@ -75,10 +88,7 @@ def current_position_advice_evidence(
         flags.append("market_not_continuous")
     if not recent(state_time) or snapshot is None or state_time is None or state_time < snapshot:
         flags.append("post_snapshot_state_unproven")
-    if (requirement.get("quote_rights_status") != "ok"
-        or requirement.get("quote_rights_market") != market
-        or requirement.get("quote_rights_underlier") not in {"LV1", "LV2", "LV3"}
-        or requirement.get("quote_rights_option") not in {"LV1", "LV2", "LV3"}):
+    if not quote_rights_proven(requirement, market=market):
         flags.append("realtime_quote_rights_unproven")
     if not recent(rights_time) or snapshot is None or rights_time is None or rights_time < snapshot:
         flags.append("quote_rights_time_unproven")

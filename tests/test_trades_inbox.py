@@ -130,7 +130,7 @@ def test_underlying_review_does_not_mask_new_economic_conflict_after_handled(tmp
 
 def test_underlying_review_preserves_missing_status_after_real_manual_handled(tmp_path, monkeypatch):
     from tests.test_trades_lookup_economics import _gateway, _payload, _setup
-    from src.application.trades import futu_detail_lookup
+    from src.adapters.futu import detail_lookup as futu_detail_lookup
     from src.application.trades.deal_identity import broker_deal_key_from_payload
     from src.application.trades.inbox import TRADE_INTAKE_ADAPTER_VERSIONS
     repo, path, process = _setup(tmp_path)

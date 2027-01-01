@@ -156,7 +156,7 @@ def test_collector_scopes_account_day_and_closes_on_failure(tmp_path,monkeypatch
         def fetch(self,**kw):
             calls.append(kw);p=proof();return p['matches'],p['diagnostics']
         def close(self):calls.append('closed')
-    monkeypatch.setattr('src.infrastructure.futu_history_deals.OpenDHistoryDealClient',Client)
+    monkeypatch.setattr('src.adapters.futu.history_deals.OpenDHistoryDealClient',Client)
     result=collect_futu_environment_evidence(repo,event_id=EID,config=config,market='hk')
     assert result['matches'][0]['deal_id']=='7717'
     assert calls[1]['futu_account_ids']==['1001'] and calls[1]['lookback_hours']==24
@@ -279,7 +279,7 @@ def test_provider_failure_and_cancellation_close_without_ledger_effect(tmp_path,
         def __init__(self,**kw):pass
         def fetch(self,**kw):raise failure
         def close(self):closed.append(True)
-    monkeypatch.setattr('src.infrastructure.futu_history_deals.OpenDHistoryDealClient',Client)
+    monkeypatch.setattr('src.adapters.futu.history_deals.OpenDHistoryDealClient',Client)
     with pytest.raises(RuntimeError,match='provider unavailable'):
         collect_futu_environment_evidence(repo,event_id=EID,config=config,market='hk')
     assert closed==[True] and storage(repo)==before

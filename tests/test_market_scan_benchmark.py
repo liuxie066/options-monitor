@@ -32,7 +32,7 @@ from src.application.multi_tick import required_data_prefetch
 from src.application.account_config import build_account_runtime_config
 assert required_data_prefetch.build_account_runtime_config is build_account_runtime_config
 unexpected = (set(sys.modules) - before) & {
-    "pandas", "src.application.opend_symbol_fetching", "src.application.opend_symbol_outputs",
+    "pandas", "src.adapters.futu.symbol_fetching", "src.application.opend_symbol_outputs",
     "src.application.earnings_calendar", "domain.services",
     "src.application.account_run", "src.application.ledger.api", "sqlite3",
     "src.application.pipeline_watchlist", "src.application.symbol_monitoring",

@@ -22,8 +22,8 @@ def no_provider(monkeypatch):
 
 
 def test_discovery_control_reaches_gateway_retry_limiter_and_sdk(tmp_path, monkeypatch):
-    from src.application import opend_symbol_chain_fetching as discovery
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import symbol_chain_fetching as discovery
+    from src.adapters.futu import gateway as futu_gateway
     deadline = time.monotonic() + 30
     cancelled = lambda: False
     events = []
@@ -56,8 +56,8 @@ def test_discovery_control_reaches_gateway_retry_limiter_and_sdk(tmp_path, monke
 @pytest.mark.parametrize("controlled", [False, True])
 @pytest.mark.parametrize("fallback", [False, True])
 def test_chain_request_control_reaches_actual_gateway_and_type_fallback(tmp_path, controlled, fallback):
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
-    from src.infrastructure.futu_gateway import retry_futu_gateway_call
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+    from src.adapters.futu.gateway import retry_futu_gateway_call
     deadline = time.monotonic() + 30
     cancelled = lambda: False
     controls = {"deadline": deadline, "cancelled": cancelled} if controlled else {}
@@ -84,7 +84,7 @@ def test_chain_request_control_reaches_actual_gateway_and_type_fallback(tmp_path
 
 @pytest.mark.parametrize("controlled", [False, True])
 def test_earnings_actual_gateway_receives_controls_only_when_present(controlled):
-    from src.application.earnings_calendar import fetch_market_earnings_calendar
+    from src.adapters.futu.earnings_calendar import fetch_market_earnings_calendar
     from tests.test_earnings_calendar_deadline import _request
     deadline = time.monotonic() + 30
     cancelled = lambda: False
@@ -104,7 +104,7 @@ def test_earnings_actual_gateway_receives_controls_only_when_present(controlled)
 
 
 def test_discovery_does_not_convert_run_cancellation_to_provider_failure(tmp_path):
-    from src.application.opend_symbol_chain_fetching import discover_option_expirations
+    from src.adapters.futu.symbol_chain_fetching import discover_option_expirations
     stopped = [False]
     calls = []
     def fetch(*args, **kwargs):
@@ -121,7 +121,7 @@ def test_wave_wait_and_warmup_do_not_start_after_cancellation(monkeypatch):
     from src.application.multi_tick import required_data_prefetch as prefetch
     def no_sleep(seconds):
         pytest.fail("cancelled rate-limit wait slept")
-    monkeypatch.setattr("src.infrastructure.futu_gateway.time.sleep", no_sleep)
+    monkeypatch.setattr("src.adapters.futu.gateway.time.sleep", no_sleep)
     with pytest.raises(TimeoutError, match="cancelled"):
         prefetch._sleep_after_rate_limit_wave(30, cancelled=lambda: True)
     with pytest.raises(TimeoutError, match="cancelled"):
@@ -205,9 +205,9 @@ def test_prefetch_subprocess_control_uses_existing_runner_and_not_plan_identity(
         "symbol": "AAPL", "sell_put": {"enabled": True, "min_dte": 7, "max_dte": 50, "max_strike": 200},
     }])
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **kwargs: ({}, set()))
-    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **kwargs: {})
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-28"])
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars", lambda **kwargs: {})
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-28"])
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 8, 4))
     def command(cmd, **kwargs):
         assert kwargs["deadline"] == deadline and kwargs["cancelled"] is cancelled
@@ -234,6 +234,7 @@ def test_prefetch_subprocess_control_uses_existing_runner_and_not_plan_identity(
 
 def test_earnings_prefetch_forwards_same_control_to_existing_boundaries(tmp_path, monkeypatch):
     from datetime import datetime, timezone
+    from src.adapters.futu import earnings_calendar as futu_calendar
     from src.application import earnings_calendar as calendar
     deadline = time.monotonic() + 30
     cancelled = lambda: False
@@ -250,8 +251,8 @@ def test_earnings_prefetch_forwards_same_control_to_existing_boundaries(tmp_path
         seen.append("calendar")
         return {"schema_version": calendar.EARNINGS_CALENDAR_SCHEMA_VERSION,
                 "status": "ok", "absence_authoritative": True, "intervals": [], "snapshot_hash": "a" * 64}
-    monkeypatch.setattr(calendar, "fetch_market_earnings_calendar", fetch)
-    calendar.prefetch_market_earnings_calendars(market_requests={"US": {"scan_date": "2026-08-04"}},
+    monkeypatch.setattr(futu_calendar, "fetch_market_earnings_calendar", fetch)
+    futu_calendar.prefetch_market_earnings_calendars(market_requests={"US": {"scan_date": "2026-08-04"}},
         output_dir=tmp_path, scan_at_utc=datetime.now(timezone.utc), gateway_builder=build,
         deadline=deadline, cancelled=cancelled)
     assert seen == ["gateway", "calendar", "close"]

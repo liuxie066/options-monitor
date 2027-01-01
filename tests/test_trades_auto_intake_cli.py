@@ -50,7 +50,7 @@ def test_public_cli_propagates_real_multi_source_result(tmp_path, monkeypatch, s
 def test_explicit_underlying_conflict_blocks_real_intake_and_retry(tmp_path, monkeypatch, shape):
     from copy import deepcopy
     from tests.test_trades_lookup_economics import _payload, _setup
-    from src.application.trades import futu_detail_lookup
+    from src.adapters.futu import detail_lookup as futu_detail_lookup
     from src.application.trades.normalizer import normalize_trade_deal
     from src.application.trades.inbox import read_trade_payload, read_trade_source_evidence, trade_payload_evidence_ref
     raw = _payload(qty="1", price="2.50", underlying_symbol="US.NVDA")
@@ -297,7 +297,7 @@ def test_state_corruption_reaches_real_main_and_child_error_boundary(tmp_path, m
     monkeypatch.setattr(auto_intake, "opend_fetch_kwargs", lambda *_: None)
     monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda *_: False, raising=False)
     monkeypatch.setattr(auto_intake, "normalize_trade_deal", normalize)
-    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", enrich)
+    monkeypatch.setattr("src.adapters.futu.detail_lookup.enrich_trade_push_payload_with_account_id", enrich)
     monkeypatch.setattr(auto_intake, "resolve_trade_deal", unexpected)
     monkeypatch.setattr(auto_intake, "append_trade_intake_audit", lambda _path, event: audits.append(event))
     monkeypatch.setattr(auto_intake, "trade_payload_commit_scope", lambda *_, **__: nullcontext())
@@ -838,19 +838,19 @@ def test_source_loop_retries_checkpoint_before_building_settlement_gateway(
         monotonic += 61
         return float(monotonic)
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(
         auto_intake,
         "append_lifecycle_attempt_checkpoint_seal",
         checkpoint,
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_futu_gateway",
+        "src.adapters.futu.gateway.build_futu_gateway",
         lambda **_kwargs: order.append("gateway") or Gateway(),
     )
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg: SimpleNamespace(
             ok=False,
             errors=("quote unavailable",),
@@ -1013,15 +1013,15 @@ def test_disabled_settlement_observation_retries_seal_without_gateways(
             "process_counters": kwargs["process_metrics"],
         }
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(
         auto_intake,
         "append_lifecycle_attempt_checkpoint_seal",
         checkpoint,
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_futu_gateway",
+        "src.adapters.futu.gateway.build_futu_gateway",
         lambda **_kwargs: pytest.fail("settlement gateway must stay disabled"),
     )
     monkeypatch.setattr(
@@ -1458,7 +1458,7 @@ def test_listener_binds_push_source_before_enqueue(monkeypatch, tmp_path: Path) 
         def close(self):
             return None
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", _Listener)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", _Listener)
     monkeypatch.setattr(
         auto_intake,
         "enqueue_trade_payload",
@@ -1568,8 +1568,8 @@ def test_listener_retry_preserves_source_without_dry_run_refresh_side_effects(
             },
         }
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", _Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", _History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", _Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _History)
     monkeypatch.setattr(auto_intake, "_process_payload", _process)
     monkeypatch.setattr(
         auto_intake,
@@ -1897,8 +1897,8 @@ def test_listener_core_owns_one_durable_attempt(tmp_path, monkeypatch, failure):
             pass
         def close(self):
             pass
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_, **__: None)
     reconciled_sources = []
     monkeypatch.setattr(
@@ -1906,7 +1906,7 @@ def test_listener_core_owns_one_durable_attempt(tmp_path, monkeypatch, failure):
         "reconcile_due_lifecycle_cases_for_source",
         lambda *_, **kwargs: (reconciled_sources.append(kwargs["source"]) or {}),
     )
-    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", lambda raw, **_: raw)
+    monkeypatch.setattr("src.adapters.futu.detail_lookup.enrich_trade_push_payload_with_account_id", lambda raw, **_: raw)
     monkeypatch.setattr("src.application.trades.normalizer.resolve_multiplier_with_source_and_diagnostics",
                         lambda **_: (None, None, {}))
     if failure == "exception":
@@ -1985,8 +1985,8 @@ def _run_failure_case_listener(tmp_path, monkeypatch, *, on_start=None, rows=())
         def close(self):
             pass
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(auto_intake, "_reconcile_source_completion", lambda **_: {})
     monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", lambda **_: {})
     monkeypatch.setattr(auto_intake, "recover_order_fee_targets", lambda *_, **__: {
@@ -1995,7 +1995,7 @@ def _run_failure_case_listener(tmp_path, monkeypatch, *, on_start=None, rows=())
     monkeypatch.setattr(auto_intake, "_refresh_lifecycle_delivery_status", lambda *_, **__: None)
     monkeypatch.setattr(auto_intake, "is_portfolio_management_enabled", lambda _: False, raising=False)
     monkeypatch.setattr(auto_intake, "list_retryable_trade_payloads", lambda *_, **__: list(rows))
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda _: SimpleNamespace(
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda _: SimpleNamespace(
         ok=False, errors=("offline test",), status="unavailable"))
     assert auto_intake._run_listener_source_loop(
         source=source, repo=repo, cfg={}, cfg_path=tmp_path / "config.json", runtime_root=tmp_path,
@@ -2103,7 +2103,7 @@ def test_intake_preparation_failure_keeps_batch_processing_and_retries(tmp_path,
         return {"status": "applied", "deal_id": payload["deal_id"]}
 
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", checkpoint)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_futu_gateway", gateway)
     monkeypatch.setattr(auto_intake, "_process_payload", process)
     monkeypatch.setattr(auto_intake, "ensure_lifecycle_timing_after_intake",
                         lambda *_, **__: order.append("timing") or {"created": True})
@@ -2133,7 +2133,7 @@ def test_inbox_fee_state_load_is_lazy(tmp_path, monkeypatch, result_status, trus
                                            "account": "lx", "futu_account_id": "REAL_LX"}
     loads, targets = [], []
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_, **__: None)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", lambda **_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("src.adapters.futu.gateway.build_futu_gateway", lambda **_: SimpleNamespace(close=lambda: None))
     monkeypatch.setattr(auto_intake, "ensure_lifecycle_timing_after_intake", lambda *_, **__: None)
     monkeypatch.setattr(auto_intake, "_process_payload", lambda *_, **__: {"status": result_status})
     monkeypatch.setattr(auto_intake, "load_trade_intake_state", lambda path: loads.append(path) or {"marker": True})
@@ -2348,19 +2348,19 @@ def test_source_loop_carries_listening_status_across_iterations(
             }] if collector_error and len(observed) == 1 else [],
         }
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(
         auto_intake,
         "append_lifecycle_attempt_checkpoint_seal",
         lambda *_args, **_kwargs: order.append("seal"),
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_futu_gateway",
+        "src.adapters.futu.gateway.build_futu_gateway",
         lambda **_kwargs: order.append("gateway") or Gateway(),
     )
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg: SimpleNamespace(ok=False, errors=("quote unavailable",), status="unavailable", host=None, port=None),
     )
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", observe)

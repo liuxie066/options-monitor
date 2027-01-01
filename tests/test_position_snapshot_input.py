@@ -12,8 +12,8 @@ from domain.domain.position_snapshot import (
     normalize_position_snapshot_input,
     position_snapshot_scope_errors,
 )
-from src.application.futu_portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
-from src.application.quality.opend_position_adapter import OpenDOptionSnapshot
+from src.adapters.futu.portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
+from src.adapters.futu.position_adapter import OpenDOptionSnapshot
 from src.application.quality.position_checks import build_position_dataset
 
 
@@ -166,7 +166,7 @@ def test_standard_snapshot_deliverable_blocks_consumers_and_preserves_evidence(d
 
 @pytest.mark.parametrize("invalid", ["partial", "filtered", "stale_source", "wrong_account", "wrong_environment"])
 def test_stock_capacity_uses_snapshot_scope_and_preserves_source_cost(monkeypatch, invalid: str) -> None:
-    import src.application.futu_portfolio_context as module
+    import src.adapters.futu.portfolio_context as module
 
     monkeypatch.setattr(module, "datetime", _FrozenDatetime)
     raw_rows = [{"code": "US.NVDA", "qty": 100, "can_sell_qty": 100, "average_cost": 20, "cost_price": 1, "sec_type": "STOCK"}]
@@ -211,7 +211,7 @@ def test_futu_snapshot_identifies_quantity_and_never_combines_physical_accounts(
 
 @pytest.mark.parametrize(("quantity", "whole_shares"), [("100", 100), ("99.999999999999999999", 99)])
 def test_complete_stock_snapshot_supplies_only_proven_whole_share_capacity(monkeypatch, quantity: str, whole_shares: int) -> None:
-    import src.application.futu_portfolio_context as module
+    import src.application.portfolio_context_qualification as module
 
     monkeypatch.setattr(module, "datetime", _FrozenDatetime)
     snapshot = _futu_snapshot([{"code": "US.NVDA", "qty": quantity, "can_sell_qty": quantity, "average_cost": 20}])

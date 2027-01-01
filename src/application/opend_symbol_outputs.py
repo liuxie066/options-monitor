@@ -1412,26 +1412,27 @@ def _validate_raw_binding(
     observed_host = str(meta.get("host") or "").strip()
     observed_port = meta.get("port")
     observed_route_key = str(meta.get("route_key") or "").strip()
-    has_route_key = bool(str(binding.get("route_key") or "").strip())
+    expected_route_key = str(binding.get("route_key") or "").strip()
+    has_route_key = bool(expected_route_key)
     has_address = "host" in binding or "port" in binding
     if strict:
         if not observed_source:
             raise SourceReceiptError(
                 "required-data payload lacks physical binding evidence"
             )
-        if has_address and not has_route_key and (not observed_host or observed_port in (None, "")):
-            raise SourceReceiptError(
-                "required-data payload lacks physical binding evidence"
-            )
-        if has_route_key and not has_address and not observed_route_key and not (observed_host and observed_port not in (None, "")):
+        if has_route_key and not observed_route_key:
             raise SourceReceiptError(
                 "required-data payload lacks route_key binding evidence"
+            )
+        if has_address and (not observed_host or observed_port in (None, "")):
+            raise SourceReceiptError(
+                "required-data payload lacks physical binding evidence"
             )
     if observed_source and _normalize_fetch_source(observed_source) != str(
         binding.get("source") or ""
     ):
         raise SourceReceiptError("required-data payload source mismatch")
-    if has_route_key and observed_route_key and observed_route_key != str(binding.get("route_key") or ""):
+    if has_route_key and observed_route_key and observed_route_key != expected_route_key:
         raise SourceReceiptError("required-data payload route_key mismatch")
     if "host" in binding and observed_host and observed_host != str(binding.get("host") or ""):
         raise SourceReceiptError("required-data payload host mismatch")

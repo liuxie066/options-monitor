@@ -655,7 +655,7 @@ work unit's provider-call and latency acceptance; the batch facade must not
 reinterpret it as OpenD.
 
 Add one batch facade beside `get_underlier_observation_opend()` in
-`src/application/opend_market_snapshot_fetching.py`. For each canonical physical
+`src/adapters/futu/market_snapshot_fetching.py`. For each canonical physical
 binding, the caller opens one ready gateway and partitions requested codes by
 market as a provider batch constraint; market is not part of the physical
 binding identity. Each code chunk uses the existing market-snapshot rate limiter
@@ -740,7 +740,7 @@ manifest sealing, recovery, or blob resolution.
 |---|---|
 | `src/application/multi_tick/required_data_prefetch.py` | Continue best-effort warmup with atomic per-symbol tasks; group frozen identities, isolate gateway lifetime per binding, and prefill the cache before warmup and formal planning |
 | `src/application/required_data_planning.py` | Freeze each symbol's planning identity once, build and consume the existing spot-observation cache, accept identity-valid typed unavailable values, and keep formal projection fail closed |
-| `src/application/opend_market_snapshot_fetching.py` | Own batched OpenD snapshot/state calls, independent endpoint failure handling, exact code reconciliation, and normalization |
+| `src/adapters/futu/market_snapshot_fetching.py` | Own batched OpenD snapshot/state calls, independent endpoint failure handling, exact code reconciliation, and normalization |
 | `src/application/opend_symbol_outputs.py` | Add only the multiplier-only shortcut and retain the complete canonical fallback |
 | Existing receipt, manifest, frozen batch, strategy, and notification owners | Unchanged; consume the same planned and validated facts |
 

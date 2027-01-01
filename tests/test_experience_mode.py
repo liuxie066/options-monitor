@@ -340,7 +340,7 @@ def test_experience_display_name_uses_redacted_account_metadata(monkeypatch) -> 
             pass
 
     monkeypatch.setattr(
-        "src.application.experience_mode.build_futu_gateway",
+        "src.adapters.futu.gateway.build_futu_gateway",
         lambda **_kwargs: Gateway(),
     )
     assert resolve_experience_account_display_name(

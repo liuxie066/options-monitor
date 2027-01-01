@@ -44,7 +44,7 @@ def test_load_portfolio_context_rejects_invalid_cached_contract(tmp_path, monkey
         calls.append(kwargs)
         raise RuntimeError("fixture provider unavailable")
 
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", unavailable)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", unavailable)
     monkeypatch.setattr(pc.state_repo, "append_source_snapshot_event", lambda *args, **kwargs: captured.append(args))
     out = pc.load_portfolio_context(
         base=tmp_path, data_config="x.json", market="富途", account="lx",
@@ -88,7 +88,7 @@ def test_load_context_persists_source_snapshots_for_valid_cached_contracts(conte
         return option_context
 
     monkeypatch.setattr(pc, "load_cached_json", load_cached)
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **_: load_cached(type("P", (), {"name": "portfolio_context.json"})()))
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", lambda **_: load_cached(type("P", (), {"name": "portfolio_context.json"})()))
     pctx = pc.load_portfolio_context(**{k: v for k, v in args.items() if k != "ttl_sec"}, runtime_config=cash_config())
     octx, refreshed = pc.load_option_positions_context(**args)
     assert pctx is not None
@@ -106,7 +106,7 @@ def test_cached_stock_projection_controls_nav_without_invalidating_cash(
 
     from domain.domain.short_vol_assessment import portfolio_concentration_fields
     from src.application import pipeline_context as pc
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     from src.application.short_vol_risk_context import build_portfolio_risk_context
 
     from src.infrastructure import exchange_rates as fx
@@ -139,7 +139,7 @@ def test_cached_stock_projection_controls_nav_without_invalidating_cash(
     cache = tmp_path / "portfolio_context.json"
     cache.write_text(json.dumps(context))
     original_bytes = cache.read_bytes()
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **_: context)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", lambda **_: context)
     monkeypatch.setattr(pc.state_repo, "append_source_snapshot_event", lambda *_a, **_k: {})
     from test_portfolio_assignment_scenario import _quote
     from src.application import portfolio_assignment_scenario as sizing_application

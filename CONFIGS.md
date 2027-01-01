@@ -216,7 +216,7 @@ SDK 的 endpoint、模拟环境及日志路径 override 不受支持；有效环
 凭据属于配置的账号；在已设置 `OM_ENV_FILE` 或安全载入上述环境变量的解释器中运行离线预览：
 
 ```bash
-./.venv/bin/python -m src.infrastructure.longbridge_gateway \
+./.venv/bin/python -m src.adapters.longbridge.gateway \
   --account-id YOUR_LONGBRIDGE_ACCOUNT --credentials-env-prefix OM_LB
 ```
 

@@ -1516,7 +1516,8 @@ def test_post_upgrade_opend_login_check_is_read_only_and_repeatable(tmp_path: Pa
     from src.application.service_upgrade import _post_upgrade_service_health
 
     repo = tmp_path / "repo"
-    repo.mkdir()
+    (repo / "src/adapters/futu").mkdir(parents=True, exist_ok=True)
+    (repo / "src/adapters/futu/watchdog.py").write_text("# watchdog\n", encoding="utf-8")
     service = "options-monitor-opend-lx.service"
     profile = {"service_provider": "systemd", "services": [{"name": service}],
                "opend": {"services": [{"service_name": service, "host": "127.0.0.1", "port": 11111}]}}
@@ -1527,7 +1528,7 @@ def test_post_upgrade_opend_login_check_is_read_only_and_repeatable(tmp_path: Pa
         sleeps.append(seconds)
 
     def _run_cmd(command, **kwargs):  # type: ignore[no-untyped-def]
-        if "src.infrastructure.opend_watchdog" in command:
+        if "src.adapters.futu.watchdog" in command:
             probes.append(list(command))
             assert kwargs["timeout"] > float(command[command.index("--retry-timeout-sec") + 1])
             assert "--ensure" not in command and "--retry-enabled" in command
@@ -1565,7 +1566,7 @@ def test_post_upgrade_opend_login_check_requires_profile_endpoint(tmp_path: Path
     out = _post_upgrade_service_health(profile=profile, repo_root=tmp_path, run_cmd=_run_cmd, operations=[])
     assert out["ok"] is False
     assert out["failed_checks"][0]["reason_code"] == "OPEND_ENDPOINT_MISSING"
-    assert all("src.infrastructure.opend_watchdog" not in call for call in calls)
+    assert all("src.adapters.futu.watchdog" not in call for call in calls)
 
 def test_post_upgrade_service_health_reports_precise_wechat_check_failure(tmp_path: Path) -> None:
     from src.application.service_upgrade import _post_upgrade_service_health

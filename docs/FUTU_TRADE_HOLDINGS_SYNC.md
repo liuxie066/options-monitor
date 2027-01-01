@@ -319,7 +319,7 @@ identity 读取跨日期边界的完整订单组；该模式的 `start_ms`/`end_
 exact target 约束：该模式可省略日期范围，只构建该订单的 actual unit，禁止运行范围内 legacy
 formula freeze pass，也不为无关订单产生 audit 或 unresolved outcome；写入仍复用旧 JSON
 比较交换、SQLite transaction、投影重放和写后读回。
-`src/infrastructure/futu_history_deals.py` 复用现有 gateway 和状态规范化，负责 exact
+`src/adapters/futu/history_deals.py` 复用现有 gateway 和状态规范化，负责 exact
 current-order、窄 history-order fallback 和 fee query。无需新增 domain entity、配置键、数据库
 schema 或依赖；若实现产生新的 import edge，按仓库约定重新生成两份 dependency graph。
 
@@ -431,7 +431,7 @@ SDK 转换丢字段。无身份记录只保留证据，关联必须经既有证�
 
 | Owner | 责任 |
 |---|---|
-| `src/infrastructure/futu_trade_push.py` | 在 SDK 行转换丢字段前保留可信响应头身份；验证行与头的冲突 |
+| `src/adapters/futu/trade_push.py` | 在 SDK 行转换丢字段前保留可信响应头身份；验证行与头的冲突 |
 | `domain/domain/trade_execution.py` 经 ledger facade/deal_identity；现有 source binder | 复用执行身份生成；binder 校验 source 与映射，transport 不生成平行主键 |
 | `src/infrastructure/private_storage.py` | 所有 SQLite caller 共用的私有权限、文件类型与锁保护 |
 | `src/application/trades/intake.py` | 返回真实持久化结果、结构化失败分类与可重试性 |

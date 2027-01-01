@@ -15,9 +15,9 @@ from src.interfaces.cli import main as cli_main
 
 ROOT = Path(__file__).resolve().parents[1]
 PROVIDERS = {
-    "market-opend": ("om-market-opend-plugin", "src.application.plugins.market_opend"),
-    "broker-futu": ("om-broker-futu-plugin", "src.application.plugins.broker_futu"),
-    "broker-longbridge": ("om-broker-longbridge-plugin", "src.application.plugins.broker_longbridge"),
+    "market-opend": ("om-market-opend-plugin", "src.adapters.futu.market_opend"),
+    "broker-futu": ("om-broker-futu-plugin", "src.adapters.futu.broker_futu"),
+    "broker-longbridge": ("om-broker-longbridge-plugin", "src.adapters.longbridge"),
 }
 
 
@@ -94,9 +94,9 @@ for pid in ("market-opend", "broker-futu", "broker-longbridge"):
     assert by_id[pid]["installed"] is True
     assert by_id[pid]["status"] == "builtin"
 for mod in (
-    "src.application.plugins.market_opend",
-    "src.application.plugins.broker_futu",
-    "src.application.plugins.broker_longbridge",
+    "src.adapters.futu.market_opend",
+    "src.adapters.futu.broker_futu",
+    "src.adapters.longbridge",
     "futu",
     "longbridge",
 ):

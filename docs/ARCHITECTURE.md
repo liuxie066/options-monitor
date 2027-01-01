@@ -11,8 +11,9 @@ domain rules, external adapters, and local state repositories.
 | Interfaces | `src/interfaces/` | Native CLI (`./om`) and Inbound Bot request/response adaptation |
 | Application | `src/application/` | Use-case orchestration, config assembly, pipeline execution, notification flow, single provider admission (`src/application/provider_admission.py`), and offline broker identity (`src/application/broker_identity.py`) |
 | Ports | `src/ports/` | Pure-leaf stdlib-only provider `Protocol` contracts, neutral DTOs, and unified `PortError` hierarchy (zero internal or SDK dependencies) |
+| Adapters | `src/adapters/` | Consolidated vendor provider/broker adapters (`src/adapters/futu/` with independent `market_opend` and `broker_futu` built-in entries, and `src/adapters/longbridge/` with bilateral zero cross-import) |
 | Domain | `domain/domain/` | Deterministic strategy, scheduler, notification, position, and schema decisions |
-| Infrastructure | `src/infrastructure/` | Neutral `fetch_control` / `tabular_records` plus OpenD/Futu, Longbridge, Feishu, WeChat ClawBot, exchange-rate and subprocess adapters |
+| Infrastructure | `src/infrastructure/` | Neutral `fetch_control`, `tabular_records`, `external_services` (generic subprocess utilities), Feishu, WeChat ClawBot, and exchange-rate adapters |
 | Storage | `domain/storage/` | Local path conventions and repository-style reads/writes for run state and reports |
 
 Rules:
@@ -20,7 +21,7 @@ Rules:
 - `domain/domain` must not import `src` or `scripts`.
 - `src/application` must not import `scripts`.
 - `src/ports` must remain a pure leaf with stdlib-only imports and zero vendor-specific identifiers.
-- Provider plugin admission (`market-opend`, `broker-futu`, `broker-longbridge`) enters exclusively through `src/application/provider_admission.py` (with `src/application/opend_upgrade_receipt.py` reserved as the explicit OpenD upgrade operational exception).
+- Provider plugin admission (`market-opend`, `broker-futu`, `broker-longbridge`) and all core-to-`src/adapters/*` imports enter exclusively through `src/application/provider_admission.py` (with `src/application/opend_upgrade_receipt.py` narrowed to `market-opend` only). Core modules outside `src/adapters/` may not import vendor SDKs (`futu`, `longbridge`), except `plugin_runtime.py::validate_longbridge_sdk` for `longbridge` distribution validation. `src/adapters/futu/` and `src/adapters/longbridge/` maintain strict bilateral zero cross-import isolation.
 - `scripts/` is reserved for operational wrappers, release helpers, diagnostics,
   and one-off tools that delegate into `src` or `domain`.
 - Public behavior should enter through native `./om` (`--version`, `--schema`, `--json`, documented in root `SKILL.md`), or
@@ -83,8 +84,9 @@ Futu v1/v2/v3 semantics; a Longbridge ID is never stored as `futu_account_id`.
 All seven official capabilities (`pm`, `position-advice`, `feishu`, `wechat`,
 `market-opend`, `broker-futu`, `broker-longbridge`) are consolidated as in-tree
 built-in lazy-loaded modules in `src/application/plugin_runtime.py::PLUGIN_CATALOG`
-(schema 3), with implementations under `domain/domain/position_advice/` and
-`src/application/plugins/`. External plugin wheel publication, `om-plugins.json`,
+(schema 3), with implementations under `domain/domain/position_advice/`,
+`src/application/plugins/` (`pm`, `feishu`, `wechat`), and `src/adapters/`
+(`src/adapters/futu/market_opend`, `src/adapters/futu/broker_futu`, `src/adapters/longbridge`). External plugin wheel publication, `om-plugins.json`,
 `om plugins install/uninstall`, and custom `sys.meta_path` alias finders have been
 retired. `builtin_plugin_available` checks every relative path component and known
 submodule with `is_symlink()` before resolving (preventing out-of-tree symlink

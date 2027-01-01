@@ -100,8 +100,10 @@ def test_tick_calendar_routes_selected_provider_without_opend(monkeypatch, compl
         provider.get_trading_days_with_receipt = lambda gateway, **kw: {
             "retcode": 0, "coverage_complete": True, "pagination_complete": True,
             "page_count": 1, "rows": []}
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda *a, **kw: pytest.fail("OpenD calendar route"))
-    monkeypatch.setattr("src.infrastructure.external_services.trading_day_via_futu", lambda **kw: pytest.fail("OpenD calendar read"))
+    from src.infrastructure import external_services
+
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda *a, **kw: pytest.fail("OpenD calendar route"))
+    assert not hasattr(external_services, "trading_day_via_futu")
     result = tick._is_trading_day_guard_for_market(_config("fixture", "longbridge"), "US")
     assert result == ((not closed) if complete else None, "US")
     assert [name for name, _ in provider.calls][:2] == ["route", "open"]
@@ -178,7 +180,7 @@ def test_required_opend_failure_or_pending_blocks_tick(monkeypatch, tmp_path, pr
 
 
 def _watchdog_cli_transport(monkeypatch, *, fail_constructor=False):
-    from src.infrastructure import futu_gateway, opend_watchdog
+    from src.adapters.futu import gateway as futu_gateway, watchdog as opend_watchdog
     from test_futu_gateway_minimal import _BrokerClient
 
     calls = {name: [] for name in ("ports", "gateway", "sdk", "state", "accounts", "closed", "starts")}
@@ -230,7 +232,7 @@ def _watchdog_cli_transport(monkeypatch, *, fail_constructor=False):
                          ids=["absent", "empty", "whitespace"])
 @pytest.mark.parametrize("fail_constructor", [False, True], ids=["sdk-available", "sdk-unavailable"])
 def test_broker_watchdog_cli_missing_accounts_fail_before_sdk(monkeypatch, capsys, identity_args, fail_constructor):
-    from src.infrastructure import opend_watchdog
+    from src.adapters.futu import watchdog as opend_watchdog
 
     calls = _watchdog_cli_transport(monkeypatch, fail_constructor=fail_constructor)
     argv = ["--host", "isolated.invalid", "--port", "12346", "--required-capability", "broker",
@@ -254,7 +256,7 @@ def test_broker_watchdog_cli_missing_accounts_fail_before_sdk(monkeypatch, capsy
 ])
 def test_broker_watchdog_cli_keeps_real_account_readiness(monkeypatch, capsys, accounts, environment, ready):
     import json
-    from src.infrastructure import opend_watchdog
+    from src.adapters.futu import watchdog as opend_watchdog
 
     calls = _watchdog_cli_transport(monkeypatch)
     argv = ["--host", "isolated.invalid", "--port", "12346", "--required-capability", "broker",
@@ -278,7 +280,7 @@ def test_broker_watchdog_cli_keeps_real_account_readiness(monkeypatch, capsys, a
 ])
 def test_watchdog_cli_quote_and_both_keep_existing_behavior(monkeypatch, capsys, capability, trade_ready, ready):
     import json
-    from src.infrastructure import opend_watchdog
+    from src.adapters.futu import watchdog as opend_watchdog
 
     calls = _watchdog_cli_transport(monkeypatch)
     quote_calls = []
@@ -300,11 +302,11 @@ def test_watchdog_cli_quote_and_both_keep_existing_behavior(monkeypatch, capsys,
 
 
 def test_broker_watchdog_subprocess_preserves_account_binding(monkeypatch, tmp_path):
-    from src.infrastructure import external_services, opend_watchdog
+    from src.adapters.futu import watchdog as opend_watchdog
 
     commands = []
-    monkeypatch.setattr(external_services, "run_command", lambda command, **kw: commands.append(command))
-    external_services.run_opend_watchdog(vpy=tmp_path / "python", base=tmp_path,
+    monkeypatch.setattr(opend_watchdog, "run_command", lambda command, **kw: commands.append(command))
+    opend_watchdog.run_opend_watchdog(vpy=tmp_path / "python", base=tmp_path,
         host="broker.invalid", port=12346, ensure=False, required_capability="broker",
         expected_account_ids=["123"], trd_env="SIMULATE")
     args = opend_watchdog.build_parser().parse_args(commands[0][3:])

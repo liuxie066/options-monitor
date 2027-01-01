@@ -15,7 +15,7 @@ from src.application.portfolio_context_service import (
     evaluate_account_cash_snapshot, load_account_portfolio_context,
     portfolio_position_snapshot_errors,
 )
-from src.infrastructure.longbridge_gateway import credential_binding_fingerprint
+from src.adapters.longbridge.gateway import credential_binding_fingerprint
 
 
 NOW = datetime(2026, 11, 1, tzinfo=timezone.utc)

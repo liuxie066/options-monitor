@@ -18,8 +18,8 @@ from domain.domain.performance.strategy_evaluation import (
     intraday_trading_age_from_calendar,
 )
 from domain.domain.scheduled_calendar_policy import REVIEWED_SCHEDULED_YEAR_ANCHORS
-from src.application import opend_market_snapshot_fetching as snapshot_fetching
-from src.application import opend_symbol_fetching as symbol_fetching
+from src.adapters.futu import market_snapshot_fetching as snapshot_fetching
+from src.adapters.futu import symbol_fetching as symbol_fetching
 from src.application import scheduled_market_calendar as cal_mod
 from src.application import short_vol_metrics as rv_mod
 from src.application.opend_fetch_config import OpenDFetchLimits
@@ -28,7 +28,7 @@ from src.application.opening_quote_evidence import (
     stock_valuation_quote_unavailable_reason,
 )
 from src.application.opend_utils import normalize_underlier
-from src.infrastructure import futu_gateway
+from src.adapters.futu import gateway as futu_gateway
 
 
 MARKET_CASES = [

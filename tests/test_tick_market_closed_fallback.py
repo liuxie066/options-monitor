@@ -19,8 +19,8 @@ import pytest
 
 from domain.domain.engine import SchedulerDecisionView
 from src.application import multi_account_tick as tick_mod
-from src.application import opend_market_snapshot_fetching as snap_mod
-from src.application import opend_symbol_chain_fetching as chain_mod
+from src.adapters.futu import market_snapshot_fetching as snap_mod
+from src.adapters.futu import symbol_chain_fetching as chain_mod
 from src.application import plugin_runtime as plugin_rt
 from src.application import tick_account_execution as exec_mod
 from src.application import tick_cron as cron_mod
@@ -36,7 +36,7 @@ from src.application.prepared_option_positions_context import (
     PreparedOptionPositionsBatch,
 )
 from src.application.tick_guard_flow import TickGuardOutcome
-from src.infrastructure import futu_gateway as fg_mod
+from src.adapters.futu import gateway as fg_mod
 from src.infrastructure.io_utils import atomic_write_json
 from src.interfaces.cli import main as cli_main
 
@@ -294,8 +294,8 @@ def _run_e2e_tick_cron(
     cfg_path.write_text(json.dumps(cfg, ensure_ascii=False, indent=2), encoding="utf-8")
 
     source_plugins = {
-        "market-opend": _load_source_plugin(monkeypatch, "src.application.plugins.market_opend", "src/application/plugins/market_opend/__init__.py"),
-        "broker-futu": _load_source_plugin(monkeypatch, "src.application.plugins.broker_futu", "src/application/plugins/broker_futu/__init__.py"),
+        "market-opend": _load_source_plugin(monkeypatch, "src.adapters.futu.market_opend", "src/adapters/futu/market_opend/__init__.py"),
+        "broker-futu": _load_source_plugin(monkeypatch, "src.adapters.futu.broker_futu", "src/adapters/futu/broker_futu/__init__.py"),
     }
     orig_require = plugin_rt.require_plugin
     orig_installed = plugin_rt.plugin_installed
@@ -317,7 +317,7 @@ def _run_e2e_tick_cron(
     monkeypatch.setattr(chain_mod, "get_trading_date", lambda _m: TRADING_DAY)
     monkeypatch.setattr("src.application.opend_utils.get_trading_date", lambda _m: TRADING_DAY)
     monkeypatch.setattr(
-        "src.application.earnings_calendar.prefetch_market_earnings_calendars",
+        "src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars",
         lambda **kw: {"schema_version": "opend_earnings_calendar.v1", "source": "opend", "market_count": 1, "markets": {}},
     )
     monkeypatch.setattr(exec_mod, "seal_run_fx_snapshot", lambda **_kw: (None, "f" * 64))

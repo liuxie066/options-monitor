@@ -298,8 +298,8 @@ def test_unverified_v1_cache_requires_full_validated_history(tmp_path, failure):
 
 
 def _public_fetch(monkeypatch, tmp_path, gateway, expirations):
-    from src.application import opend_symbol_fetching as symbols
-    from src.application.opend_market_snapshot_fetching import MarketSnapshotFetchResult
+    from src.adapters.futu import symbol_fetching as symbols
+    from src.adapters.futu.market_snapshot_fetching import MarketSnapshotFetchResult
 
     stamp = "2026-12-07T15:00:00+00:00"
     codes = [f"US.NVDA.{expiry}.P100" for expiry in expirations]
@@ -354,7 +354,7 @@ def test_public_symbol_entry_keeps_near_rv_and_rejects_far_binding(monkeypatch, 
     from domain.domain.engine.candidate_engine import (
         CandidateCalculationError, calculate_opening_candidate_metrics,
     )
-    from src.application.opend_symbol_fetching import _required_realized_volatility_error
+    from src.adapters.futu.symbol_fetching import _required_realized_volatility_error
 
     payload = _public_fetch(monkeypatch, tmp_path, Gateway(), (NEAR, FAR))
     assert payload["meta"]["status"] == "ok"

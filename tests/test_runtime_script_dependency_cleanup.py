@@ -9,7 +9,7 @@ class _Health:
 
 
 def test_futu_doctor_runtime_returns_structured_payload(monkeypatch) -> None:
-    import src.application.futu_doctor as doctor
+    import src.adapters.futu.doctor as doctor
 
     monkeypatch.setattr(doctor, "sdk_status", lambda: {"ok": True, "futu_sdk_importable": True})
     monkeypatch.setattr(doctor, "run_watchdog_check", lambda **_kwargs: _Health())
@@ -30,7 +30,7 @@ def test_futu_doctor_runtime_returns_structured_payload(monkeypatch) -> None:
 
 
 def test_futu_doctor_skips_field_probe_when_sdk_missing(monkeypatch) -> None:
-    import src.application.futu_doctor as doctor
+    import src.adapters.futu.doctor as doctor
 
     monkeypatch.setattr(doctor, "sdk_status", lambda: {"ok": False, "futu_sdk_importable": False})
     monkeypatch.setattr(doctor, "run_watchdog_check", lambda **_kwargs: _Health())
@@ -51,7 +51,7 @@ def test_futu_doctor_skips_field_probe_when_sdk_missing(monkeypatch) -> None:
 
 
 def test_opend_watchdog_requires_trade_login() -> None:
-    from src.infrastructure.opend_watchdog import classify_watchdog_result
+    from src.adapters.futu.watchdog import classify_watchdog_result
 
     code, message = classify_watchdog_result(
         {"program_status_type": "READY", "qot_logined": True, "trd_logined": False},
@@ -63,7 +63,7 @@ def test_opend_watchdog_requires_trade_login() -> None:
 
 
 def test_quote_watchdog_ignores_unrequested_trade_login(monkeypatch) -> None:
-    import src.infrastructure.opend_watchdog as watchdog
+    import src.adapters.futu.watchdog as watchdog
 
     monkeypatch.setattr(watchdog, "port_open", lambda *_args, **_kwargs: True)
     monkeypatch.setattr(

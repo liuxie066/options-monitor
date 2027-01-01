@@ -6,12 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.infrastructure.futu_history_deals import (
+from src.adapters.futu.history_deals import (
     OpenDHistoryDealClient,
     fetch_opend_history_deals,
     history_deal_query_dates,
 )
-from src.infrastructure.futu_gateway import FutuGatewayTransientError, FutuGatewayUnreachableError
+from src.adapters.futu.gateway import FutuGatewayTransientError, FutuGatewayUnreachableError
 from src.application.trades.backfill import _history_query_complete
 
 
@@ -22,7 +22,7 @@ _NOW = datetime(2026, 6, 3, 6, 0, tzinfo=timezone.utc)
 def _open_port(monkeypatch):
     """Tests mock the futu SDK; keep the port pre-check passing."""
 
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import gateway as futu_gateway
 
     monkeypatch.setattr(futu_gateway, "port_open", lambda host, port: True)
     monkeypatch.setattr(
@@ -500,8 +500,8 @@ def test_exact_terminal_order_falls_back_when_current_query_fails() -> None:
 
 
 def test_order_fee_query_rate_limit_is_shared_across_client_calls(monkeypatch) -> None:
-    from src.infrastructure import futu_history_deals
-    from src.infrastructure.futu_gateway import FutuGatewayRateLimitError
+    from src.adapters.futu import history_deals as futu_history_deals
+    from src.adapters.futu.gateway import FutuGatewayRateLimitError
 
     class _FakeData:
         def to_dict(self, orient: str) -> list[dict]:
@@ -529,8 +529,8 @@ def test_order_fee_query_rate_limit_is_shared_across_client_calls(monkeypatch) -
 
 
 def test_backfill_raises_typed_unreachable_when_port_closed(monkeypatch) -> None:
-    from src.infrastructure import futu_gateway
-    from src.infrastructure.futu_gateway import FutuGatewayUnreachableError
+    from src.adapters.futu import gateway as futu_gateway
+    from src.adapters.futu.gateway import FutuGatewayUnreachableError
 
     monkeypatch.setattr(futu_gateway, "port_open", lambda host, port: False)
     monkeypatch.setitem(

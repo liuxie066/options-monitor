@@ -9,8 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.infrastructure import futu_gateway as gateway
-from src.infrastructure.opend_retcodes import OpenDRetCode, classify_opend_error
+from src.adapters.futu import gateway as gateway
+from src.adapters.futu.retcodes import OpenDRetCode, classify_opend_error
 
 
 @pytest.fixture
@@ -79,7 +79,7 @@ def sdk(monkeypatch):
 
 def _build(capability):
     if capability == "trade_push":
-        from src.infrastructure.futu_trade_push import OpenDTradePushListener
+        from src.adapters.futu.trade_push import OpenDTradePushListener
 
         listener = OpenDTradePushListener(host="test-opend", port=11119, on_deal=lambda _row: None)
         context, _handler = listener._build_default_context()
@@ -466,7 +466,7 @@ def test_ready_builder_closes_when_readiness_query_is_cancelled(sdk, monkeypatch
 
 
 def test_gateway_pool_uses_transport_classification_after_retry_exhaustion(sdk):
-    from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool, is_gateway_connection_error
+    from src.adapters.futu.gateway_pool import ThreadLocalFutuGatewayPool, is_gateway_connection_error
 
     contexts, _ = sdk
     pool = ThreadLocalFutuGatewayPool()
@@ -482,7 +482,7 @@ def test_gateway_pool_uses_transport_classification_after_retry_exhaustion(sdk):
 
 
 def test_watchdog_keeps_port_closed_reason_and_bounded_retry(sdk, monkeypatch):
-    from src.infrastructure import opend_watchdog
+    from src.adapters.futu import watchdog as opend_watchdog
 
     contexts, _ = sdk
     monkeypatch.setattr(gateway, "port_open", lambda *_args: False)

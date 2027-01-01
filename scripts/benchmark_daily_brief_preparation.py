@@ -375,7 +375,7 @@ def coordinator(args):
                 "processor": platform.processor(), "sqlite": __import__("sqlite3").sqlite_version,
                 "pandas": __import__("pandas").__version__, "cpu_count": os.cpu_count(),
                 "isolated_python": bool(sys.flags.isolated), "ambient_pythonpath": os.environ.get("PYTHONPATH"),
-                "broker_futu_available": importlib.util.find_spec("src.application.plugins.broker_futu") is not None,
+                "broker_futu_available": importlib.util.find_spec("src.adapters.futu.broker_futu") is not None,
                 "source_sha256": {name: hashlib.sha256(
                     ((ROOT if name.startswith("src/") else HARNESS_ROOT) / name).read_bytes()).hexdigest()
                     for name in source_files},

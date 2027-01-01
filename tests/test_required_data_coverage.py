@@ -26,7 +26,7 @@ def _put_rows(
 
 
 def _expiration_discovery(trading_date: str):  # type: ignore[no-untyped-def]
-    from src.application.opend_symbol_chain_fetching import (
+    from src.adapters.futu.symbol_chain_fetching import (
         OptionExpirationDiscoveryResult,
     )
 

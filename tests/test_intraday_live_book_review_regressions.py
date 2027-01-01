@@ -6,7 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from test_intraday_live_book_valuation import Gateway, NOW, calendar, observation, quote, reason
-from src.application import opend_market_snapshot_fetching as fetching
+from src.adapters.futu import market_snapshot_fetching as fetching
 from src.application.opening_quote_evidence import stock_valuation_quote_unavailable_reason
 
 

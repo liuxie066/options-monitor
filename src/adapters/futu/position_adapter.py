@@ -7,13 +7,17 @@ from typing import Any, Mapping
 
 from domain.domain.symbol_identity import OPTION_CODE_RE
 from src.application.account_config import resolve_futu_account_ids
-from src.application.futu_portfolio_context import _is_stock_position, build_futu_position_snapshot, infer_futu_portfolio_settings
-from src.application.futu_quote_routing import resolve_futu_quote_route
-from src.application.futu_option_terms import (
+from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
+from src.application.portfolio_context_qualification import (
+    _is_stock_position,
+    build_futu_position_snapshot,
+)
+from src.adapters.futu.quote_routing import resolve_futu_quote_route
+from src.adapters.futu.option_terms import (
     OpenDOptionEvidenceError, OpenDOptionTermsEvidenceError,
     _rows, _position_quantity, _enrich_option_contract_terms,
 )
-from src.infrastructure.futu_gateway import (
+from src.adapters.futu.gateway import (
     build_ready_futu_broker_gateway,
     build_ready_futu_quote_gateway,
 )

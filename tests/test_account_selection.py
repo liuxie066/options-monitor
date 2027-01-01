@@ -28,7 +28,7 @@ def select(monkeypatch, answers, results=()):
         prompts.append(prompt)
         return next(replies)
 
-    monkeypatch.setattr(mod, "discover_account_candidates", discover)
+    monkeypatch.setattr(mod, "discover_broker_account_candidates", discover)
     result = mod.select_account(host="synthetic", port=12345, market="us", trd_env="SIMULATE", input_fn=answer)
     return result, calls, prompts
 
@@ -169,6 +169,6 @@ def test_cancellation_propagates_without_discovery_or_writes(monkeypatch, failur
     def answer(prompt):
         raise failure()
 
-    monkeypatch.setattr(mod, "discover_account_candidates", discover)
+    monkeypatch.setattr(mod, "discover_broker_account_candidates", discover)
     with pytest.raises(failure):
         mod.select_account(host="synthetic", port=12345, market="us", trd_env="REAL", input_fn=answer)

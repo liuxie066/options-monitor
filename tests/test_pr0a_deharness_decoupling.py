@@ -1233,7 +1233,7 @@ def test_pr0a_setup_check_yaml_cli_channels_vs_explicit_bot_opt_out(
     monkeypatch.setattr(cli, "repo_base", lambda: setup_root)
     monkeypatch.setattr("src.application.setup.check.shutil.which", lambda _name: None)
     monkeypatch.setattr(
-        "src.application.setup.check.inspect_futu_sdk_earnings_calendar_capability",
+        "src.application.setup.check.inspect_market_earnings_calendar_capability",
         lambda: {"supported": True, "minimum_version": "10.9.6908"},
     )
     monkeypatch.setattr(
@@ -1487,7 +1487,7 @@ def test_pr0a_setup_check_yaml_cli_channel_snapshot_drift_and_error_distinction(
     monkeypatch.setattr(cli, "repo_base", lambda: setup_root)
     monkeypatch.setattr("src.application.setup.check.shutil.which", lambda _name: None)
     monkeypatch.setattr(
-        "src.application.setup.check.inspect_futu_sdk_earnings_calendar_capability",
+        "src.application.setup.check.inspect_market_earnings_calendar_capability",
         lambda: {"supported": True, "minimum_version": "10.9.6908"},
     )
     monkeypatch.setattr(

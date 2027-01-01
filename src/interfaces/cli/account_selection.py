@@ -6,7 +6,7 @@ from getpass import GetPassWarning, getpass
 from typing import Callable
 import warnings
 
-from src.application.futu_doctor import discover_account_candidates
+from src.application.provider_admission import discover_broker_account_candidates
 
 
 @dataclass(frozen=True)
@@ -58,7 +58,7 @@ def select_account(
             print("请选择 yes、manual、change 或 exit。")
             continue
 
-        result = discover_account_candidates(host=host, port=port, market=market, trd_env=trd_env)
+        result = discover_broker_account_candidates(host=host, port=port, market=market, trd_env=trd_env)
         status = result["status"]
         if status != "ok":
             if status == "unavailable":

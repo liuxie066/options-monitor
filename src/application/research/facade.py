@@ -57,14 +57,16 @@ def _run_research_collect(
         validate_runtime_config,
     )
     from src.application.agent_tools.runtime_status_impl import private_runtime_status_tool
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
-    from src.application.futu_quote_routing import resolve_futu_quote_route
+    from src.application.broker_identity import infer_futu_broker_settings_offline
     from src.application.ledger.api import open_position_ledger
+    from src.application.provider_admission import (
+        inspect_market_quote_route_offline,
+        probe_broker_readiness,
+    )
     from src.application.research.service import research_tool
     from src.application.runtime_config_paths import (
         resolve_public_data_config_path as _resolve_public_data_config_path,
     )
-    from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
 
     def _runtime_status_tool(payload: dict[str, Any]) -> tuple[dict[str, Any], list[str], dict[str, Any]]:
         return private_runtime_status_tool(
@@ -95,13 +97,17 @@ def _run_research_collect(
             mask_path=lambda value: mask_path(value) or "...",
             list_account_config_views=list_account_config_views,
             mask_account_id=mask_account_id,
-            infer_futu_portfolio_settings=infer_futu_portfolio_settings,
+            infer_futu_portfolio_settings=lambda cfg, *, account=None: infer_futu_broker_settings_offline(
+                cfg,
+                account=account,
+                allow_shared_portfolio_in_multi_account=True,
+            ),
             load_option_positions_repo=open_position_ledger,
             run_futu_doctor=run_futu_doctor,
             write_tools_enabled=write_tools_enabled,
             resolve_account_broker_binding_sets=resolve_account_broker_binding_sets,
-            resolve_futu_quote_route=resolve_futu_quote_route,
-            build_ready_futu_broker_gateway=build_ready_futu_broker_gateway,
+            resolve_futu_quote_route=inspect_market_quote_route_offline,
+            build_ready_futu_broker_gateway=probe_broker_readiness,
         )
 
     return research_tool(

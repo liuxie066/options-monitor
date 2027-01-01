@@ -4,7 +4,7 @@ from dataclasses import dataclass, field
 from collections.abc import Mapping
 from typing import Any, Iterable
 
-from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
+from src.adapters.futu.gateway import build_ready_futu_broker_gateway
 from src.infrastructure.tabular_records import dataframe_records
 from domain.domain.trade_account_identity import extract_primary_account_id, extract_visible_account_fields
 from domain.domain.symbol_identity import resolve_symbol_identity

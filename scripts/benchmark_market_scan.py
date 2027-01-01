@@ -37,7 +37,7 @@ def peak_mb():
 
 
 def _calendar(root, market, groups, now):
-    from src.application import earnings_calendar
+    from src.adapters.futu import earnings_calendar
 
     calendar = earnings_calendar.fetch_market_earnings_calendar(
         gateway=SimpleNamespace(get_earnings_calendar=lambda **kwargs: []),

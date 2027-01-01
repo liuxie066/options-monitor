@@ -48,7 +48,7 @@ def broker_inputs(monkeypatch):
     monkeypatch.setattr(app, '_read_futu_quotes', lambda *a, **kw: ([quote], []))
     # Any unmocked service read is a test failure.
     monkeypatch.setattr(app, 'read_portfolio_valuation_evidence', lambda **kw: pytest.fail('unexpected PM read'))
-    from src.infrastructure.longbridge_gateway import credential_binding_fingerprint
+    from src.adapters.longbridge.gateway import credential_binding_fingerprint
     from src.application.portfolio_context_service import evaluate_account_cash_snapshot
     settings = config['account_settings']['lx']['longbridge']
     settings.update(region='ap', trd_env='REAL')
@@ -277,7 +277,7 @@ def test_same_run_quote_recovery_cannot_erase_missing_total_cash_assets(broker_i
             })
         return [], ['NVDA: Futu quote unavailable (underlier_quote_stale)']
     monkeypatch.setattr(app, '_read_futu_quotes', _reject_nvda)
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda _cfg: SimpleNamespace(ok=True, status='ok', host='127.0.0.1', port=11111))
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda _cfg: SimpleNamespace(ok=True, status='ok', host='127.0.0.1', port=11111))
     context['position_sizing_evidence'] = collect(broker_inputs)
     fresh_dt = now - timedelta(seconds=5)
     entry = {
@@ -354,7 +354,7 @@ def test_unverified_total_cash_never_becomes_complete_assets(broker_inputs, prob
 
 @pytest.mark.parametrize('mixed_market', [False, True])
 def test_bound_adapter_to_valuation_preserves_total_and_available_cash(broker_inputs, monkeypatch, mixed_market):
-    from src.application import longbridge_portfolio_context as adapter
+    from src.adapters.longbridge import portfolio_context as adapter
     from src.application.portfolio_context_service import evaluate_account_cash_snapshot
     from test_longbridge_portfolio_context import Client, binding_env, bound_config, stock
     config = bound_config()

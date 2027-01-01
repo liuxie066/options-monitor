@@ -12,15 +12,15 @@ import pandas as pd
 import pytest
 
 from src.application import opend_fetch_config as config
-from src.application import opend_symbol_fetching as fetching
+from src.adapters.futu import symbol_fetching as fetching
 from src.application import required_data_fetching as requests
 from src.application import required_data_planning as planning
 from src.application import required_data_steps as steps
 from src.application import symbol_monitoring as monitoring
 from src.application.multi_tick import required_data_prefetch as scheduled
 from src.application.opening_quote_evidence import OpeningUnderlierObservation
-from src.application.opend_symbol_chain_fetching import SymbolOptionChainResult
-from src.application.opend_market_snapshot_fetching import MarketSnapshotFetchResult
+from src.adapters.futu.symbol_chain_fetching import SymbolOptionChainResult
+from src.adapters.futu.market_snapshot_fetching import MarketSnapshotFetchResult
 
 
 def _runtime(strict=False):
@@ -69,7 +69,8 @@ class HistoryProvider:
 
 @pytest.fixture
 def acquisition(monkeypatch, tmp_path):
-    from src.application import opend_rate_gate, short_vol_metrics, opend_utils
+    from src.adapters.futu import rate_gate as opend_rate_gate
+    from src.application import opend_utils, short_vol_metrics
     today = date(2026, 10, 16)
     expiry = (today + timedelta(days=28)).isoformat()
     now = datetime.now(timezone.utc).isoformat()
@@ -99,8 +100,8 @@ def acquisition(monkeypatch, tmp_path):
     monkeypatch.setattr(short_vol_metrics, "atomic_write_json", retained_json)
     monkeypatch.setattr(opend_utils, "load_runtime_symbol_aliases", lambda *_a, **_k: {})
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda *_a, **_k: today)
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_a, **_k: [expiry])
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_a, **_k: observation)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.list_option_expirations", lambda *_a, **_k: [expiry])
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *_a, **_k: observation)
     monkeypatch.setattr(fetching, "build_ready_futu_quote_gateway", lambda **_k: provider)
     monkeypatch.setattr(fetching, "get_underlier_observation_opend", lambda *_a, **_k: observation)
 
@@ -151,9 +152,9 @@ def acquisition(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduled, "finalize_required_data_quote_candidate", publish)
     monkeypatch.setattr(scheduled.state_repo, "append_source_snapshot_event", lambda *_a, **_k: None)
     monkeypatch.setattr(scheduled, "find_fresh_required_data_quote_receipts", lambda **_k: [])
-    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_k: {})
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_k: provider)
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars", lambda **_k: {})
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_k: provider)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend",
                         lambda *_a, **_k: {"US.NVDA": observation})
     pool = SimpleNamespace(get_gateway=lambda **_k: provider, mark_success=lambda: None,
         mark_failure=lambda *_a: None, close_current_thread=lambda: None,
@@ -258,7 +259,7 @@ def test_scheduled_top_level_enforces_configured_history_budget(acquisition, str
 
 
 def test_subprocess_command_and_actual_cli_preserve_budget(acquisition, monkeypatch):
-    from src.application import opend_symbol_fetching_cli as cli
+    from src.adapters.futu import symbol_fetching_cli as cli
 
     def execute(_self, intent):
         acquisition.commands.append(intent.cmd)
@@ -268,7 +269,7 @@ def test_subprocess_command_and_actual_cli_preserve_budget(acquisition, monkeypa
     monkeypatch.setattr(scheduled.ToolExecutionService, "execute", execute)
     _scheduled(acquisition, True, "subprocess")
     cmd, = acquisition.commands
-    assert cmd[:3] == [sys.executable, "-m", "src.application.opend_symbol_fetching_cli"]
+    assert cmd[:3] == [sys.executable, "-m", "src.adapters.futu.symbol_fetching_cli"]
     for flag, value in (("--history-kline-max-calls", "1"),
                         ("--history-kline-window-sec", "60.0"),
                         ("--history-kline-max-wait-sec", "2.0")):
@@ -347,8 +348,8 @@ def test_scheduled_cancellation_propagates_without_cleanup_claim(acquisition):
 
 
 def test_provider_rate_error_blocks_next_transport(acquisition):
-    from src.application.opend_call_coordinator import rate_limited_opend_call
-    from src.application.option_chain_fetching import OptionChainRateLimitExceeded
+    from src.adapters.futu.call_coordinator import rate_limited_opend_call
+    from src.adapters.futu.option_chain_fetching import OptionChainRateLimitExceeded
     calls = []
 
     def fail():

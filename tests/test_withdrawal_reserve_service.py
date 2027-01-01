@@ -107,7 +107,7 @@ def test_manual_source_change_invalidates_preview(tmp_path):
 
 
 def test_real_futu_adapter_reads_scoped_flows_and_never_writes(tmp_path):
-    from src.infrastructure.futu_gateway import _FutuAPIClient
+    from src.adapters.futu.gateway import _FutuAPIClient
 
     class Trade:
         def __init__(self):
@@ -205,7 +205,7 @@ def test_unavailable_reserve_blocks_all_capacity_consumers():
     from src.application.sell_put_cash import sell_put_cash_context_unavailable_reason
     from src.application.ledger.wheel_capacity import build_shared_cash_capacity_fact
     from src.application.daily_decision_brief_service import _build_funds
-    from src.application.futu_portfolio_context import build_futu_portfolio_context
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context
     from src.application.portfolio_context_service import evaluate_account_cash_snapshot
 
     context = build_futu_portfolio_context(balance_rows=Gateway().get_account_balance(), position_rows=[],
@@ -661,7 +661,7 @@ def test_auto_withdrawal_production_chain_uses_portfolio_port_and_rejects_foreig
     tmp_path, monkeypatch
 ):
     """Finding 09: fetch_futu_portfolio_context routes auto-withdrawal through BrokerPortfolioPort."""
-    from src.application import futu_portfolio_context as fpc
+    from src.adapters.futu import portfolio_context as fpc
 
     db_path = tmp_path / "auto-port.db"
     observe(db_path)
@@ -739,7 +739,7 @@ def test_finding09_auto_withdrawal_fresh_balance_rejects_foreign_and_conflicting
     tmp_path, monkeypatch
 ):
     """Finding 09 R2: auto fresh balance validates all explicit account/env aliases on selected row."""
-    from src.application import futu_portfolio_context as fpc
+    from src.adapters.futu import portfolio_context as fpc
 
     class _FakeDatetime(datetime):
         @classmethod

@@ -772,7 +772,7 @@ def test_remaining_stage2_capabilities_and_internal_tools_excluded(
     monkeypatch.setattr(diag_mod, "run_futu_doctor", fake_futu_doctor)
     monkeypatch.setattr(
         diag_mod,
-        "build_ready_futu_broker_gateway",
+        "probe_broker_readiness",
         lambda **kwargs: SimpleNamespace(close=lambda: None, get_acc_list=lambda: [{"acc_id": "12345", "trd_env": "REAL"}]),
     )
     rc_hc = cli_main.main([

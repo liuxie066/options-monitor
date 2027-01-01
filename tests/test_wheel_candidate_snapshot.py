@@ -425,7 +425,7 @@ def test_confirmation_reads_original_hash_bound_cash_and_ledger_fx(tmp_path, mon
     from cash_evidence_helpers import cash_config, cash_portfolio
     from src.application.tick_run_workspace import publish_account_run_config
     from src.application.wheel.candidate_snapshot import load_wheel_candidate_cash_fact
-    import src.application.futu_portfolio_context as futu
+    import src.adapters.futu.portfolio_context as futu
 
     monkeypatch.setattr(futu, "fetch_futu_portfolio_context", lambda **kw: pytest.fail("confirmation must not fetch"))
     config = cash_config()

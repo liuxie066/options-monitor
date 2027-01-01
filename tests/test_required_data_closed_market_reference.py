@@ -6,7 +6,7 @@ from types import SimpleNamespace
 
 import pandas as pd
 
-from src.application import opend_symbol_fetching as symbol_fetching
+from src.adapters.futu import symbol_fetching as symbol_fetching
 from src.application import required_data_fetching as fetching
 from src.application.required_data_planning import RequiredDataFetchSpec
 
@@ -79,7 +79,7 @@ def test_execute_required_data_maps_the_flag_to_the_symbol_fetch(monkeypatch):
         captured["request"] = request
         return {"rows": []}
 
-    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fake_fetch)
+    monkeypatch.setattr("src.adapters.futu.symbol_fetching.fetch_symbol_request", fake_fetch)
     fetching.execute_required_data_opend(
         base=Path("/tmp"),
         request=fetching.RequiredDataFetchRequest(

@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import pytest
 
-from src.application.trades.futu_detail_lookup import enrich_trade_push_payload_with_account_id
+from src.adapters.futu.detail_lookup import enrich_trade_push_payload_with_account_id
 
 _GATEWAY_TARGET = (
-    "src.application.trades.futu_detail_lookup.build_ready_futu_broker_gateway"
+    "src.adapters.futu.detail_lookup.build_ready_futu_broker_gateway"
 )
 
 

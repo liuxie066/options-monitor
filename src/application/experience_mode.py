@@ -12,7 +12,7 @@ from src.application.account_config import (
     account_settings_from_config,
     resolve_account_futu_settings,
 )
-from src.infrastructure.futu_gateway import build_futu_gateway
+from src.application.provider_admission import get_broker_account_metadata
 
 
 EXPERIENCE_BANNER = "体验模式｜演示账户假设｜未读取账户现金与持仓｜不可作为可执行建议"
@@ -93,19 +93,13 @@ def resolve_experience_account_display_name(
     ).strip().upper()
     if market not in {"US", "HK"}:
         raise ValueError("simulated account market metadata is unavailable")
-    gateway = build_futu_gateway(
+    metadata = get_broker_account_metadata(
         host=str(settings.get("host") or "127.0.0.1"),
         port=int(settings.get("port") or 11111),
-        is_option_chain_cache_enabled=False,
+        expected_account_id=account_id,
+        trd_env="SIMULATE",
+        expected_market=market,
     )
-    try:
-        metadata = gateway.get_account_metadata(
-            expected_account_id=account_id,
-            trd_env="SIMULATE",
-            expected_market=market,
-        )
-    finally:
-        gateway.close()
     if not metadata.get("matched"):
         raise ValueError("configured simulated account metadata is unavailable")
 

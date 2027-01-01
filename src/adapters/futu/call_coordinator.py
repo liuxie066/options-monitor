@@ -4,8 +4,8 @@ from pathlib import Path
 from time import monotonic
 from typing import Any, Callable
 
-from src.application.option_chain_fetching import FileRateLimiter
-from src.infrastructure.opend_retcodes import classify_opend_error
+from src.adapters.futu.option_chain_fetching import FileRateLimiter
+from src.adapters.futu.retcodes import classify_opend_error
 from src.infrastructure.fetch_control import check_fetch_control
 
 

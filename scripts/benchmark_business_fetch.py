@@ -75,7 +75,7 @@ class Harness:
             stack.enter_context(patch.object(obj, name, self.deny_network))
         from src.application import withdrawal_reserve as withdrawals
         from src.application import cash_headroom_query as cash
-        from src.application import futu_portfolio_context as provider
+        from src.adapters.futu import portfolio_context as provider
         from src.application import pipeline_context as pipeline
         from src.application import portfolio_assignment_scenario as assignment
         from src.application import portfolio_context_service as reader
@@ -84,7 +84,7 @@ class Harness:
         from src.application.ledger.api import build_wheel_read_model_from_rows
         from src.application.wheel import capacity
         from src.infrastructure import exchange_rates as fx
-        from src.infrastructure.futu_gateway import FutuGateway, _FutuAPIClient
+        from src.adapters.futu.gateway import FutuGateway, _FutuAPIClient
         from src.interfaces.cli import wheel
         from tests.cash_evidence_helpers import cash_config, cash_portfolio
         self.cash, self.provider, self.pipeline = cash, provider, pipeline

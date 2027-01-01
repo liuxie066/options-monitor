@@ -10,14 +10,14 @@ from dataclasses import asdict, dataclass
 from typing import Any
 
 from src.application.opend_utils import normalize_underlier
-from src.application.opend_market_snapshot_fetching import get_underlier_observation_opend
-from src.infrastructure.futu_gateway import (
+from src.adapters.futu.market_snapshot_fetching import get_underlier_observation_opend
+from src.adapters.futu.gateway import (
     FUTU_ACCOUNT_CANDIDATE_LIMIT,
     FutuGatewayError,
     build_futu_gateway,
     build_ready_futu_quote_gateway,
 )
-from src.infrastructure.opend_watchdog import port_open, run_watchdog_check
+from src.adapters.futu.watchdog import port_open, run_watchdog_check
 from src.infrastructure.fetch_control import check_fetch_control
 
 

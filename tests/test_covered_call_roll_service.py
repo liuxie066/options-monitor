@@ -8,7 +8,10 @@ import json
 import pytest
 
 from src.application import short_put_roll as service
-from src.application.futu_portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
+from src.application.portfolio_context_qualification import (
+    build_futu_portfolio_context,
+    build_futu_position_snapshot,
+)
 from test_short_put_roll_service import NOW, OLD_EXPIRY, NEW_EXPIRY, setup_service  # noqa: F401
 from test_short_put_roll_service import quote
 
@@ -33,7 +36,8 @@ class FrozenDatetime(datetime):
 
 @pytest.fixture
 def covered_service(setup_service, monkeypatch):
-    monkeypatch.setattr("src.application.futu_portfolio_context.datetime", FrozenDatetime)
+    monkeypatch.setattr("src.application.portfolio_context_qualification.datetime", FrozenDatetime)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.datetime", FrozenDatetime)
     monkeypatch.setattr("src.application.portfolio_context_service.datetime", FrozenDatetime)
     provider, rows, cfg = setup_service
     rows[0]["fields"]["contract_key"]["option_type"] = "call"

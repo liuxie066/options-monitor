@@ -10,9 +10,9 @@ import threading
 from typing import Any, Callable
 from domain.domain.trade_account_identity import extract_visible_account_fields
 
-from src.infrastructure.futu_gateway import FutuGatewayError, build_futu_trade_context
+from src.adapters.futu.gateway import FutuGatewayError, build_futu_trade_context
 from src.infrastructure.tabular_records import dataframe_records
-from src.infrastructure.opend_watchdog import classify_watchdog_result
+from src.adapters.futu.watchdog import classify_watchdog_result
 
 
 class TradeIntakeStartCancelled(RuntimeError):

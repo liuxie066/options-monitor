@@ -9,7 +9,7 @@ import pytest
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.ledger import TradeEvent
-from src.application.futu_portfolio_context import build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 from src.application.ledger import api, trade_attribution as owner
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.ledger.writer import persist_trade_event_object

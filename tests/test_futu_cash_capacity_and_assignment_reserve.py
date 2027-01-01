@@ -58,7 +58,7 @@ from src.application.assignment_cash_reserve import (
     verify_current_assignment_reserves_local,
 )
 from src.application.ledger.api import read_coherent_ledger_assignment_snapshot
-from src.application.futu_portfolio_context import (
+from src.adapters.futu.portfolio_context import (
     build_futu_portfolio_context,
     fetch_futu_portfolio_context,
 )
@@ -1571,7 +1571,7 @@ def test_ce07_withdrawal_force_refresh_auto_and_manual_settle(tmp_path: Path, mo
         "_resolved": {"market": "us"},
         "account_settings": {"lx": {"futu": {"account_id": "123", "host": "offline", "port": 11111, "trd_env": "REAL"}}},
     }
-    from src.application import futu_portfolio_context as fpc
+    from src.adapters.futu import portfolio_context as fpc
     from src.infrastructure import exchange_rates as fx_mod
 
     synthetic_fx = {
@@ -3734,7 +3734,7 @@ def test_r3_03_default_readonly_evidence_gateway_passes_strict_signature_and_sur
 ):
     """R3-03: Default readonly evidence gateway passes exact required kwargs to build_ready_futu_broker_gateway."""
     import inspect
-    from src.application import futu_portfolio_context as fpc
+    from src.adapters.futu import portfolio_context as fpc
     from src.application.assignment_cash_notification import (
         dispatch_assignment_cash_notifications_for_account,
     )
@@ -3757,7 +3757,7 @@ def test_r3_03_default_readonly_evidence_gateway_passes_strict_signature_and_sur
         calls.append(dict(bound.arguments))
         return FakeGW()
 
-    from src.application.plugins import broker_futu
+    from src.adapters.futu import broker_futu
     monkeypatch.setattr(broker_futu, "build_ready_broker_gateway", strict_builder)
     _db_path, data_cfg, _repo = _seed_sqlite_ledger_with_assignment(
         tmp_path, account="lx", event_id="e_r303", strike=100.0, contracts=1,

@@ -2455,6 +2455,35 @@ def _run_listener_source_loop(
         settlement_quote_session = opened
         return settlement_quote_session
 
+    def _close_resource_best_effort(label: str, resource: Any) -> None:
+        if resource is None:
+            return
+        try:
+            resource.close()
+        except Exception as exc:
+            _log(
+                f"[WARN] listener cleanup failed source={source.get('id')} "
+                f"resource={label} error={type(exc).__name__}: {exc}"
+            )
+
+    def _close_settlement_gateways() -> None:
+        nonlocal settlement_trade_history_port
+        nonlocal settlement_portfolio_port
+        nonlocal settlement_quote_port
+        nonlocal settlement_quote_session
+        nonlocal settlement_collector
+        trade_history_port = settlement_trade_history_port
+        settlement_trade_history_port = None
+        portfolio_port = settlement_portfolio_port
+        settlement_portfolio_port = None
+        quote_session = settlement_quote_session
+        settlement_quote_session = None
+        settlement_quote_port = None
+        settlement_collector = None
+        _close_resource_best_effort("settlement_trade_history_port", trade_history_port)
+        _close_resource_best_effort("settlement_portfolio_port", portfolio_port)
+        _close_resource_best_effort("settlement_quote_session", quote_session)
+
     def _ensure_settlement_gateways() -> None:
         nonlocal settlement_trade_history_port
         nonlocal settlement_portfolio_port
@@ -2479,17 +2508,8 @@ def _run_listener_source_loop(
                     quote_dependency_error = str(exc)
                     settlement_quote_port = None
                     settlement_quote_session = None
-        except Exception:
-            if settlement_trade_history_port is not None:
-                settlement_trade_history_port.close()
-            if settlement_portfolio_port is not None:
-                settlement_portfolio_port.close()
-            if settlement_quote_session is not None:
-                settlement_quote_session.close()
-            settlement_trade_history_port = None
-            settlement_portfolio_port = None
-            settlement_quote_port = None
-            settlement_quote_session = None
+        except BaseException:
+            _close_settlement_gateways()
             raise
 
     def _settlement_collector_factory():
@@ -2522,24 +2542,6 @@ def _run_listener_source_loop(
         "semantic_duplicate_count": 0,
     }
 
-    def _close_settlement_gateways() -> None:
-        nonlocal settlement_trade_history_port
-        nonlocal settlement_portfolio_port
-        nonlocal settlement_quote_port
-        nonlocal settlement_quote_session
-        nonlocal settlement_collector
-        if settlement_trade_history_port is not None:
-            settlement_trade_history_port.close()
-            settlement_trade_history_port = None
-        if settlement_portfolio_port is not None:
-            settlement_portfolio_port.close()
-            settlement_portfolio_port = None
-        if settlement_quote_session is not None:
-            settlement_quote_session.close()
-            settlement_quote_session = None
-        settlement_quote_port = None
-        settlement_collector = None
-
     def _process_payload_with_lifecycle_runtime(
         payload: dict[str, Any],
         **kwargs: Any,
@@ -2550,6 +2552,8 @@ def _run_listener_source_loop(
                 _persist_checkpoint_if_pending()
                 if settlement_observation_enabled:
                     _ensure_settlement_gateways()
+            except CALLER_CONTROL_EXCEPTIONS:
+                raise
             except Exception as exc:
                 preparation_error = {
                     "status": "needs_review",
@@ -2786,6 +2790,17 @@ def _run_listener_source_loop(
 
     listener = None
     history_client = None
+
+    def _close_all_listener_resources() -> None:
+        nonlocal listener, history_client
+        current_listener = listener
+        listener = None
+        current_history_client = history_client
+        history_client = None
+        _close_resource_best_effort("listener", current_listener)
+        _close_resource_best_effort("history_client", current_history_client)
+        _close_settlement_gateways()
+
     try:
         listener = open_broker_trade_push_port(
             cfg,
@@ -2801,12 +2816,8 @@ def _run_listener_source_loop(
             broker_id="futu",
             route_binding={"host": host, "port": port},
         )
-    except Exception:
-        if listener is not None:
-            listener.close()
-        if history_client is not None:
-            history_client.close()
-        _close_settlement_gateways()
+    except BaseException:
+        _close_all_listener_resources()
         raise
     restart_count = 0
     last_backfill_monotonic: float | None = None
@@ -2964,6 +2975,8 @@ def _run_listener_source_loop(
                             status_state["last_deal_result"] = _result_summary(result)
                             status_state["last_receipt_result"] = _receipt_summary(result.get("receipt"))
                             _log(_format_result_summary(result))
+                        except CALLER_CONTROL_EXCEPTIONS:
+                            raise
                         except Exception as exc:
                             status_state["last_inbox_retry_error"] = (
                                 f"{type(exc).__name__}: {exc}"
@@ -3120,6 +3133,8 @@ def _run_listener_source_loop(
                                 }
                                 successful_order_probes.add(physical)
                                 status_state.pop("last_order_hint_error", None)
+                            except CALLER_CONTROL_EXCEPTIONS:
+                                raise
                             except Exception as exc:
                                 status_state["last_order_hint_error"] = (
                                     f"{type(exc).__name__}: {exc}"
@@ -3157,6 +3172,8 @@ def _run_listener_source_loop(
                                 ),
                                 enqueue_fee_target_fn=_enqueue_fee_target,
                             )
+                        except CALLER_CONTROL_EXCEPTIONS:
+                            raise
                         except Exception as exc:
                             result = {
                                 "ok": False,
@@ -3226,18 +3243,17 @@ def _run_listener_source_loop(
                 inbox_wakeup.wait(0.2)
                 if stop.wait(0):
                     break
+        except CALLER_CONTROL_EXCEPTIONS:
+            _close_all_listener_resources()
+            raise
         except KeyboardInterrupt:
             stop.set()
-            listener.close()
-            history_client.close()
-            _close_settlement_gateways()
+            _close_all_listener_resources()
             _write_listener_status(status_path, status_state, status="stopped", stage="keyboard_interrupt", restart_count=restart_count,
                                    listener_connection_state="stopped")
             return 0
         except PortCancelledError:
-            listener.close()
-            history_client.close()
-            _close_settlement_gateways()
+            _close_all_listener_resources()
             _write_listener_status(
                 status_path,
                 status_state,
@@ -3248,9 +3264,7 @@ def _run_listener_source_loop(
             )
             return 0
         except PortAuthRequiredError as exc:
-            listener.close()
-            history_client.close()
-            _close_settlement_gateways()
+            _close_all_listener_resources()
             stop.set()
             status_state["last_error"] = str(exc)
             status_state["last_error_at"] = utc_now()
@@ -3289,9 +3303,7 @@ def _run_listener_source_loop(
                 _recover_local_intake_if_due()
                 stop.wait(min(1, max(0, reconnect_until - time.monotonic())))
             reconnect_delay_sec = min(reconnect_delay_sec * 2, 60)
-    listener.close()
-    history_client.close()
-    _close_settlement_gateways()
+    _close_all_listener_resources()
     _write_listener_status(status_path, status_state, status="stopped", stage="stop_event", restart_count=restart_count,
                            listener_connection_state="stopped")
     return 0

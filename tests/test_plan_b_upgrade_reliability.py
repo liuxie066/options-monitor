@@ -888,7 +888,7 @@ def test_p1_6_unified_transition_lock_blocks_all_writers_and_rejects_spoofed_tok
         service_transition_lock,
         transition_lock_child_env,
     )
-    from src.application.plugins.market_opend.upgrade import run_upgrade as opend_run_upgrade
+    from src.adapters.futu.market_opend.upgrade import run_upgrade as opend_run_upgrade
     from src.application.service_cleanup import service_cleanup
     from src.application.service_drift import service_drift
     from src.application.service_lifecycle import service_lifecycle
@@ -1031,7 +1031,7 @@ def test_p1_6_unified_transition_lock_blocks_all_writers_and_rejects_spoofed_tok
             assert "upgrade lock" in str(r_out.get("error") or "")
 
             # 6. OpenD run_upgrade(confirm=True) blocked with zero-side-effect retryable receipt
-            monkeypatch.setattr("src.application.plugins.market_opend.upgrade._maintenance_window", lambda: True)
+            monkeypatch.setattr("src.adapters.futu.market_opend.upgrade._maintenance_window", lambda: True)
             o_out = opend_run_upgrade(
                 units=["options-monitor-opend-us.service"],
                 runtime_root=runtime,

@@ -9,7 +9,7 @@ from src.application.agent_tool_config import repo_base
 from src.application.agent_tool_contracts import AgentToolError
 from src.application.config_sections import resolve_watchlist_config
 from src.application.config_validator import validate_config
-from src.application.futu_doctor import run_futu_doctor_checks
+from src.application.provider_admission import run_provider_doctor_checks
 from src.application.runtime_config_paths import (
     read_json_object_or_empty,
     resolve_data_config_ref,
@@ -84,7 +84,7 @@ def run_futu_doctor(
     trd_env: str = "REAL",
 ) -> dict[str, Any]:
     try:
-        return run_futu_doctor_checks(
+        return run_provider_doctor_checks(
             host=str(host),
             port=int(port),
             telnet_host=str(telnet_host),

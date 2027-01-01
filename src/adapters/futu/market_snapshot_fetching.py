@@ -11,19 +11,19 @@ from src.application.opening_quote_evidence import (
     OpeningUnderlierObservation,
     normalize_underlier_observation,
 )
-from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.adapters.futu.call_coordinator import rate_limited_opend_call
 from src.application.opend_fetch_config import (
     DEFAULT_OPEND_BATCH_MARKET_SNAPSHOT,
     OpenDEndpointRateLimit,
     OpenDFetchLimits,
 )
 from src.application.opend_utils import normalize_underlier
-from src.application.option_chain_fetching import classify_option_chain_error
+from src.adapters.futu.option_chain_fetching import classify_option_chain_error
 from src.application.plugin_runtime import PluginUnavailableError
-from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.adapters.futu.gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
 from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.tabular_records import dataframe_records
-from src.infrastructure.opend_retcodes import classify_opend_error
+from src.adapters.futu.retcodes import classify_opend_error
 
 
 @dataclass(frozen=True)
@@ -68,7 +68,7 @@ def _extract_raw_snapshot_diagnostics(row: Mapping[str, Any] | None) -> dict[str
     return out
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 SNAPSHOT_KEEP_COLUMNS = [
     "code",

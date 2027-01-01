@@ -48,7 +48,11 @@ from src.application.multi_tick.opening_chain_warmup import (
 from src.application.opend_fetch_config import resolve_opend_batch_config, resolve_opend_fetch_config
 from src.application.opend_fetch_config import OpenDEndpointRateLimit
 from src.application import opend_utils
-from src.application.option_chain_fetching import classify_option_chain_error, within_option_chain_window
+from src.application.expiration_normalization import within_option_chain_window
+from src.application.provider_admission import (
+    build_market_symbol_fetch_command,
+    classify_market_error,
+)
 from src.application.required_data_fetching import (
     RequiredDataFetchRequest,
     bind_merged_payload_evidence,
@@ -492,7 +496,7 @@ def _prefill_spot_observation_cache(
             for identity in binding_identities:
                 spot_observation_cache[identity.cache_key] = _unavailable(identity, [{
                     "endpoint": "build_ready_futu_quote_gateway",
-                    "error_code": classify_option_chain_error(exc),
+                    "error_code": classify_market_error(exc),
                     "error_class": type(exc).__name__,
                     "message": str(exc),
                     "attempts": 1,
@@ -535,7 +539,7 @@ def _prefill_spot_observation_cache(
                     check_fetch_control(deadline, cancelled)
                     diagnostics.append({
                         "endpoint": "get_underlier_observations_opend",
-                        "error_code": classify_option_chain_error(exc),
+                        "error_code": classify_market_error(exc),
                         "error_class": type(exc).__name__,
                         "message": str(exc),
                         "attempts": 0,
@@ -2649,29 +2653,31 @@ def _prefetch_required_data_unlocked(
         limit_exp = _prefetch_limit_expirations(symbol_cfg, fetch_plan)
         opt_types = str(fetch_kwargs["option_types"])
 
-        cmd = [
-            str(vpy), '-m', 'src.application.opend_symbol_fetching_cli',
-            '--symbols', symbol,
-            '--limit-expirations', str(limit_exp),
-            '--host', str(fetch_cfg.get('host') or '127.0.0.1'),
-            '--port', str(int(fetch_cfg.get('port') or 11111)),
-            '--option-types', opt_types,
-            '--output-root', str(shared_required),
-            '--chain-cache',
-            '--option-chain-window-sec', str(option_chain_fetch_cfg["window_sec"]),
-            '--option-chain-max-calls', str(option_chain_fetch_cfg["max_calls"]),
-            '--option-chain-max-wait-sec', str(option_chain_fetch_cfg["max_wait_sec"]),
-            '--snapshot-window-sec', str(snapshot_fetch_cfg["window_sec"]),
-            '--snapshot-max-calls', str(snapshot_fetch_cfg["max_calls"]),
-            '--snapshot-max-wait-sec', str(snapshot_fetch_cfg["max_wait_sec"]),
-            '--snapshot-batch-size', str(int(getattr(batch_cfg, 'market_snapshot', 0) or 0)),
-            '--snapshot-fallback-max-codes', str(int(getattr(batch_cfg, 'market_snapshot_fallback_max_codes', 100) or 0)),
-            '--snapshot-fallback-batch-size', str(int(getattr(batch_cfg, 'market_snapshot_fallback_batch_size', 20) or 20)),
-            '--expiration-window-sec', str(expiration_fetch_cfg["window_sec"]),
-            '--expiration-max-calls', str(expiration_fetch_cfg["max_calls"]),
-            '--expiration-max-wait-sec', str(expiration_fetch_cfg["max_wait_sec"]),
-            '--quiet',
-        ]
+        cmd = build_market_symbol_fetch_command(
+            python_executable=vpy,
+            args=[
+                '--symbols', symbol,
+                '--limit-expirations', str(limit_exp),
+                '--host', str(fetch_cfg.get('host') or '127.0.0.1'),
+                '--port', str(int(fetch_cfg.get('port') or 11111)),
+                '--option-types', opt_types,
+                '--output-root', str(shared_required),
+                '--chain-cache',
+                '--option-chain-window-sec', str(option_chain_fetch_cfg["window_sec"]),
+                '--option-chain-max-calls', str(option_chain_fetch_cfg["max_calls"]),
+                '--option-chain-max-wait-sec', str(option_chain_fetch_cfg["max_wait_sec"]),
+                '--snapshot-window-sec', str(snapshot_fetch_cfg["window_sec"]),
+                '--snapshot-max-calls', str(snapshot_fetch_cfg["max_calls"]),
+                '--snapshot-max-wait-sec', str(snapshot_fetch_cfg["max_wait_sec"]),
+                '--snapshot-batch-size', str(int(getattr(batch_cfg, 'market_snapshot', 0) or 0)),
+                '--snapshot-fallback-max-codes', str(int(getattr(batch_cfg, 'market_snapshot_fallback_max_codes', 100) or 0)),
+                '--snapshot-fallback-batch-size', str(int(getattr(batch_cfg, 'market_snapshot_fallback_batch_size', 20) or 20)),
+                '--expiration-window-sec', str(expiration_fetch_cfg["window_sec"]),
+                '--expiration-max-calls', str(expiration_fetch_cfg["max_calls"]),
+                '--expiration-max-wait-sec', str(expiration_fetch_cfg["max_wait_sec"]),
+                '--quiet',
+            ],
+        )
         if fetch_kwargs.get("spot_override") is not None:
             cmd.extend(['--spot', str(fetch_kwargs["spot_override"])])
         if isinstance(fetch_kwargs.get("underlier_observation"), dict):

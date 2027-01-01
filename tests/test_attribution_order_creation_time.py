@@ -7,8 +7,8 @@ import pytest
 
 from domain.domain.trade_execution import execution_identity_from_input, normalize_execution_input
 from src.application.ledger.ordinary_attribution import ordinary_attribution_basis, ordinary_attribution_window
-from src.infrastructure import futu_history_deals
-from src.infrastructure.futu_gateway import _FutuAPIClient
+from src.adapters.futu import history_deals as futu_history_deals
+from src.adapters.futu.gateway import _FutuAPIClient
 
 
 FILL = 1785510000000

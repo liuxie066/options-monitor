@@ -34,7 +34,7 @@ from src.application.runtime_config_readiness import evaluate_runtime_config_rea
 from src.application.runtime_config_freshness import configured_runtime_markets
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.settings import build_effective_env, diagnose_effective_settings
-from src.infrastructure.futu_gateway import inspect_futu_sdk_earnings_calendar_capability
+from src.application.provider_admission import inspect_market_earnings_calendar_capability
 from src.infrastructure.private_storage import validate_private_sqlite_target
 
 
@@ -116,7 +116,7 @@ def run_setup_check(
         hint=(bundle_repair if bundle_declared else "./.venv/bin/pip install -r requirements.txt -c constraints.txt") if missing_deps else None,
     )
 
-    earnings_calendar_capability = inspect_futu_sdk_earnings_calendar_capability()
+    earnings_calendar_capability = inspect_market_earnings_calendar_capability()
     earnings_calendar_supported = bool(earnings_calendar_capability.get("supported"))
     minimum_futu_version = str(earnings_calendar_capability.get("minimum_version") or "10.9.6908")
     add(

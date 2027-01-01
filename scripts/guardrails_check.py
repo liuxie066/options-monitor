@@ -1345,49 +1345,55 @@ def check_public_surface(base_revision: str, *, staged: bool = False) -> list[Vi
 
 EdgeTuple = tuple[str, str, str, str]  # (file_rel, target_module, form, symbol)
 
-PROVIDER_INFRA_MODULES = frozenset({
-    "src.infrastructure.futu_gateway",
-    "src.infrastructure.futu_gateway_pool",
-    "src.infrastructure.futu_history_deals",
-    "src.infrastructure.futu_trade_push",
-    "src.infrastructure.futu_dataframe",
-    "src.infrastructure.opend_retcodes",
-    "src.infrastructure.opend_watchdog",
-    "src.infrastructure.longbridge_gateway",
-})
+PROVIDER_INFRA_MODULES: frozenset[str] = frozenset()
 
-IN_PLACE_VENDOR_APP_MODULES = frozenset({
-    "src.application.earnings_calendar",
-    "src.application.futu_doctor",
-    "src.application.futu_mmf_funding",
-    "src.application.futu_mmf_shared",
-    "src.application.futu_option_terms",
-    "src.application.futu_portfolio_context",
-    "src.application.futu_quote_routing",
-    "src.application.futu_routing_audit",
-    "src.application.longbridge_portfolio_context",
-    "src.application.multi_tick.opend_guard",
-    "src.application.opend_call_coordinator",
-    "src.application.opend_expiration_cache",
-    "src.application.opend_market_snapshot_fetching",
-    "src.application.opend_rate_gate",
-    "src.application.opend_symbol_chain_fetching",
-    "src.application.opend_symbol_fetching",
-    "src.application.opend_symbol_fetching_cli",
-    "src.application.option_chain_fetching",
-    "src.application.quality.opend_position_adapter",
-    "src.application.trades.futu_detail_lookup",
-})
+IN_PLACE_VENDOR_APP_MODULES: frozenset[str] = frozenset()
 
 RETIRED_PROVIDER_MODULES = frozenset({
+    # WU-2 retired facades / shells
     "src.infrastructure.futu_dataframe",
     "src.application.market_data_provider",
     "src.application.broker_provider",
+    # WU-3 retired OpenD / Futu modules (24)
+    "src.infrastructure.futu_gateway",
+    "src.infrastructure.futu_gateway_pool",
+    "src.infrastructure.opend_retcodes",
+    "src.application.opend_rate_gate",
+    "src.application.opend_call_coordinator",
+    "src.application.futu_quote_routing",
+    "src.application.plugins.market_opend",
+    "src.application.plugins.market_opend.upgrade",
+    "src.application.opend_expiration_cache",
+    "src.application.option_chain_fetching",
+    "src.application.opend_market_snapshot_fetching",
+    "src.application.opend_symbol_chain_fetching",
+    "src.application.opend_symbol_fetching",
+    "src.application.opend_symbol_fetching_cli",
+    "src.infrastructure.opend_watchdog",
+    "src.application.futu_doctor",
+    "src.application.futu_routing_audit",
+    "src.application.plugins.broker_futu",
+    "src.application.futu_portfolio_context",
+    "src.application.futu_option_terms",
+    "src.application.quality.opend_position_adapter",
+    "src.infrastructure.futu_history_deals",
+    "src.infrastructure.futu_trade_push",
+    "src.application.trades.futu_detail_lookup",
+    # WU-3 retired Longbridge modules (3)
+    "src.application.plugins.broker_longbridge",
+    "src.infrastructure.longbridge_gateway",
+    "src.application.longbridge_portfolio_context",
 })
 
 ALL_TRACKED_PROVIDER_TARGET_MODULES = (
     PROVIDER_INFRA_MODULES | IN_PLACE_VENDOR_APP_MODULES | RETIRED_PROVIDER_MODULES
 )
+
+VENDOR_SDK_TOP_MODULES = frozenset({"futu", "longbridge"})
+
+CORE_VENDOR_SDK_FUNCTION_ALLOWLIST: dict[tuple[str, str], frozenset[str]] = {
+    ("src/application/plugin_runtime.py", "validate_longbridge_sdk"): frozenset({"longbridge"}),
+}
 
 FETCH_CONTROL_PRIMITIVES = frozenset({
     "check_fetch_control",
@@ -1422,12 +1428,17 @@ PROVIDER_PLUGIN_MODULE_PREFIXES = frozenset({
     "src.application.plugins.market_opend",
     "src.application.plugins.broker_futu",
     "src.application.plugins.broker_longbridge",
+    "src.adapters.futu.market_opend",
+    "src.adapters.futu.broker_futu",
+    "src.adapters.longbridge",
 })
 
-CORE_PROVIDER_ADMISSION_ALLOWLIST = frozenset({
-    "src/application/provider_admission.py",
-    "src/application/opend_upgrade_receipt.py",
-})
+CORE_PROVIDER_ADMISSION_ALLOWLIST_BY_FILE: dict[str, frozenset[str]] = {
+    "src/application/provider_admission.py": PROVIDER_PLUGIN_IDS,
+    "src/application/opend_upgrade_receipt.py": frozenset({"market-opend"}),
+}
+
+CORE_PROVIDER_ADMISSION_ALLOWLIST = frozenset(CORE_PROVIDER_ADMISSION_ALLOWLIST_BY_FILE)
 
 PORTS_FORBIDDEN_VENDOR_IDENTIFIERS = frozenset({
     "futu_account_id",
@@ -1441,48 +1452,9 @@ PORTS_FORBIDDEN_VENDOR_IDENTIFIERS = frozenset({
     "OpenDTradePushListener",
 })
 
-WU2_CORE_TO_PROVIDER_INFRA_WHITELIST: frozenset[EdgeTuple] = frozenset({
-    ("src/application/agent_tools/diagnostics.py", "src.infrastructure.futu_gateway", "from_import", "build_ready_futu_broker_gateway"),
-    ("src/application/experience_mode.py", "src.infrastructure.futu_gateway", "from_import", "build_futu_gateway"),
-    ("src/application/research/facade.py", "src.infrastructure.futu_gateway", "from_import", "build_ready_futu_broker_gateway"),
-    ("src/application/service_upgrade.py", "src.infrastructure.opend_watchdog", "from_import", "is_non_retryable_opend_watchdog_payload"),
-    ("src/application/setup/check.py", "src.infrastructure.futu_gateway", "from_import", "inspect_futu_sdk_earnings_calendar_capability"),
-})
+WU2_CORE_TO_PROVIDER_INFRA_WHITELIST: frozenset[EdgeTuple] = frozenset()
 
-WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST: frozenset[EdgeTuple] = frozenset({
-    ("src/application/agent_tools/diagnostics.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
-    ("src/application/agent_tools/diagnostics.py", "src.application.futu_quote_routing", "from_import", "resolve_futu_quote_route"),
-    ("src/application/agent_tools/runtime_helpers.py", "src.application.futu_doctor", "from_import", "run_futu_doctor_checks"),
-    ("src/application/candidate_scanning.py", "src.application.earnings_calendar", "from_import", "annotate_candidates_with_earnings_evidence"),
-    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "clear_opend_phone_verify_pending"),
-    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "is_opend_phone_verify_pending"),
-    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "mark_opend_phone_verify_pending"),
-    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "send_opend_alert"),
-    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "send_opend_recovery_notice"),
-    ("src/application/multi_tick/required_data_prefetch.py", "src.application.earnings_calendar", "_LAZY_IMPORTS", "earnings_calendar_scan_date"),
-    ("src/application/multi_tick/required_data_prefetch.py", "src.application.option_chain_fetching", "from_import", "classify_option_chain_error"),
-    ("src/application/multi_tick/required_data_prefetch.py", "src.application.option_chain_fetching", "from_import", "within_option_chain_window"),
-    ("src/application/multi_tick_watchdog.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
-    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "mark_opend_phone_verify_pending"),
-    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "opend_probe_scope_id"),
-    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_alert"),
-    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_recovery_notice"),
-    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "earnings_calendar_scan_date"),
-    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "earnings_calendar_snapshot_from_intervals"),
-    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "project_earnings_for_expiry"),
-    ("src/application/research/facade.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
-    ("src/application/research/facade.py", "src.application.futu_quote_routing", "from_import", "resolve_futu_quote_route"),
-    ("src/application/tick_cron.py", "src.application.multi_tick.opend_guard", "from_import", "read_opend_phone_verify_pending_state"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "clear_opend_phone_verify_pending"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "is_opend_phone_verify_pending"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "mark_opend_phone_verify_pending"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "opend_probe_scope_id"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "read_opend_phone_verify_pending_state"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_alert"),
-    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_recovery_notice"),
-    ("src/interfaces/cli/account_selection.py", "src.application.futu_doctor", "from_import", "discover_account_candidates"),
-    ("src/interfaces/cli/config_ops.py", "src.application.futu_routing_audit", "from_import", "build_futu_routing_audit"),
-})
+WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST: frozenset[EdgeTuple] = frozenset()
 
 
 def _module_name_for_path(path: Path, root: Path) -> str:
@@ -1539,6 +1511,8 @@ def _is_tracked_alias_target_module(mod: str) -> bool:
     return (
         mod in ALL_TRACKED_PROVIDER_TARGET_MODULES
         or mod == "src.application.plugin_runtime"
+        or mod == "src.adapters"
+        or mod.startswith("src.adapters.")
         or mod == "src.providers"
         or mod.startswith("src.providers.")
         or mod == "src.ports"
@@ -1555,6 +1529,8 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
         self.cur_mod = cur_mod
         self.is_pkg = is_pkg
         self.edges: list[tuple[EdgeTuple, int]] = []
+        self.edges_with_context: list[tuple[EdgeTuple, int, str]] = []
+        self._scope_names: list[str] = []
         # Each frame is (kind, current_bindings, closure_bindings):
         # - kind in {"module", "function", "class", "comp"}
         # - Python class bodies are NEVER enclosing lexical scopes for nested defs/lambdas.
@@ -1563,12 +1539,17 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
             ("module", {}, {})
         ]
 
+    def _append_edge(self, edge: EdgeTuple, lineno: int) -> None:
+        self.edges.append((edge, lineno))
+        enclosing = ".".join(self._scope_names) if self._scope_names else ""
+        self.edges_with_context.append((edge, lineno, enclosing))
+
     def _bind_import_node(self, node: ast.Import | ast.ImportFrom, scope: dict[str, str | None], *, record: bool) -> None:
         lineno = getattr(node, "lineno", 1)
         if isinstance(node, ast.Import):
             for alias in node.names:
                 if record:
-                    self.edges.append(((self.rel, alias.name, "import", "<module>"), lineno))
+                    self._append_edge((self.rel, alias.name, "import", "<module>"), lineno)
                 if alias.asname:
                     scope[alias.asname] = alias.name
                 else:
@@ -1585,7 +1566,7 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
             for alias in node.names:
                 if alias.name == "*":
                     if record:
-                        self.edges.append(((self.rel, base, "from_import", "*"), lineno))
+                        self._append_edge((self.rel, base, "from_import", "*"), lineno)
                     continue
                 full = f"{base}.{alias.name}" if base else alias.name
                 local_name = alias.asname or alias.name
@@ -1593,68 +1574,83 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                 if record:
                     if (
                         full in ALL_TRACKED_PROVIDER_TARGET_MODULES
+                        or full == "src.adapters"
+                        or full.startswith("src.adapters.")
                         or full == "src.providers"
                         or full.startswith("src.providers.")
                         or _matches_provider_plugin_module(full)
                     ):
-                        self.edges.append(((self.rel, full, "from_module", "<module>"), lineno))
+                        self._append_edge((self.rel, full, "from_module", "<module>"), lineno)
                     else:
-                        self.edges.append(((self.rel, base, "from_import", alias.name), lineno))
+                        self._append_edge((self.rel, base, "from_import", alias.name), lineno)
 
-    def _lookup(self, name: str) -> str | None:
+    def _lookup_entry(self, name: str) -> tuple[bool, str | None]:
         last_idx = len(self.scopes) - 1
         for idx in range(last_idx, -1, -1):
             kind, current, closure = self.scopes[idx]
             if idx == last_idx:
                 if name in current:
-                    return current[name]
+                    return True, current[name]
             else:
                 if kind == "class":
                     # Python class bodies do not participate in lexical closure lookup.
                     continue
                 if name in closure:
-                    return closure[name]
+                    return True, closure[name]
                 if name in current:
-                    return current[name]
+                    return True, current[name]
+        return False, None
+
+    def _lookup(self, name: str) -> str | None:
+        found, val = self._lookup_entry(name)
+        return val if found else None
+
+    def _resolve_value_name(self, name: str) -> str | None:
+        found, val = self._lookup_entry(name)
+        if found:
+            return val
+        if name == "__import__":
+            return "builtins.__import__"
         return None
 
     def _is_shadowed(self, name: str) -> bool:
-        last_idx = len(self.scopes) - 1
-        for idx in range(last_idx, -1, -1):
-            kind, current, closure = self.scopes[idx]
-            if idx == last_idx:
-                if name in current:
-                    return True
-            else:
-                if kind == "class":
-                    continue
-                if name in closure or name in current:
-                    return True
-        return False
+        found, _ = self._lookup_entry(name)
+        return found
 
-    def _shadow_target_in(self, target: ast.expr, scope: dict[str, str | None]) -> None:
+    def _shadow_target_in(
+        self,
+        target: ast.expr,
+        scope: dict[str, str | None],
+        *,
+        preserve_existing: bool = False,
+    ) -> None:
         if isinstance(target, ast.Name):
-            scope[target.id] = None
+            if not preserve_existing or scope.get(target.id) is None:
+                scope[target.id] = None
         elif isinstance(target, (ast.Tuple, ast.List)):
             for elt in target.elts:
-                self._shadow_target_in(elt, scope)
+                self._shadow_target_in(elt, scope, preserve_existing=preserve_existing)
         elif isinstance(target, ast.Starred):
-            self._shadow_target_in(target.value, scope)
+            self._shadow_target_in(target.value, scope, preserve_existing=preserve_existing)
 
     def _shadow_target(self, target: ast.expr) -> None:
         self._shadow_target_in(target, self.scopes[-1][1])
 
-    def _lookup_in_enclosing_scopes(self, name: str) -> str | None:
+    def _lookup_in_enclosing_scopes_entry(self, name: str) -> tuple[bool, str | None]:
         for idx in range(len(self.scopes) - 1, -1, -1):
             kind, current, closure = self.scopes[idx]
             if kind == "class":
                 # Python class bodies do not participate in lexical closure lookup.
                 continue
             if name in closure:
-                return closure[name]
+                return True, closure[name]
             if name in current:
-                return current[name]
-        return None
+                return True, current[name]
+        return False, None
+
+    def _lookup_in_enclosing_scopes(self, name: str) -> str | None:
+        found, val = self._lookup_in_enclosing_scopes_entry(name)
+        return val if found else None
 
     def _collect_local_bindings_pass1(
         self, stmts: list[ast.stmt], scope: dict[str, str | None], *, include_shadows: bool
@@ -1664,43 +1660,40 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                 self._bind_import_node(stmt, scope, record=False)
             elif include_shadows and isinstance(stmt, ast.Assign):
                 for target in stmt.targets:
-                    self._shadow_target_in(target, scope)
-            elif include_shadows and isinstance(stmt, ast.AnnAssign):
-                self._shadow_target_in(stmt.target, scope)
+                    self._shadow_target_in(target, scope, preserve_existing=True)
+            elif include_shadows and isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                self._shadow_target_in(stmt.target, scope, preserve_existing=True)
             elif include_shadows and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                scope[stmt.name] = None
+                if scope.get(stmt.name) is None:
+                    scope[stmt.name] = None
             elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
                 continue
             elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
-                if include_shadows and isinstance(stmt, (ast.For, ast.AsyncFor)):
-                    self._shadow_target_in(stmt.target, scope)
-                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
-                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
+                # Conditional/loop branches may not execute; still collect tracked imports,
+                # but do not erase already-collected bindings with conditional shadows.
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=False)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=False)
             elif isinstance(stmt, (ast.With, ast.AsyncWith)):
                 if include_shadows:
                     for item in stmt.items:
                         if item.optional_vars is not None:
-                            self._shadow_target_in(item.optional_vars, scope)
+                            self._shadow_target_in(item.optional_vars, scope, preserve_existing=True)
                 self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
             elif isinstance(stmt, ast.Try):
-                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=False)
                 for handler in stmt.handlers:
-                    if include_shadows and handler.name:
-                        scope[handler.name] = None
-                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=include_shadows)
-                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
-                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=include_shadows)
+                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=False)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=False)
+                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=False)
             elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
-                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=False)
                 for handler in stmt.handlers:
-                    if include_shadows and handler.name:
-                        scope[handler.name] = None
-                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=include_shadows)
-                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
-                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=include_shadows)
+                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=False)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=False)
+                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=False)
             elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
                 for case in stmt.cases:
-                    self._collect_local_bindings_pass1(case.body, scope, include_shadows=include_shadows)
+                    self._collect_local_bindings_pass1(case.body, scope, include_shadows=False)
 
     def _resolve_prebind_expr(
         self,
@@ -1713,7 +1706,11 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
             if name in scope:
                 return scope[name]
             if use_enclosing:
-                return self._lookup_in_enclosing_scopes(name)
+                found, val = self._lookup_in_enclosing_scopes_entry(name)
+                if found:
+                    return val
+            if name == "__import__":
+                return "builtins.__import__"
             return None
 
         if isinstance(expr, ast.Name):
@@ -1825,14 +1822,37 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
         ):
             scope[arg.arg] = None
 
-    def visit_Module(self, node: ast.Module) -> None:
-        # Pre-bind direct module-level imports so functions defined above an import
-        # still resolve module globals without pulling in function-local imports.
-        _, mod_current, mod_closure = self.scopes[0]
-        self._prebind_statements_non_descending(node.body, mod_closure, include_shadows=False)
-        mod_current.update(mod_closure)
-        for stmt in node.body:
+    def _visit_scoped_body(
+        self,
+        stmts: list[ast.stmt],
+        current_scope: dict[str, str | None],
+        closure_scope: dict[str, str | None],
+        *,
+        use_enclosing: bool,
+    ) -> None:
+        for idx, stmt in enumerate(stmts):
+            closure_scope.clear()
+            closure_scope.update(current_scope)
+            if idx + 1 < len(stmts):
+                tail_scope: dict[str, str | None] = {}
+                self._prebind_statements_non_descending(
+                    stmts[idx + 1:],
+                    tail_scope,
+                    include_shadows=True,
+                    use_enclosing=use_enclosing,
+                )
+                for name, val in tail_scope.items():
+                    if name not in closure_scope:
+                        closure_scope[name] = val
+                    elif closure_scope[name] is None and val is not None:
+                        closure_scope[name] = val
             self.visit(stmt)
+
+    def visit_Module(self, node: ast.Module) -> None:
+        # Preserve sequential definition-point bindings in mod_current while merging
+        # trailing module-level tracked bindings into mod_closure for nested defs.
+        _, mod_current, mod_closure = self.scopes[0]
+        self._visit_scoped_body(node.body, mod_current, mod_closure, use_enclosing=True)
 
     def visit_Import(self, node: ast.Import) -> None:
         self._bind_import_node(node, self.scopes[-1][1], record=True)
@@ -1856,18 +1876,16 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                 self.visit(arg.annotation)
         if node.returns is not None:
             self.visit(node.returns)
+        self.scopes[-1][1][node.name] = None
         current_scope: dict[str, str | None] = {}
         closure_scope: dict[str, str | None] = {}
         self._bind_arg_names(node.args, current_scope)
-        self._bind_arg_names(node.args, closure_scope)
-        self._prebind_statements_non_descending(
-            node.body, closure_scope, include_shadows=True, use_enclosing=True
-        )
         self.scopes.append(("function", current_scope, closure_scope))
+        self._scope_names.append(node.name)
         try:
-            for stmt in node.body:
-                self.visit(stmt)
+            self._visit_scoped_body(node.body, current_scope, closure_scope, use_enclosing=True)
         finally:
+            self._scope_names.pop()
             self.scopes.pop()
 
     def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
@@ -1895,11 +1913,57 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
         for kw in node.keywords:
             self.visit(kw.value)
         self.scopes.append(("class", {}, {}))
+        self._scope_names.append(f"class:{node.name}")
         try:
             for stmt in node.body:
                 self.visit(stmt)
         finally:
+            self._scope_names.pop()
             self.scopes.pop()
+        self.scopes[-1][1][node.name] = None
+
+    def visit_If(self, node: ast.If) -> None:
+        self.visit(node.test)
+        kind, current, closure = self.scopes[-1]
+        before = dict(current)
+        body_scope = dict(before)
+        self.scopes[-1] = (kind, body_scope, closure)
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+            if node.orelse:
+                else_scope = dict(before)
+                self.scopes[-1] = (kind, else_scope, closure)
+                for stmt in node.orelse:
+                    self.visit(stmt)
+                merged = dict(before)
+                for name in set(body_scope) | set(else_scope):
+                    b_in, e_in = name in body_scope, name in else_scope
+                    b_val, e_val = body_scope.get(name), else_scope.get(name)
+                    if b_in and e_in:
+                        if b_val == e_val:
+                            merged[name] = b_val
+                        elif b_val is not None:
+                            merged[name] = b_val
+                        elif e_val is not None:
+                            merged[name] = e_val
+                        else:
+                            merged[name] = None
+                    elif b_in and b_val is not None:
+                        merged[name] = b_val
+                    elif e_in and e_val is not None:
+                        merged[name] = e_val
+                current.clear()
+                current.update(merged)
+            else:
+                merged = dict(before)
+                for name, val in body_scope.items():
+                    if val is not None:
+                        merged[name] = val
+                current.clear()
+                current.update(merged)
+        finally:
+            self.scopes[-1] = (kind, current, closure)
 
     def _visit_comprehension(self, generators: list[ast.comprehension], exprs: list[ast.expr]) -> None:
         if generators:
@@ -1929,16 +1993,143 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
     def visit_DictComp(self, node: ast.DictComp) -> None:
         self._visit_comprehension(node.generators, [node.key, node.value])
 
+    @staticmethod
+    def _merge_may_execute_scopes(
+        before: dict[str, str | None],
+        branches: list[dict[str, str | None]],
+        *,
+        exhaustive: bool,
+    ) -> dict[str, str | None]:
+        merged = dict(before)
+        all_names: set[str] = set()
+        for branch in branches:
+            all_names.update(branch)
+        for name in all_names:
+            non_none = next((branch[name] for branch in branches if branch.get(name) is not None), None)
+            if non_none is not None:
+                merged[name] = non_none
+            elif exhaustive and branches and all(name in branch and branch[name] is None for branch in branches):
+                merged[name] = None
+        return merged
+
     def visit_For(self, node: ast.For) -> None:
         self.visit(node.iter)
-        self._shadow_target(node.target)
-        for stmt in node.body:
-            self.visit(stmt)
-        for stmt in node.orelse:
-            self.visit(stmt)
+        kind, current, closure = self.scopes[-1]
+        before = dict(current)
+        body_scope = dict(before)
+        else_scope = dict(before)
+        try:
+            self.scopes[-1] = (kind, body_scope, closure)
+            self._shadow_target(node.target)
+            for stmt in node.body:
+                self.visit(stmt)
+            if node.orelse:
+                self.scopes[-1] = (kind, else_scope, closure)
+                for stmt in node.orelse:
+                    self.visit(stmt)
+            merged = self._merge_may_execute_scopes(
+                before,
+                [body_scope, else_scope] if node.orelse else [body_scope],
+                exhaustive=False,
+            )
+            current.clear()
+            current.update(merged)
+        finally:
+            self.scopes[-1] = (kind, current, closure)
 
     def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
         self.visit_For(node)  # type: ignore[arg-type]
+
+    def visit_While(self, node: ast.While) -> None:
+        self.visit(node.test)
+        kind, current, closure = self.scopes[-1]
+        before = dict(current)
+        body_scope = dict(before)
+        else_scope = dict(before)
+        try:
+            self.scopes[-1] = (kind, body_scope, closure)
+            for stmt in node.body:
+                self.visit(stmt)
+            if node.orelse:
+                self.scopes[-1] = (kind, else_scope, closure)
+                for stmt in node.orelse:
+                    self.visit(stmt)
+            merged = self._merge_may_execute_scopes(
+                before,
+                [body_scope, else_scope] if node.orelse else [body_scope],
+                exhaustive=False,
+            )
+            current.clear()
+            current.update(merged)
+        finally:
+            self.scopes[-1] = (kind, current, closure)
+
+    def _visit_try_node(self, node: ast.AST) -> None:
+        kind, current, closure = self.scopes[-1]
+        before = dict(current)
+        try_scope = dict(before)
+        handler_scopes: list[dict[str, str | None]] = []
+        try:
+            self.scopes[-1] = (kind, try_scope, closure)
+            for stmt in getattr(node, "body", ()):
+                self.visit(stmt)
+            normal_scope = dict(try_scope)
+            orelse = getattr(node, "orelse", ())
+            if orelse:
+                self.scopes[-1] = (kind, normal_scope, closure)
+                for stmt in orelse:
+                    self.visit(stmt)
+            handlers = getattr(node, "handlers", ())
+            for handler in handlers:
+                handler_scope = dict(before)
+                for name, val in try_scope.items():
+                    if val is not None:
+                        handler_scope[name] = val
+                self.scopes[-1] = (kind, handler_scope, closure)
+                if handler.type is not None:
+                    self.visit(handler.type)
+                if handler.name:
+                    handler_scope[handler.name] = None
+                for stmt in handler.body:
+                    self.visit(stmt)
+                handler_scopes.append(handler_scope)
+            merged = self._merge_may_execute_scopes(
+                before,
+                [normal_scope, *handler_scopes],
+                exhaustive=True,
+            )
+            current.clear()
+            current.update(merged)
+        finally:
+            self.scopes[-1] = (kind, current, closure)
+        for stmt in getattr(node, "finalbody", ()):
+            self.visit(stmt)
+
+    def visit_Try(self, node: ast.Try) -> None:
+        self._visit_try_node(node)
+
+    def visit_TryStar(self, node: ast.AST) -> None:
+        self._visit_try_node(node)
+
+    def visit_Match(self, node: ast.AST) -> None:
+        self.visit(getattr(node, "subject"))
+        kind, current, closure = self.scopes[-1]
+        before = dict(current)
+        case_scopes: list[dict[str, str | None]] = []
+        try:
+            for case in getattr(node, "cases", ()):
+                case_scope = dict(before)
+                self.scopes[-1] = (kind, case_scope, closure)
+                if getattr(case, "guard", None) is not None:
+                    self.visit(case.guard)
+                for stmt in case.body:
+                    self.visit(stmt)
+                case_scopes.append(case_scope)
+            merged = self._merge_may_execute_scopes(before, case_scopes, exhaustive=False)
+            current.clear()
+            current.update(merged)
+        finally:
+            self.scopes[-1] = (kind, current, closure)
 
     def visit_With(self, node: ast.With) -> None:
         for item in node.items:
@@ -1973,9 +2164,9 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                     if isinstance(item.elts[1], ast.Constant)
                     else "<lazy>"
                 )
-                self.edges.append(((self.rel, item.elts[0].value, target_name, sym), item_lineno))
+                self._append_edge((self.rel, item.elts[0].value, target_name, sym), item_lineno)
             elif isinstance(item, ast.Constant) and isinstance(item.value, str):
-                self.edges.append(((self.rel, item.value, target_name, "<lazy>"), item_lineno))
+                self._append_edge((self.rel, item.value, target_name, "<lazy>"), item_lineno)
 
     def visit_Assign(self, node: ast.Assign) -> None:
         self.visit(node.value)
@@ -1988,7 +2179,7 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
             ):
                 self._record_lazy_dict(target.id, node.value, lineno)
             elif isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
-                mapped = self._lookup(node.value.id)
+                mapped = self._resolve_value_name(node.value.id)
                 self.scopes[-1][1][target.id] = mapped
             elif isinstance(target, ast.Name) and isinstance(node.value, ast.Attribute):
                 unwound = _unwind_attribute_chain(node.value)
@@ -2015,7 +2206,7 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                 self._record_lazy_dict(node.target.id, node.value, getattr(node, "lineno", 1))
                 return
             if isinstance(node.target, ast.Name) and isinstance(node.value, ast.Name):
-                self.scopes[-1][1][node.target.id] = self._lookup(node.value.id)
+                self.scopes[-1][1][node.target.id] = self._resolve_value_name(node.value.id)
                 return
             if isinstance(node.target, ast.Name) and isinstance(node.value, ast.Attribute):
                 unwound = _unwind_attribute_chain(node.value)
@@ -2038,8 +2229,8 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
                 full_dotted = f"{mapped}.{'.'.join(attrs)}"
                 mod_part, attr_name = full_dotted.rsplit(".", 1)
                 if _is_tracked_alias_target_module(mod_part):
-                    self.edges.append(
-                        ((self.rel, mod_part, "alias_attr", attr_name), getattr(node, "lineno", 1))
+                    self._append_edge(
+                        (self.rel, mod_part, "alias_attr", attr_name), getattr(node, "lineno", 1)
                     )
         self.generic_visit(node)
 
@@ -2089,21 +2280,28 @@ class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
         if fn_name is not None:
             target_str = _call_target_string(node, keyword_names=kw_names)
             if target_str is not None:
-                self.edges.append(
-                    ((self.rel, target_str, fn_name, "<dynamic>"), getattr(node, "lineno", 1))
+                self._append_edge(
+                    (self.rel, target_str, fn_name, "<dynamic>"), getattr(node, "lineno", 1)
                 )
         self.generic_visit(node)
 
 
-def extract_provider_boundary_edges_with_lines(path: Path, root: Path) -> list[tuple[EdgeTuple, int]]:
-    """Extract lexically-scoped provider boundary edges with exact AST line numbers."""
+def extract_provider_boundary_edges_with_context(
+    path: Path, root: Path
+) -> list[tuple[EdgeTuple, int, str]]:
+    """Extract lexically-scoped provider boundary edges with exact AST lines and enclosing scope."""
     rel = path.relative_to(root).as_posix()
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
     cur_mod = _module_name_for_path(path, root)
     is_pkg = path.name == "__init__.py"
     visitor = _LexicalProviderBoundaryVisitor(rel=rel, cur_mod=cur_mod, is_pkg=is_pkg)
     visitor.visit(tree)
-    return visitor.edges
+    return visitor.edges_with_context
+
+
+def extract_provider_boundary_edges_with_lines(path: Path, root: Path) -> list[tuple[EdgeTuple, int]]:
+    """Extract lexically-scoped provider boundary edges with exact AST line numbers."""
+    return [(edge, lineno) for edge, lineno, _enclosing in extract_provider_boundary_edges_with_context(path, root)]
 
 
 def extract_provider_boundary_edges(path: Path, root: Path) -> list[EdgeTuple]:
@@ -2125,7 +2323,7 @@ def _collect_provider_edges(paths: list[Path], root: Path) -> list[EdgeTuple]:
 
 def _core_application_interface_files(root: Path) -> list[Path]:
     files: list[Path] = []
-    for subdir in ("src/application", "src/interfaces"):
+    for subdir in ("src/application", "src/interfaces", "src/infrastructure"):
         base = root / subdir
         if base.is_dir():
             files.extend(base.rglob("*.py"))
@@ -2407,15 +2605,32 @@ def fetch_control_via_futu_gateway_violations(root: Path) -> list[EdgeTuple]:
     violations: list[EdgeTuple] = []
     for edge in _collect_provider_edges(files, root):
         rel, target, form, sym = edge
-        if rel == "src/infrastructure/futu_gateway.py":
+        if rel in {"src/infrastructure/futu_gateway.py", "src/adapters/futu/gateway.py"}:
             continue
         if (
-            target == "src.infrastructure.futu_gateway"
+            target in {"src.infrastructure.futu_gateway", "src.adapters.futu.gateway"}
             and form in {"from_import", "alias_attr", "_LAZY_EXPORTS", "_LAZY_IMPORTS"}
             and sym in FETCH_CONTROL_PRIMITIVES
         ):
             violations.append(edge)
     return sorted(set(violations))
+
+
+def retired_provider_files_on_disk_violations(root: Path) -> list[Violation]:
+    issues: list[Violation] = []
+    for mod in sorted(RETIRED_PROVIDER_MODULES):
+        rel_base = Path(*mod.split("."))
+        for candidate in (rel_base.with_suffix(".py"), rel_base / "__init__.py"):
+            if (root / candidate).exists() or (root / candidate).is_symlink():
+                issues.append(
+                    Violation(
+                        candidate,
+                        1,
+                        "retired provider module must not exist on disk (zero compatibility shells)",
+                        mod,
+                    )
+                )
+    return issues
 
 
 def retired_provider_module_violations(root: Path) -> list[EdgeTuple]:
@@ -2436,16 +2651,16 @@ def core_vendor_plugin_admission_violations(root: Path) -> list[EdgeTuple]:
     violations: list[EdgeTuple] = []
     for edge in _collect_provider_edges(_core_application_interface_files(root), root):
         rel, target, form, sym = edge
-        if rel in CORE_PROVIDER_ADMISSION_ALLOWLIST:
-            continue
-        if rel.startswith(("src/application/plugins/market_opend/", "src/application/plugins/broker_futu/", "src/application/plugins/broker_longbridge/")):
-            continue
+        allowed_plugins = CORE_PROVIDER_ADMISSION_ALLOWLIST_BY_FILE.get(rel)
         if form == "require_plugin" and target in PROVIDER_PLUGIN_IDS:
+            if allowed_plugins is not None and target in allowed_plugins:
+                continue
             violations.append(edge)
         elif _matches_provider_plugin_module(target):
+            if rel == "src/application/provider_admission.py":
+                continue
             violations.append(edge)
         elif target == "src.application.plugin_runtime" and form == "alias_attr" and sym == "require_plugin":
-            # Caught alongside call-level require_plugin; check if the file only uses non-provider plugins
             continue
     return sorted(set(violations))
 
@@ -2459,12 +2674,72 @@ def core_direct_providers_violations(root: Path) -> list[EdgeTuple]:
     return sorted(set(violations))
 
 
+def core_direct_adapters_violations(root: Path) -> list[EdgeTuple]:
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(_core_application_interface_files(root), root):
+        rel, target, _form, _sym = edge
+        if rel == "src/application/provider_admission.py":
+            continue
+        if target == "src.adapters" or target.startswith("src.adapters."):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def core_direct_vendor_sdk_violations(root: Path) -> list[Violation]:
+    """Forbid direct vendor SDK imports in core except exact function-level allowlist.
+
+    Reuses the lexically-scoped boundary extractor so aliased dynamic imports
+    (e.g. ``from importlib import import_module as load; load('futu')``) and
+    legitimate local shadowing follow the exact same lexical rules as all other
+    provider boundary checks.
+    """
+    issues: list[Violation] = []
+    seen: set[tuple[str, int, str, str]] = set()
+    sdk_edge_forms = {
+        "import",
+        "from_import",
+        "from_module",
+        "_LAZY_EXPORTS",
+        "_LAZY_IMPORTS",
+        "import_module",
+        "__import__",
+    }
+    for path in _core_application_interface_files(root):
+        rel = path.relative_to(root)
+        rel_posix = rel.as_posix()
+        for edge, lineno, enclosing_fn in extract_provider_boundary_edges_with_context(path, root):
+            _e_rel, target_mod, form, _sym = edge
+            if form not in sdk_edge_forms or not target_mod:
+                continue
+            top = target_mod.split(".", 1)[0]
+            if top not in VENDOR_SDK_TOP_MODULES:
+                continue
+            allowed = CORE_VENDOR_SDK_FUNCTION_ALLOWLIST.get((rel_posix, enclosing_fn))
+            if allowed is not None and top in allowed:
+                continue
+            dedup_key = (rel_posix, lineno, form, target_mod)
+            if dedup_key in seen:
+                continue
+            seen.add(dedup_key)
+            issues.append(
+                Violation(
+                    rel,
+                    lineno,
+                    "core modules must not import vendor SDKs directly "
+                    "(only plugin_runtime.py::validate_longbridge_sdk is allowlisted for longbridge)",
+                    f"{form}: {target_mod}",
+                )
+            )
+    return issues
+
+
 def longbridge_cross_vendor_violations(root: Path) -> list[EdgeTuple]:
     candidates: list[Path] = [
         root / "src/infrastructure/longbridge_gateway.py",
         root / "src/application/longbridge_portfolio_context.py",
     ]
     for subdir in (
+        "src/adapters/longbridge",
         "src/application/plugins/broker_longbridge",
         "plugins/broker-longbridge/src",
         "src/providers/longbridge",
@@ -2477,10 +2752,36 @@ def longbridge_cross_vendor_violations(root: Path) -> list[EdgeTuple]:
         _rel, target, _form, _sym = edge
         if target in {"__future__", "concurrent.futures"}:
             continue
+        if target in {"market-opend", "broker-futu"}:
+            violations.append(edge)
+            continue
         segs = target.split(".")
         if any(
             seg in {"futu", "opend", "om_market_opend", "om_broker_futu", "market_opend", "broker_futu"}
             or seg.startswith(("futu_", "opend_"))
+            for seg in segs
+        ):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def futu_cross_vendor_violations(root: Path) -> list[EdgeTuple]:
+    candidates: list[Path] = []
+    base = root / "src/adapters/futu"
+    if base.is_dir():
+        candidates.extend(base.rglob("*.py"))
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(candidates, root):
+        _rel, target, _form, _sym = edge
+        if target in {"__future__", "concurrent.futures"}:
+            continue
+        if target == "broker-longbridge":
+            violations.append(edge)
+            continue
+        segs = target.split(".")
+        if any(
+            seg in {"longbridge", "om_broker_longbridge", "broker_longbridge"}
+            or seg.startswith("longbridge_")
             for seg in segs
         ):
             violations.append(edge)
@@ -2560,6 +2861,8 @@ def check_provider_layer_boundaries(
             )
         )
 
+    issues.extend(retired_provider_files_on_disk_violations(root))
+
     for edge in retired_provider_module_violations(root):
         rel, target, form, sym = edge
         issues.append(
@@ -2577,7 +2880,8 @@ def check_provider_layer_boundaries(
             Violation(
                 Path(rel),
                 line_map.get(edge, 1),
-                "provider plugin admission is restricted to src/application/provider_admission.py (and opend_upgrade_receipt.py)",
+                "provider plugin admission is restricted to src/application/provider_admission.py "
+                "(and opend_upgrade_receipt.py for market-opend only)",
                 f"{form}: {target} ({sym})",
             )
         )
@@ -2593,6 +2897,19 @@ def check_provider_layer_boundaries(
             )
         )
 
+    for edge in core_direct_adapters_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "core must not import src.adapters directly outside src/application/provider_admission.py",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    issues.extend(core_direct_vendor_sdk_violations(root))
+
     for edge in longbridge_cross_vendor_violations(root):
         rel, target, form, sym = edge
         issues.append(
@@ -2600,6 +2917,17 @@ def check_provider_layer_boundaries(
                 Path(rel),
                 line_map.get(edge, 1),
                 "longbridge modules must not cross-import futu/opend modules",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    for edge in futu_cross_vendor_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "futu/opend adapter modules must not cross-import longbridge modules",
                 f"{form}: {target} ({sym})",
             )
         )

@@ -26,7 +26,7 @@ def _runtime(market: str, account_id: str) -> dict:
 
 
 def test_routing_audit_accepts_market_specific_id_members_and_masks_ids() -> None:
-    from src.application.futu_routing_audit import build_futu_routing_audit
+    from src.adapters.futu.routing_audit import build_futu_routing_audit
 
     audit = build_futu_routing_audit(
         [
@@ -45,7 +45,7 @@ def test_routing_audit_accepts_market_specific_id_members_and_masks_ids() -> Non
 
 
 def test_routing_audit_rejects_multi_account_shared_broker_endpoint() -> None:
-    from src.application.futu_routing_audit import build_futu_routing_audit
+    from src.adapters.futu.routing_audit import build_futu_routing_audit
 
     cfg = _runtime("us", "12345678")
     cfg["accounts"] = ["lx", "sy"]

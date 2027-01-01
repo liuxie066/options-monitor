@@ -1,5 +1,8 @@
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
+import copy
 import inspect
 import subprocess
 import sys
@@ -14,8 +17,8 @@ import pytest
 from src.application import broker_identity, plugin_runtime, provider_admission
 from src.application.provider_admission import override_market_provider_for_test
 from src.infrastructure.fetch_control import FetchControlTimeout
-from src.infrastructure.futu_gateway import FutuGatewayRateLimitError
-from src.infrastructure.futu_trade_push import (
+from src.adapters.futu.gateway import FutuGatewayRateLimitError
+from src.adapters.futu.trade_push import (
     OpenDTradePushListener,
     TradeIntakeAuthRequired,
     TradeIntakeStartCancelled,
@@ -82,13 +85,25 @@ def _assert_adapter_matches_protocol(adapter_cls: type, protocol_cls: type) -> N
 
 
 def test_real_adapters_match_four_narrow_port_protocols_and_signatures() -> None:
-    _assert_adapter_matches_protocol(provider_admission._OpenDMarketQuoteAdapter, MarketQuotePort)
-    _assert_adapter_matches_protocol(provider_admission._OpenDMarketQuoteSession, MarketQuoteSession)
-    _assert_adapter_matches_protocol(provider_admission._OpenDOptionChainAdapter, OptionChainPort)
-    _assert_adapter_matches_protocol(provider_admission._FutuBrokerPortfolioAdapter, BrokerPortfolioPort)
-    _assert_adapter_matches_protocol(provider_admission._LongbridgeBrokerPortfolioAdapter, BrokerPortfolioPort)
-    _assert_adapter_matches_protocol(provider_admission._FutuBrokerTradeHistoryAdapter, BrokerTradeHistoryPort)
-    _assert_adapter_matches_protocol(provider_admission._FutuBrokerTradePushAdapter, BrokerTradePushPort)
+    from src.adapters.futu.broker_futu import (
+        FutuBrokerPortfolioAdapter,
+        FutuBrokerTradeHistoryAdapter,
+        FutuBrokerTradePushAdapter,
+    )
+    from src.adapters.futu.market_opend import OpenDOptionChainAdapter
+    from src.adapters.futu.market_quote_port import (
+        OpenDMarketQuoteAdapter,
+        OpenDMarketQuoteSession,
+    )
+    from src.adapters.longbridge import LongbridgeBrokerPortfolioAdapter
+
+    _assert_adapter_matches_protocol(OpenDMarketQuoteAdapter, MarketQuotePort)
+    _assert_adapter_matches_protocol(OpenDMarketQuoteSession, MarketQuoteSession)
+    _assert_adapter_matches_protocol(OpenDOptionChainAdapter, OptionChainPort)
+    _assert_adapter_matches_protocol(FutuBrokerPortfolioAdapter, BrokerPortfolioPort)
+    _assert_adapter_matches_protocol(LongbridgeBrokerPortfolioAdapter, BrokerPortfolioPort)
+    _assert_adapter_matches_protocol(FutuBrokerTradeHistoryAdapter, BrokerTradeHistoryPort)
+    _assert_adapter_matches_protocol(FutuBrokerTradePushAdapter, BrokerTradePushPort)
 
 
 def test_market_dtos_require_nonempty_source_and_preserve_receipt_contracts() -> None:
@@ -367,7 +382,7 @@ def test_opend_market_quote_adapter_with_real_futu_gateway_offline_transport(tmp
     """Finding 06 & Open Q2: real FutuGateway (transport-only stub) through _OpenDMarketQuoteAdapter."""
     from datetime import date as _date
     from src.application import short_vol_metrics as svm
-    from src.infrastructure.futu_gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
+    from src.adapters.futu.gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
 
     pages_seen: list[Any] = []
     mode = {"kind": "two_pages"}
@@ -391,12 +406,14 @@ def test_opend_market_quote_adapter_with_real_futu_gateway_offline_transport(tmp
         def close(self) -> None:
             return None
 
+    from src.adapters.futu.market_quote_port import OpenDMarketQuoteAdapter, OpenDMarketQuoteSession
+
     backend = _FutuAPIBackend(host="offline", port=0)
     backend._quote_client = _OfflineQuoteContext()
     real_client = _FutuAPIClient(backend, is_option_chain_cache_enabled=False)
     real_gw = FutuGateway(client=real_client, backend=backend, host="offline", port=0)
     quote_port = provider_admission.require_market_quote_port({"market_data": {"provider": "opend"}})
-    session = provider_admission._OpenDMarketQuoteSession(real_gw, owned=True)
+    session = OpenDMarketQuoteSession(real_gw, owned=True)
 
     cal = quote_port.get_trading_days(session, market="US", start="2026-12-29", end="2026-12-30")
     assert isinstance(cal, TradingCalendarReceipt)
@@ -431,21 +448,21 @@ def test_opend_market_quote_adapter_with_real_futu_gateway_offline_transport(tmp
         def get_trading_days_with_receipt(self, _gw: Any, **_kw: Any) -> dict[str, Any]:
             return self._payload
 
-    bad_bool_adapter = provider_admission._OpenDMarketQuoteAdapter(_StrictCalProvider({
+    bad_bool_adapter = OpenDMarketQuoteAdapter(_StrictCalProvider({
         "market": "US", "start": "2026-12-29", "end": "2026-12-30",
         "coverage_complete": "false", "pagination_complete": True, "page_count": 1, "rows": [], "retcode": 0,
     }))
     with pytest.raises(PortDataInvalidError, match="booleans"):
         bad_bool_adapter.get_trading_days(session, market="US", start="2026-12-29", end="2026-12-30")
 
-    bad_row_adapter = provider_admission._OpenDMarketQuoteAdapter(_StrictCalProvider({
+    bad_row_adapter = OpenDMarketQuoteAdapter(_StrictCalProvider({
         "market": "US", "start": "2026-12-29", "end": "2026-12-30",
         "coverage_complete": True, "pagination_complete": True, "page_count": 1, "rows": ["bad"], "retcode": 0,
     }))
     with pytest.raises(PortDataInvalidError, match="non-mapping"):
         bad_row_adapter.get_trading_days(session, market="US", start="2026-12-29", end="2026-12-30")
 
-    meta_adapter = provider_admission._OpenDMarketQuoteAdapter(_StrictCalProvider({
+    meta_adapter = OpenDMarketQuoteAdapter(_StrictCalProvider({
         "market": "US", "start": "2026-12-29", "end": "2026-12-30",
         "coverage_complete": False, "pagination_complete": False, "page_count": 0, "rows": [],
         "error_class": "rate_limit", "provider_code": "RATE_LIMIT", "retry_after_ms": 60000,
@@ -697,7 +714,7 @@ def test_finding02_settlement_rate_limit_and_error_metadata_real_adapter() -> No
         extract_provider_error_metadata,
     )
     from src.application.trades.settlement_observation import _query_receipt
-    from src.infrastructure.futu_gateway import (
+    from src.adapters.futu.gateway import (
         FutuGatewayAuthExpiredError,
         FutuGatewayError,
         FutuGatewayRateLimitError,
@@ -725,10 +742,12 @@ def test_finding02_settlement_rate_limit_and_error_metadata_real_adapter() -> No
         capabilities={k: "supported" for k in contract.required_capability_keys},
     )
 
+    from src.adapters.futu.broker_futu import FutuBrokerTradeHistoryAdapter
+
     # 1. Real FutuGatewayRateLimitError WITH retry_after_ms=420_000 through real adapter (deals & orders)
     rl_hint = FutuGatewayRateLimitError("rate limited", raw_error="too frequent")
     rl_hint.retry_after_ms = 420_000  # type: ignore[attr-defined]
-    adapter_hint = provider_admission._FutuBrokerTradeHistoryAdapter(
+    adapter_hint = FutuBrokerTradeHistoryAdapter(
         host="offline", port=0, receipt_gateway=_ErrorReceiptGateway(rl_hint),
     )
     for source, fn in (
@@ -760,7 +779,7 @@ def test_finding02_settlement_rate_limit_and_error_metadata_real_adapter() -> No
 
     # 2. Native FutuGatewayRateLimitError WITHOUT retry_after_ms still preserves RATE_LIMIT & retryable_error
     rl_plain = FutuGatewayRateLimitError("rate limited without hint")
-    adapter_plain = provider_admission._FutuBrokerTradeHistoryAdapter(
+    adapter_plain = FutuBrokerTradeHistoryAdapter(
         host="offline", port=0, receipt_gateway=_ErrorReceiptGateway(rl_plain),
     )
     receipt_plain = _query_receipt(
@@ -782,7 +801,7 @@ def test_finding02_settlement_rate_limit_and_error_metadata_real_adapter() -> No
 
     # 3. Auth error & non-retryable PortError are NOT blanket-classified as retryable_error
     auth_err = FutuGatewayAuthExpiredError("auth expired")
-    adapter_auth = provider_admission._FutuBrokerTradeHistoryAdapter(
+    adapter_auth = FutuBrokerTradeHistoryAdapter(
         host="offline", port=0, receipt_gateway=_ErrorReceiptGateway(auth_err),
     )
     receipt_auth = _query_receipt(
@@ -799,7 +818,7 @@ def test_finding02_settlement_rate_limit_and_error_metadata_real_adapter() -> No
     pcode, eclass, retry_ms = extract_provider_error_metadata(generic_err)
     assert eclass == "unknown" and retry_ms is None and pcode == "PROVIDER_ERROR"
     plain_gw_err = FutuGatewayError("unexpected internal fault")
-    adapter_fault = provider_admission._FutuBrokerTradeHistoryAdapter(
+    adapter_fault = FutuBrokerTradeHistoryAdapter(
         host="offline", port=0, receipt_gateway=_ErrorReceiptGateway(plain_gw_err),
     )
     receipt_fault = _query_receipt(
@@ -887,7 +906,7 @@ def test_finding03_offline_quote_projection_and_broker_only_startup_skip_market_
     watchdog = threading.Timer(5.0, lambda: (timed_out.set(), stop.set()))
     watchdog.daemon = True
     monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _FakePushPort())
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", lambda *_a, **_kw: {"provider_results": []})
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_a, **_kw: None)
     monkeypatch.setattr(
@@ -1382,20 +1401,13 @@ def test_finding11_strict_deal_enrichment_result_and_settlement_port_bundle(monk
             closed_count += 1
 
     fake_gw = _FakeSharedGateway()
-    from src.infrastructure import futu_gateway as fg_mod
-    from src.infrastructure import futu_history_deals as fhd_mod
+    from src.adapters.futu import broker_futu as bf_mod
+    from src.adapters.futu import gateway as fg_mod
+    from src.adapters.futu import history_deals as fhd_mod
 
     monkeypatch.setattr(fg_mod, "build_futu_gateway", lambda **_kw: fake_gw)
     monkeypatch.setattr(fhd_mod, "OpenDHistoryDealClient", lambda **_kw: SimpleNamespace(close=lambda: None))
-    monkeypatch.setattr(
-        provider_admission,
-        "require_plugin",
-        lambda pid: SimpleNamespace(
-            build_futu_gateway=lambda **_kw: fake_gw,
-            build_ready_futu_broker_gateway=lambda **_kw: fake_gw,
-            open_history_deal_client=lambda **_kw: SimpleNamespace(close=lambda: None),
-        ),
-    )
+    monkeypatch.setattr(provider_admission, "require_plugin", lambda pid: bf_mod)
     th_port, pf_port = provider_admission.open_broker_settlement_ports(
         {"account_settings": {"lx": {"type": "futu", "futu": {"account_id": "1001", "host": "offline", "port": 11111}}}},
         account="lx",
@@ -1428,11 +1440,7 @@ def test_finding13_multi_account_tick_trading_day_guard_routes_opend_through_quo
     from src.application import multi_account_tick as mat
     from src.infrastructure import external_services
 
-    monkeypatch.setattr(
-        external_services,
-        "trading_day_via_futu",
-        lambda **_kw: (_ for _ in ()).throw(AssertionError("trading_day_via_futu must not be called by business guard")),
-    )
+    assert not hasattr(external_services, "trading_day_via_futu")
 
     state: dict[str, Any] = {"mode": "trading"}
     closed_sessions: list[bool] = []
@@ -1504,7 +1512,7 @@ def test_opend_market_quote_adapter_cross_year_calendar_l010_and_real_gateway(tm
     from src.application.opend_fetch_config import OpenDFetchLimits
     from src.application.opend_utils import normalize_underlier
     from src.application.opening_quote_evidence import normalize_underlier_observation
-    from src.infrastructure.futu_gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
+    from src.adapters.futu.gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
 
     class _CrossYearSDKQuoteContext:
         def request_trading_days(self, market: str, start: str | None = None, end: str | None = None):
@@ -1523,12 +1531,14 @@ def test_opend_market_quote_adapter_cross_year_calendar_l010_and_real_gateway(tm
         def close(self) -> None:
             return None
 
+    from src.adapters.futu.market_quote_port import OpenDMarketQuoteAdapter, OpenDMarketQuoteSession
+
     backend = _FutuAPIBackend(host="offline", port=0)
     backend._quote_client = _CrossYearSDKQuoteContext()
     real_client = _FutuAPIClient(backend, is_option_chain_cache_enabled=False)
     real_gw = FutuGateway(client=real_client, backend=backend, host="offline", port=0)
     quote_port = provider_admission.require_market_quote_port({"market_data": {"provider": "opend"}})
-    session = provider_admission._OpenDMarketQuoteSession(real_gw, owned=True)
+    session = OpenDMarketQuoteSession(real_gw, owned=True)
 
     # 1. Native empty 2027 list preserved cleanly as Python list in TradingCalendarReceipt.to_dict()
     cal_2027 = quote_port.get_trading_days(session, market="HK", start="2027-01-01", end="2027-01-14")
@@ -1546,7 +1556,7 @@ def test_opend_market_quote_adapter_cross_year_calendar_l010_and_real_gateway(tm
             return self._payload
 
     for bad_rows in (None, pd.DataFrame()):
-        bad_adapter = provider_admission._OpenDMarketQuoteAdapter(_RawProvider({
+        bad_adapter = OpenDMarketQuoteAdapter(_RawProvider({
             "market": "HK", "start": "2027-01-01", "end": "2027-01-14",
             "retcode": 0, "coverage_complete": True, "pagination_complete": True,
             "page_count": 1, "rows": bad_rows,
@@ -1777,7 +1787,7 @@ def test_finding04_auto_intake_lazy_quote_session_isolation_recovery_and_cancel(
         return {"due_case_count": 1, "provider_attempt_count": 1, "provider_results": []}
 
     monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _PushAdapter())
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", _fake_reconcile)
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_a, **_kw: None)
     monkeypatch.setattr(auto_intake, "_write_listener_status", lambda *_a, **_kw: None)
@@ -2760,7 +2770,7 @@ def test_finding04a_auto_intake_old_case_rebind_on_due_without_new_deals(
 
     monkeypatch.setattr(auto_intake, "open_broker_settlement_ports", lambda *_a, **_kw: (_HistoryPort(), _PortfolioPort()))
     monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _PushAdapter())
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", _wrapped_reconcile)
     monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_a, **_kw: None)
     monkeypatch.setattr(auto_intake, "_write_listener_status", lambda *_a, **_kw: None)
@@ -3807,3 +3817,1845 @@ def test_finding10b2_close_advice_position_only_and_frozen_roll_preserve_route_k
         assert ev_map["NVDA"]["status"] == "refreshed", ev_map
         assert [r.route_key for r in refresh_fetch_routes] == ["venue-a"]
         assert [r.route_key for r in open_session_routes] == ["venue-a"]
+
+
+# ===========================================================================
+# Issue #1676 — Slice 1 Red-Green Regression Tests (04b, 10b-1, 10b-2)
+# ===========================================================================
+
+
+@pytest.mark.parametrize("path_kind", ["due", "inbox_retry"])
+@pytest.mark.parametrize(
+    "exc_factory",
+    [
+        lambda: concurrent.futures.CancelledError("issue1676-cf-cancel"),
+        lambda: FetchControlTimeout("issue1676-timeout"),
+        lambda: asyncio.CancelledError("issue1676-async-cancel"),
+    ],
+    ids=["cf_cancelled", "fetch_timeout", "asyncio_cancelled"],
+)
+def test_issue1676_04b_listener_control_signals_propagate_and_close_once(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    path_kind: str,
+    exc_factory: Callable[[], BaseException],
+) -> None:
+    """Issue #1676 04b: due and inbox_retry paths propagate all 3 CALLER_CONTROL_EXCEPTIONS
+    verbatim (exact object identity), close every opened resource exactly once, and never
+    enter reconnecting/backoff.
+    """
+    from datetime import datetime, timezone
+    from domain.domain.ledger import ContractKey, TradeEvent
+    from src.application.ledger.api import discover_expired_lifecycle_cases
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.ledger.writer import persist_trade_event_object
+    from src.application.trades import auto_intake
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / f"ledger_{path_kind}.sqlite3")
+    open_ms = int(datetime(2026, 8, 10, 14, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    close_ms = int(datetime(2026, 8, 22, 5, 0, tzinfo=timezone.utc).timestamp() * 1000)
+    persist_trade_event_object(
+        repo,
+        TradeEvent(
+            event_id=f"open-04b-{path_kind}",
+            event_type="open",
+            event_time_ms=open_ms,
+            contract_key=ContractKey.from_values(
+                broker="富途",
+                account="lx",
+                underlying_symbol="NVDA",
+                option_type="put",
+                strike="100",
+                expiration_ymd="2026-08-21",
+            ),
+            contracts=1,
+            price="2.5",
+            multiplier=100,
+            currency="USD",
+            source="futu",
+            lot_id=f"lot-04b-{path_kind}",
+            raw_payload={"side": "sell", "futu_account_id": "1001"},
+        ),
+    )
+    discover_expired_lifecycle_cases(repo, account="lx", observed_at_ms=close_ms, apply_changes=True)
+
+    close_counts = {
+        "listener": 0,
+        "history_client": 0,
+        "settlement_history": 0,
+        "settlement_portfolio": 0,
+        "settlement_quote_session": 0,
+    }
+    status_writes: list[dict[str, Any]] = []
+    injected = exc_factory()
+
+    class _HistPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_history"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _PortPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_portfolio"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _QSession:
+        def close(self) -> None:
+            close_counts["settlement_quote_session"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _QPort:
+        provider_name = "fixture"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "fixture"
+
+        def resolve_route(self, config: Mapping[str, Any], **_kw: Any) -> MarketQuoteRoute:
+            return MarketQuoteRoute(provider="fixture", source="fixture", status="ok", route_key="r-04b")
+
+        def open_session(self, route: MarketQuoteRoute | None = None, **_kw: Any) -> MarketQuoteSession:
+            return _QSession()
+
+    class _PushAdapter:
+        broker_id = "futu"
+
+        def start(self, *, cancel_event=None, on_wait=None) -> None:
+            return None
+
+        def check_health(self) -> None:
+            return None
+
+        def close(self) -> None:
+            close_counts["listener"] += 1
+
+    class _FakeHistoryClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            close_counts["history_client"] += 1
+
+    def _record_status(_path: Any, state: Mapping[str, Any], **kw: Any) -> None:
+        status_writes.append({"status": kw.get("status"), "stage": kw.get("stage"), "restart_count": kw.get("restart_count"), "state": dict(state)})
+
+    stop = threading.Event()
+    timed_out = threading.Event()
+    watchdog = threading.Timer(3.0, lambda: (timed_out.set(), stop.set()))
+    watchdog.daemon = True
+
+    monkeypatch.setattr(auto_intake, "open_broker_settlement_ports", lambda *_a, **_kw: (_HistPort(), _PortPort()))
+    monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _PushAdapter())
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", _record_status)
+    monkeypatch.setattr(auto_intake, "append_lifecycle_attempt_checkpoint_seal", lambda *_a, **_kw: None)
+
+    if path_kind == "due":
+        def _due_raise(*_a: Any, **kw: Any) -> dict[str, Any]:
+            opener = kw.get("quote_session_opener")
+            assert callable(opener)
+            opener()
+            raise injected
+
+        monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", _due_raise)
+    else:
+        monkeypatch.setattr(
+            auto_intake,
+            "list_retryable_trade_payloads",
+            lambda *_a, **_kw: [{"inbox_id": "inb-1", "source": "inbox_retry", "payload": {"deal_id": "d-1", "code": "US.NVDA260821P100000"}}],
+        )
+        monkeypatch.setattr(auto_intake, "_process_payload", lambda *_a, **_kw: {"status": "applied", "diagnostics": {}})
+
+        def _timing_raise(*_a: Any, **kw: Any) -> None:
+            opener = kw.get("quote_session_opener")
+            assert callable(opener)
+            opener()
+            raise injected
+
+        monkeypatch.setattr(auto_intake, "ensure_lifecycle_timing_after_intake", _timing_raise)
+
+    cfg = {
+        "market_data": {"provider": "fixture"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "1001", "trd_env": "REAL", "host": "offline", "port": 11111}},
+        },
+    }
+    source = {
+        "id": "lx",
+        "account": "lx",
+        "host": "offline",
+        "port": 11111,
+        "account_mapping": {"1001": "lx"},
+        "futu_account_ids": ["1001"],
+        "state_path": tmp_path / "state.json",
+        "audit_path": tmp_path / "audit.jsonl",
+        "status_path": tmp_path / "status.json",
+        "inbox_path": tmp_path / "inbox.sqlite3",
+        "backfill_checkpoint_path": tmp_path / "backfill.json",
+        "reconnect_sec": 1,
+        "backfill": {"enabled": False},
+        "receipt": {"enabled": False},
+        "combo_reconciliation_mode": "off",
+        "settlement_observation": {"enabled": True, "poll_interval_sec": 0.01},
+    }
+    watchdog.start()
+    try:
+        with override_market_provider_for_test("fixture", quote_port=_QPort()):
+            with pytest.raises(type(injected)) as exc_info:
+                auto_intake._run_listener_source_loop(
+                    source=source,
+                    repo=repo,
+                    cfg=cfg,
+                    cfg_path=tmp_path / "config.json",
+                    runtime_root=tmp_path,
+                    runtime_root_source="test",
+                    intake_cfg={"mode": "apply", "enabled": True},
+                    apply_changes=True,
+                    receipt_callback=lambda _: {},
+                    process_lock=threading.RLock(),
+                    stop_event=stop,
+                )
+    finally:
+        watchdog.cancel()
+
+    assert not timed_out.is_set(), f"{path_kind} listener loop hung instead of propagating control signal"
+    assert exc_info.value is injected
+    assert close_counts == {
+        "listener": 1,
+        "history_client": 1,
+        "settlement_history": 1,
+        "settlement_portfolio": 1,
+        "settlement_quote_session": 1,
+    }, close_counts
+    assert not any(item["status"] == "reconnecting" for item in status_writes), status_writes
+    assert all((item["restart_count"] or 0) == 0 for item in status_writes), status_writes
+
+
+def test_issue1676_04b_first_close_failure_and_ordinary_disconnect_control(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #1676 04b controls: (1) if first settlement port close() raises RuntimeError during
+    control signal teardown, remaining resources still close once and original control exception
+    propagates verbatim; (2) ordinary disconnect continues to reconnect with restart_count=1.
+    """
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger_ctrl.sqlite3")
+    close_counts = {
+        "listener": 0,
+        "history_client": 0,
+        "settlement_history": 0,
+        "settlement_portfolio": 0,
+        "settlement_quote_session": 0,
+    }
+    injected = FetchControlTimeout("issue1676-close-isolation")
+
+    class _BoomHistPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_history"] += 1
+            raise RuntimeError("first settlement close boom")
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _PortPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_portfolio"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _QSession:
+        def close(self) -> None:
+            close_counts["settlement_quote_session"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _QPort:
+        provider_name = "fixture"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "fixture"
+
+        def resolve_route(self, config: Mapping[str, Any], **_kw: Any) -> MarketQuoteRoute:
+            return MarketQuoteRoute(provider="fixture", source="fixture", status="ok", route_key="r-04b")
+
+        def open_session(self, route: MarketQuoteRoute | None = None, **_kw: Any) -> MarketQuoteSession:
+            return _QSession()
+
+    class _PushAdapter:
+        broker_id = "futu"
+
+        def start(self, *, cancel_event=None, on_wait=None) -> None:
+            return None
+
+        def check_health(self) -> None:
+            return None
+
+        def close(self) -> None:
+            close_counts["listener"] += 1
+
+    class _FakeHistoryClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            close_counts["history_client"] += 1
+
+    def _due_raise(*_a: Any, **kw: Any) -> dict[str, Any]:
+        kw["quote_session_opener"]()
+        raise injected
+
+    stop = threading.Event()
+    watchdog = threading.Timer(3.0, stop.set)
+    watchdog.daemon = True
+
+    monkeypatch.setattr(auto_intake, "open_broker_settlement_ports", lambda *_a, **_kw: (_BoomHistPort(), _PortPort()))
+    monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _PushAdapter())
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", lambda *_a, **_kw: None)
+    monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", _due_raise)
+
+    cfg = {
+        "market_data": {"provider": "fixture"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "1001", "trd_env": "REAL", "host": "offline", "port": 11111}},
+        },
+    }
+    source = {
+        "id": "lx",
+        "account": "lx",
+        "host": "offline",
+        "port": 11111,
+        "account_mapping": {"1001": "lx"},
+        "futu_account_ids": ["1001"],
+        "state_path": tmp_path / "state.json",
+        "audit_path": tmp_path / "audit.jsonl",
+        "status_path": tmp_path / "status.json",
+        "inbox_path": tmp_path / "inbox.sqlite3",
+        "backfill_checkpoint_path": tmp_path / "backfill.json",
+        "reconnect_sec": 1,
+        "backfill": {"enabled": False},
+        "receipt": {"enabled": False},
+        "combo_reconciliation_mode": "off",
+        "settlement_observation": {"enabled": True, "poll_interval_sec": 0.01},
+    }
+    watchdog.start()
+    try:
+        with override_market_provider_for_test("fixture", quote_port=_QPort()):
+            with pytest.raises(FetchControlTimeout) as exc_info:
+                auto_intake._run_listener_source_loop(
+                    source=source,
+                    repo=repo,
+                    cfg=cfg,
+                    cfg_path=tmp_path / "config.json",
+                    runtime_root=tmp_path,
+                    runtime_root_source="test",
+                    intake_cfg={"mode": "apply", "enabled": True},
+                    apply_changes=True,
+                    receipt_callback=lambda _: {},
+                    process_lock=threading.RLock(),
+                    stop_event=stop,
+                )
+    finally:
+        watchdog.cancel()
+
+    assert exc_info.value is injected
+    assert close_counts == {
+        "listener": 1,
+        "history_client": 1,
+        "settlement_history": 1,
+        "settlement_portfolio": 1,
+        "settlement_quote_session": 1,
+    }, close_counts
+
+    # Control 2: ordinary disconnect still reconnects with restart_count=1
+    reconnect_statuses: list[dict[str, Any]] = []
+    start_calls = {"n": 0}
+    stop2 = threading.Event()
+
+    class _DisconnectPush(_PushAdapter):
+        def start(self, *, cancel_event=None, on_wait=None) -> None:
+            start_calls["n"] += 1
+            if start_calls["n"] == 1:
+                raise RuntimeError("transient socket disconnect")
+            stop2.set()
+
+    monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _DisconnectPush())
+    monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", lambda *_a, **_kw: {"provider_results": []})
+    monkeypatch.setattr(
+        auto_intake,
+        "_write_listener_status",
+        lambda _p, _s, **kw: reconnect_statuses.append({"status": kw.get("status"), "restart_count": kw.get("restart_count")}),
+    )
+    mono = {"val": 100.0}
+
+    def _advancing_monotonic() -> float:
+        mono["val"] += 2.0
+        return mono["val"]
+
+    monkeypatch.setattr(auto_intake.time, "monotonic", _advancing_monotonic)
+    source2 = {**source, "reconnect_sec": 1}
+    watchdog2 = threading.Timer(3.0, stop2.set)
+    watchdog2.daemon = True
+    watchdog2.start()
+    try:
+        with override_market_provider_for_test("fixture", quote_port=_QPort()):
+            rc = auto_intake._run_listener_source_loop(
+                source=source2,
+                repo=repo,
+                cfg=cfg,
+                cfg_path=tmp_path / "config.json",
+                runtime_root=tmp_path,
+                runtime_root_source="test",
+                intake_cfg={"mode": "apply", "enabled": True},
+                apply_changes=False,
+                receipt_callback=lambda _: {},
+                process_lock=threading.RLock(),
+                stop_event=stop2,
+            )
+    finally:
+        watchdog2.cancel()
+    assert rc == 0
+    assert any(item["status"] == "reconnecting" and item["restart_count"] == 1 for item in reconnect_statuses), reconnect_statuses
+
+
+def test_issue1676_10b1_strict_merge_seal_readback_and_legacy_address(tmp_path: Path) -> None:
+    """Issue #1676 10b-1: real merge -> bind -> validate -> seal -> readback preserves consistent
+    child route_key, rejects missing/mismatched key in both top-level and _validate_child_request_bindings
+    and _validate_physical_binding (policy + payload), and retains legacy pure-address contract.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.application import opend_symbol_outputs as oso
+    from src.application import required_data_fetching as rdf
+    from src.application import required_data_snapshot as rds
+    from src.application.required_data_plan_identity import (
+        build_required_data_expected_fetch_contract,
+        build_required_data_fetch_binding,
+        required_data_plan_id,
+    )
+    from src.application.source_receipts import SourceReceiptError
+    from tests.test_required_data_prefetch_inprocess import _strict_success_rows_for_fetch
+
+    now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+    now_iso = now_dt.isoformat()
+    trading_date = now_iso[:10]
+    exp_iso = (now_dt + timedelta(days=30)).date().isoformat()
+
+    def _side_plan(option_type: str, strike: float) -> dict[str, Any]:
+        return {
+            "option_type": option_type,
+            "min_dte": 20,
+            "max_dte": 40,
+            "explicit_expirations": [exp_iso],
+            "strike_window": {
+                "min_strike": strike,
+                "max_strike": strike,
+                "source": "position_exact",
+                "buffer_applied": False,
+                "buffer_pct": 0.0,
+                "base_min_strike": strike,
+                "base_max_strike": strike,
+            },
+            "planning_reason": "issue1676 exact contract",
+            "source_fields": ["position.strike"],
+            "spot_reference": None,
+            "min_strike": strike,
+            "max_strike": strike,
+            "expiration_count": 1,
+            "required_exact_strikes_by_expiration": {exp_iso: [strike]},
+        }
+
+    def _planned_req(
+        option_type: str,
+        strike: float,
+        *,
+        route_key: str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+    ) -> dict[str, Any]:
+        sp = _side_plan(option_type, strike)
+        req: dict[str, Any] = {
+            "symbol": "NVDA",
+            "limit_expirations": 0,
+            "option_types": [option_type],
+            "explicit_expirations": [exp_iso],
+            "min_dte": 20,
+            "max_dte": 40,
+            "side_strike_windows": {option_type: {"min_strike": strike, "max_strike": strike}},
+            "include_realized_volatility": False,
+            "side_plans": [sp],
+            "planning_reason": "issue1676 exact request",
+            "trading_date": trading_date,
+        }
+        if route_key is not None:
+            req["route_key"] = route_key
+        if host is not None:
+            req["host"] = host
+        if port is not None:
+            req["port"] = port
+        return req
+
+    def _child_payload(*, option_type: str, strike: float, meta_override: Mapping[str, Any]) -> dict[str, Any]:
+        payload = _strict_success_rows_for_fetch(
+            "NVDA",
+            {
+                "symbol": "NVDA",
+                "option_types": option_type,
+                "explicit_expirations": [exp_iso],
+                "side_strike_windows": {option_type: {"min_strike": strike, "max_strike": strike}},
+                "trading_date": trading_date,
+                "include_realized_volatility": False,
+            },
+            meta={
+                "source": "strict_venue",
+                "trading_date": trading_date,
+                "source_observed_at": now_iso,
+                "completed_at_utc": now_iso,
+                "generated_at_utc": now_iso,
+                "fetched_at_utc": now_iso,
+                **dict(meta_override),
+            },
+        )
+        payload["meta"].pop("host", None)
+        payload["meta"].pop("port", None)
+        for k in ("host", "port"):
+            if k in meta_override:
+                payload["meta"][k] = meta_override[k]
+        return payload
+
+    def _expected_contract(
+        *,
+        source: str,
+        route_key: str | None = None,
+        host: str | None = None,
+        port: int | None = None,
+        merged_requests: list[dict[str, Any]] | None = None,
+    ) -> dict[str, Any]:
+        reqs = (
+            merged_requests
+            if merged_requests is not None
+            else [_planned_req("put", 95.0, route_key=route_key, host=host, port=port)]
+        )
+        side_plans = [sp for req in reqs for sp in req["side_plans"]]
+        req_id: dict[str, Any] = {
+            "symbol": "NVDA",
+            "underlier": "US.NVDA",
+            "source": source,
+            "trading_date": trading_date,
+        }
+        if route_key is not None:
+            req_id["route_key"] = route_key
+        if host is not None:
+            req_id["host"] = host
+        if port is not None:
+            req_id["port"] = port
+        fetch_plan: dict[str, Any] = {
+            "symbol": "NVDA",
+            "spot_reference": None,
+            "side_plans": side_plans,
+            "merged_requests": reqs,
+            "expiration_discovery_complete": True,
+            "expiration_discovery_error": None,
+            "expiration_discovery": {
+                "outcome": "success_rows",
+                "reason_code": None,
+                "expirations": [exp_iso],
+                "observed_at_utc": now_iso,
+                "completed_at_utc": now_iso,
+                "request_identity": req_id,
+                "error": None,
+            },
+            "projection_outcome": "success_rows",
+            "projected_expirations": [exp_iso],
+            "require_realized_volatility": False,
+        }
+        return build_required_data_expected_fetch_contract(
+            symbol="NVDA",
+            fetch_plan=fetch_plan,
+            source=source,
+            host=host,
+            port=port,
+            route_key=route_key,
+        )
+
+    # 1. Direct validator checks: expected route_key MUST reject foreign host/port without route_key
+    strict_binding = build_required_data_fetch_binding(source="strict_venue", route_key="venue-a")
+    strict_contract = _expected_contract(source="strict_venue", route_key="venue-a")
+    foreign_no_key = {"source": "strict_venue", "host": "foreign", "port": 9988}
+    wrong_key = {"source": "strict_venue", "route_key": "venue-b"}
+    matched_key = {"source": "strict_venue", "route_key": "venue-a"}
+
+    with pytest.raises(SourceReceiptError, match="route_key"):
+        oso._validate_raw_binding(meta=foreign_no_key, expected_fetch_contract=strict_contract, strict=True)
+    with pytest.raises(SourceReceiptError, match="route_key"):
+        oso._validate_raw_binding(meta=wrong_key, expected_fetch_contract=strict_contract, strict=True)
+    oso._validate_raw_binding(meta=matched_key, expected_fetch_contract=strict_contract, strict=True)
+
+    for subject in ("payload", "operational fetch policy"):
+        with pytest.raises(SourceReceiptError):
+            rds._validate_physical_binding(observed=foreign_no_key, expected=strict_binding, subject=subject)
+        with pytest.raises(SourceReceiptError):
+            rds._validate_physical_binding(observed=wrong_key, expected=strict_binding, subject=subject)
+        rds._validate_physical_binding(observed=matched_key, expected=strict_binding, subject=subject)
+
+    # Mixed binding (both route_key AND host/port): missing route_key must still be rejected
+    mixed_contract = _expected_contract(source="strict_venue", route_key="venue-a", host="127.0.0.1", port=11111)
+    with pytest.raises(SourceReceiptError, match="route_key"):
+        oso._validate_raw_binding(
+            meta={"source": "strict_venue", "host": "127.0.0.1", "port": 11111},
+            expected_fetch_contract=mixed_contract,
+            strict=True,
+        )
+    oso._validate_raw_binding(
+        meta={"source": "strict_venue", "route_key": "venue-a", "host": "127.0.0.1", "port": 11111},
+        expected_fetch_contract=mixed_contract,
+        strict=True,
+    )
+
+    # Legacy pure-address contract (no route_key) remains accepted on match, rejected on mismatch
+    legacy_binding = build_required_data_fetch_binding(source="opend", host="127.0.0.1", port=11111)
+    legacy_contract = _expected_contract(source="opend", host="127.0.0.1", port=11111)
+    oso._validate_raw_binding(meta=legacy_binding, expected_fetch_contract=legacy_contract, strict=True)
+    rds._validate_physical_binding(observed=legacy_binding, expected=legacy_binding, subject="payload")
+    with pytest.raises(SourceReceiptError):
+        oso._validate_raw_binding(
+            meta={"source": "opend", "host": "127.0.0.1", "port": 9988},
+            expected_fetch_contract=legacy_contract,
+            strict=True,
+        )
+    with pytest.raises(SourceReceiptError):
+        rds._validate_physical_binding(
+            observed={"source": "opend", "host": "127.0.0.1", "port": 9988},
+            expected=legacy_binding,
+            subject="payload",
+        )
+
+    # 2. Real merge -> bind -> validate -> publish -> seal -> readback with two addressless child payloads
+    planned_reqs = [
+        _planned_req("put", 95.0, route_key="venue-a"),
+        _planned_req("call", 105.0, route_key="venue-a"),
+    ]
+    c0 = rdf.bind_required_data_child_request_evidence(
+        payload=_child_payload(option_type="put", strike=95.0, meta_override={"route_key": "venue-a"}),
+        planned_request=planned_reqs[0],
+        request_index=0,
+    )
+    c1 = rdf.bind_required_data_child_request_evidence(
+        payload=_child_payload(option_type="call", strike=105.0, meta_override={"route_key": "venue-a"}),
+        planned_request=planned_reqs[1],
+        request_index=1,
+    )
+    merged_ok = rdf.merge_required_data_payloads(symbol="NVDA", payloads=[c0, c1])
+    rdf.bind_merged_payload_evidence(merged_payload=merged_ok, payloads=[c0, c1])
+    assert merged_ok["meta"].get("route_key") == "venue-a", merged_ok["meta"]
+
+    merged_contract = _expected_contract(
+        source="strict_venue",
+        route_key="venue-a",
+        merged_requests=planned_reqs,
+    )
+    oso.validate_required_data_payload_candidate(
+        payload=merged_ok,
+        expected_fetch_contract=merged_contract,
+        require_fresh=True,
+    )
+    rds._validate_physical_binding(observed=merged_ok["meta"], expected=strict_binding, subject="payload")
+
+    # Real publish -> seal -> readback end-to-end
+    run_id = "run-1676-10b1"
+    run_dir = tmp_path / "output_runs" / run_id
+    rd_root = run_dir / "required_data"
+    (rd_root / "raw").mkdir(parents=True)
+    (rd_root / "parsed").mkdir(parents=True)
+    (run_dir / "state").mkdir(parents=True)
+    raw_path, csv_path = oso.save_outputs(tmp_path, "NVDA", merged_ok, output_root=rd_root)
+    oso.publish_required_data_quote_snapshot(
+        runtime_root=tmp_path,
+        producer_root=rd_root,
+        producer_run_id=run_id,
+        symbol="NVDA",
+        raw_path=raw_path,
+        csv_path=csv_path,
+        fetch_plan=merged_contract["fetch_plan"],
+        fetch_policy={"source": "strict_venue", "route_key": "venue-a"},
+        expected_fetch_contract=merged_contract,
+        source_observed_at=now_iso,
+        completed_at=now_iso,
+    )
+    plan_items = [
+        {
+            "symbol": "NVDA",
+            "source": "strict_venue",
+            "fetch_binding": dict(merged_contract["fetch_binding"]),
+            "fetch_plan": merged_contract["fetch_plan"],
+            "expected_fetch_contract": merged_contract,
+            "projection_outcome": "success_rows",
+            "discovery_status": "complete",
+        }
+    ]
+    prefetch_summary = {
+        "schema_version": "1.0",
+        "errors": 0,
+        "global_required_data_plan": {
+            "plan_id": required_data_plan_id(plan_items),
+            "symbols": plan_items,
+            "symbols_count": 1,
+            "discovery_complete": True,
+        },
+        "symbols": [],
+        "results": [],
+    }
+    manifest_path = run_dir / "state" / "required_data_snapshot_manifest.json"
+    manifest = rds.seal_required_data_snapshot(
+        manifest_path=manifest_path,
+        required_data_root=rd_root,
+        run_id=run_id,
+        prefetch_summary=prefetch_summary,
+        sealed_at=now_dt,
+    )
+    assert manifest["status"] == "complete", manifest
+    resolved = rds.resolve_frozen_required_data(
+        symbol="NVDA",
+        required_data_root=rd_root,
+        manifest_path=manifest_path,
+        expected_run_id=run_id,
+    )
+    assert resolved["expected_fetch_contract"]["symbol"] == "NVDA", resolved
+    assert resolved["expected_fetch_contract"]["fetch_binding"]["route_key"] == "venue-a", resolved
+
+    # 3. Real merge with one child missing route_key (even with foreign host/port) or mismatched -> fail closed
+    c1_missing = rdf.bind_required_data_child_request_evidence(
+        payload=_child_payload(option_type="call", strike=105.0, meta_override={"host": "foreign", "port": 9988}),
+        planned_request=planned_reqs[1],
+        request_index=1,
+    )
+    merged_missing = rdf.merge_required_data_payloads(symbol="NVDA", payloads=[c0, c1_missing])
+    rdf.bind_merged_payload_evidence(merged_payload=merged_missing, payloads=[c0, c1_missing])
+    assert not merged_missing["meta"].get("route_key"), merged_missing["meta"]
+    with pytest.raises(SourceReceiptError, match="route_key"):
+        oso.validate_required_data_payload_candidate(
+            payload=merged_missing,
+            expected_fetch_contract=merged_contract,
+            require_fresh=True,
+        )
+
+    c1_wrong = rdf.bind_required_data_child_request_evidence(
+        payload=_child_payload(option_type="call", strike=105.0, meta_override={"route_key": "venue-b"}),
+        planned_request=planned_reqs[1],
+        request_index=1,
+    )
+    merged_wrong = rdf.merge_required_data_payloads(symbol="NVDA", payloads=[c0, c1_wrong])
+    rdf.bind_merged_payload_evidence(merged_payload=merged_wrong, payloads=[c0, c1_wrong])
+    assert not merged_wrong["meta"].get("route_key"), merged_wrong["meta"]
+    with pytest.raises(SourceReceiptError, match="route_key"):
+        oso.validate_required_data_payload_candidate(
+            payload=merged_wrong,
+            expected_fetch_contract=merged_contract,
+            require_fresh=True,
+        )
+
+    # 4. Separate child-level rejection (_validate_child_request_bindings) not masked by top-level
+    crafted_bad_child = copy.deepcopy(merged_ok)
+    crafted_bad_child["meta"]["requests"][1].pop("route_key", None)
+    crafted_bad_child["meta"]["requests"][1]["host"] = "foreign"
+    crafted_bad_child["meta"]["requests"][1]["port"] = 9988
+    with pytest.raises(SourceReceiptError, match="required-data child request binding mismatch"):
+        oso._validate_child_request_bindings(
+            meta=crafted_bad_child["meta"],
+            contract=merged_contract,
+            canonical_realized_volatility=None,
+        )
+
+    crafted_wrong_child = copy.deepcopy(merged_ok)
+    crafted_wrong_child["meta"]["requests"][1]["route_key"] = "venue-b"
+    with pytest.raises(SourceReceiptError, match="required-data child request binding mismatch"):
+        oso._validate_child_request_bindings(
+            meta=crafted_wrong_child["meta"],
+            contract=merged_contract,
+            canonical_realized_volatility=None,
+        )
+
+
+def test_issue1676_10b2_roll_refresh_rights_timing_isolation_and_final_consumer(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Issue #1676 10b-2:
+    1. Same-route two symbols with increasing snapshot timestamps (t1 < t3) share one post-t3
+       rights query and pass final consumer without quote_rights_time_unproven;
+    2. Cross-route AB & BA reverse orders at refresh_roll_quote_evidence query both routes and
+       isolate per-symbol rights;
+    3. Within 120-300s window (180s sealed snapshot/spot, 179s state, 178s dual LV1):
+       - zero-row wrong route / missing route_key,
+       - zero-row unmatched frozen contract + route rights failure,
+       - overlaid single-route rights failure,
+       all preserve sealed quote values/timestamps (for zero-row) and propagate invalidation into
+       final consumer current_position_advice_evidence (current_actionable=False +
+       realtime_quote_rights_unproven), while adjacent healthy route B and un-triggered fresh
+       (<120s) symbol remain unaffected.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.application import close_advice_runner as runner
+    from src.application import roll_quote_refresh as rqr
+    from src.application.position_advice_evidence import current_position_advice_evidence
+    from src.ports.option_chain import SymbolOptionChainRequest
+
+    # Use a regular US market continuous time (2026-07-24 15:05:00 UTC = 11:05 AM EDT)
+    now = datetime(2026, 7, 24, 15, 5, 0, tzinfo=timezone.utc)
+    t_old_snap = now - timedelta(seconds=180)
+    t_old_state = now - timedelta(seconds=179)
+    t_old_rights = now - timedelta(seconds=178)
+    t_fresh_snap = now - timedelta(seconds=30)
+    t_fresh_state = now - timedelta(seconds=29)
+    t_fresh_rights = now - timedelta(seconds=28)
+
+    def _sealed_quote(symbol: str, strike: float, snap_dt: datetime, *, bid: float = 1.50, ask: float = 1.60) -> dict[str, Any]:
+        return {
+            "symbol": symbol,
+            "option_type": "put",
+            "expiration": "2026-08-21",
+            "strike": strike,
+            "bid": bid,
+            "ask": ask,
+            "spot": 100.0,
+            "market_state": "MORNING",
+            "underlier_observation_status": "ready",
+            "underlier_sec_status": "NORMAL",
+            "underlier_suspension": "false",
+            "option_sec_status": "NORMAL",
+            "option_suspension": "false",
+            "snapshot_requested_at_utc": (snap_dt - timedelta(seconds=1)).isoformat(),
+            "spot_observed_at_utc": snap_dt.isoformat(),
+            "snapshot_received_at_utc": snap_dt.isoformat(),
+        }
+
+    def _frozen_req(symbol: str, route_key: str, *, state_dt: datetime, rights_dt: datetime) -> dict[str, Any]:
+        return {
+            "roll_scope": {"max_new_expiration": "2026-09-18", "max_dte": 60},
+            "fetch_binding": {"source": "strict_roll", "route_key": route_key},
+            "market_state_after_snapshot": "MORNING",
+            "market_state_received_at_utc": state_dt.isoformat(),
+            "quote_rights_status": "ok",
+            "quote_rights_market": "US",
+            "quote_rights_underlier": "LV1",
+            "quote_rights_option": "LV1",
+            "quote_rights_received_at_utc": rights_dt.isoformat(),
+        }
+
+    def _pos(symbol: str, lot_id: str, strike: float = 100.0) -> dict[str, Any]:
+        return {
+            "lot_id": lot_id,
+            "account": "lx",
+            "broker": "富途",
+            "symbol": symbol,
+            "option_type": "put",
+            "side": "short",
+            "strike": strike,
+            "expiration_ymd": "2026-08-21",
+            "contracts_open": 1,
+            "multiplier": 100,
+            "currency": "USD",
+            "avg_open_price": 3.0,
+            "status": "open",
+        }
+
+    rights_queries: list[str] = []
+    mode_box: dict[str, Any] = {
+        "rights_by_route": {"venue-a": "LV1", "venue-b": "NO"},
+        "fail_rights_routes": set(),
+        "override_meta_by_symbol": {},
+        "override_strike_by_symbol": {},
+        "clock_by_symbol": {},
+    }
+
+    class _Sess:
+        def __init__(self, rkey: str) -> None:
+            self.route_key = rkey
+
+        def close(self) -> None:
+            return None
+
+    class _QuotePort:
+        provider_name = "strict_roll"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "strict_roll"
+
+        def resolve_route(self, config: Mapping[str, Any], **_kw: Any) -> MarketQuoteRoute:
+            return MarketQuoteRoute(provider="strict_roll", source="strict_roll", status="ok", route_key="venue-a")
+
+        def open_session(self, route: MarketQuoteRoute | None = None, **_kw: Any) -> MarketQuoteSession:
+            assert route is not None and route.route_key
+            return _Sess(route.route_key)
+
+        def get_market_state(self, session: Any, codes: Sequence[str], **_kw: Any) -> Sequence[Mapping[str, Any]]:
+            return [{"code": c, "market_state": "MORNING"} for c in codes]
+
+        def get_quote_rights(self, session: Any, *, market: str, **_kw: Any) -> Mapping[str, Any]:
+            rkey = session.route_key
+            rights_queries.append(rkey)
+            if rkey in mode_box["fail_rights_routes"]:
+                raise RuntimeError(f"rights unavailable for {rkey}")
+            right = mode_box["rights_by_route"][rkey]
+            return {"status": "ok", "market": market, "underlier_right": right, "option_right": right}
+
+    class _ChainPort:
+        provider_name = "strict_roll"
+
+        def fetch_symbol_chain(self, request: SymbolOptionChainRequest, **_kw: Any) -> Mapping[str, Any]:
+            assert request.route is not None and request.route.route_key
+            sym = request.symbol
+            snap_dt = mode_box["clock_by_symbol"].get(sym, now - timedelta(seconds=5))
+            strike = mode_box["override_strike_by_symbol"].get(sym, 100.0)
+            meta = dict(mode_box["override_meta_by_symbol"].get(sym, {"status": "ok", "source": "strict_roll", "route_key": request.route.route_key}))
+            return {
+                "symbol": sym,
+                "rows": [_sealed_quote(sym, strike, snap_dt, bid=2.50, ask=2.60)],
+                "meta": meta,
+            }
+
+    cfg = {"market_data": {"provider": "strict_roll"}, "symbols": []}
+
+    with override_market_provider_for_test("strict_roll", quote_port=_QuotePort(), option_chain_port=_ChainPort()):
+        # --- Scenario 1: Same-route two symbols with increasing timestamps (t1 < t3) ---
+        t1 = now - timedelta(seconds=20)
+        t3 = now - timedelta(seconds=5)
+        mode_box["clock_by_symbol"] = {"NVDA": t1, "AAPL": t3}
+        mode_box["rights_by_route"] = {"venue-a": "LV1"}
+        rights_queries.clear()
+        same_clock = {"val": t1}
+
+        class _StepDatetime(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return same_clock["val"] if tz is None else same_clock["val"].astimezone(tz)
+
+        orig_fetch = _ChainPort.fetch_symbol_chain
+
+        def _advancing_fetch(self: Any, request: SymbolOptionChainRequest, **kw: Any) -> Mapping[str, Any]:
+            if request.symbol == "AAPL":
+                same_clock["val"] = t3
+            return orig_fetch(self, request, **kw)
+
+        monkeypatch.setattr(_ChainPort, "fetch_symbol_chain", _advancing_fetch)
+        monkeypatch.setattr(rqr, "datetime", _StepDatetime)
+        same_clock["val"] = t1
+        ref_same = rqr.refresh_roll_quote_evidence(
+            targets=[
+                {"symbol": "NVDA", "expirations": ["2026-08-21"], "route_key": "venue-a", "source": "strict_roll"},
+                {"symbol": "AAPL", "expirations": ["2026-08-21"], "route_key": "venue-a", "source": "strict_roll"},
+            ],
+            config=cfg,
+            base_dir=tmp_path,
+        )
+        assert rights_queries == ["venue-a"], rights_queries
+        assert "quote_rights_by_symbol" in ref_same
+        for sym in ("NVDA", "AAPL"):
+            q_row = ref_same["rows"][sym][0]
+            req = {**ref_same["market_state"][sym], **ref_same["quote_rights_by_symbol"][sym]}
+            ev, flags = current_position_advice_evidence(
+                position=_pos(sym, f"lot-{sym}"), quote=q_row, requirement=req, market="US", now_utc=now,
+            )
+            assert ev["current_actionable"] is True and flags == [], (sym, ev, flags)
+
+        monkeypatch.setattr(_ChainPort, "fetch_symbol_chain", orig_fetch)
+        same_clock["val"] = now
+
+        # --- Scenario 2: Cross-route AB and BA reverse order directly at refresh_roll_quote_evidence ---
+        mode_box["clock_by_symbol"] = {"NVDA": now - timedelta(seconds=5), "AAPL": now - timedelta(seconds=5)}
+        mode_box["rights_by_route"] = {"venue-a": "LV1", "venue-b": "NO"}
+        t_nvda = {"symbol": "NVDA", "expirations": ["2026-08-21"], "route_key": "venue-a", "source": "strict_roll"}
+        t_aapl = {"symbol": "AAPL", "expirations": ["2026-08-21"], "route_key": "venue-b", "source": "strict_roll"}
+        for order_name, targets in (("AB", [t_nvda, t_aapl]), ("BA", [t_aapl, t_nvda])):
+            rights_queries.clear()
+            ref_ab = rqr.refresh_roll_quote_evidence(targets=targets, config=cfg, base_dir=tmp_path)
+            assert set(rights_queries) == {"venue-a", "venue-b"} and len(rights_queries) == 2, (order_name, rights_queries)
+            assert ref_ab["quote_rights_by_symbol"]["NVDA"]["quote_rights_option"] == "LV1", (order_name, ref_ab)
+            assert ref_ab["quote_rights_by_symbol"]["AAPL"]["quote_rights_option"] == "NO", (order_name, ref_ab)
+            ev_n, fl_n = current_position_advice_evidence(
+                position=_pos("NVDA", "lot-n"),
+                quote=ref_ab["rows"]["NVDA"][0],
+                requirement={**ref_ab["market_state"]["NVDA"], **ref_ab["quote_rights_by_symbol"]["NVDA"]},
+                market="US",
+                now_utc=now,
+            )
+            ev_a, fl_a = current_position_advice_evidence(
+                position=_pos("AAPL", "lot-a"),
+                quote=ref_ab["rows"]["AAPL"][0],
+                requirement={**ref_ab["market_state"]["AAPL"], **ref_ab["quote_rights_by_symbol"]["AAPL"]},
+                market="US",
+                now_utc=now,
+            )
+            assert ev_n["current_actionable"] is True and fl_n == [], (order_name, ev_n, fl_n)
+            assert ev_a["current_actionable"] is False and "realtime_quote_rights_unproven" in fl_a, (order_name, ev_a, fl_a)
+
+        # --- Scenario 3: 180s sealed snapshot + 178s dual LV1 through _roll_quote_refresh -> final consumer ---
+        def _run_runner_case(
+            *,
+            override_meta: dict[str, Any] | None = None,
+            override_strike: dict[str, float] | None = None,
+            fail_rights: set[str] | None = None,
+        ) -> tuple[dict[str, Any], dict[str, Any], dict[tuple[str, str, str, str], dict[str, Any]], dict[str, dict[str, Any]], dict[str, tuple[str, str, str, str]]]:
+            mode_box["rights_by_route"] = {"venue-a": "LV1", "venue-b": "LV1"}
+            mode_box["fail_rights_routes"] = set(fail_rights or ())
+            mode_box["override_meta_by_symbol"] = dict(override_meta or {})
+            mode_box["override_strike_by_symbol"] = dict(override_strike or {})
+            mode_box["clock_by_symbol"] = {"NVDA": now - timedelta(seconds=5), "AAPL": now - timedelta(seconds=5)}
+
+            pos_nvda = _pos("NVDA", "lot-nvda", 100.0)
+            pos_aapl = _pos("AAPL", "lot-aapl", 100.0)
+            pos_msft = _pos("MSFT", "lot-msft", 100.0)
+            k_nvda = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+            k_aapl = runner._quote_key("AAPL", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+            k_msft = runner._quote_key("MSFT", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+            quotes_map = {
+                k_nvda: _sealed_quote("NVDA", 100.0, t_old_snap, bid=1.50, ask=1.60),
+                k_aapl: _sealed_quote("AAPL", 100.0, t_old_snap, bid=1.50, ask=1.60),
+                k_msft: _sealed_quote("MSFT", 100.0, t_fresh_snap, bid=1.50, ask=1.60),
+            }
+            reqs = {
+                runner.advice_position_key(pos_nvda): _frozen_req("NVDA", "venue-a", state_dt=t_old_state, rights_dt=t_old_rights),
+                runner.advice_position_key(pos_aapl): _frozen_req("AAPL", "venue-b", state_dt=t_old_state, rights_dt=t_old_rights),
+                runner.advice_position_key(pos_msft): _frozen_req("MSFT", "venue-a", state_dt=t_fresh_state, rights_dt=t_fresh_rights),
+            }
+            prov = {
+                "NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}},
+                "AAPL": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-b"}}},
+                "MSFT": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}},
+            }
+            ev_map, rec_map = runner._roll_quote_refresh(
+                refresh_fn=rqr.refresh_roll_quote_evidence,
+                quotes=quotes_map,
+                quote_keys_by_symbol={"NVDA": [k_nvda], "AAPL": [k_aapl], "MSFT": [k_msft]},
+                positions=[pos_nvda, pos_aapl, pos_msft],
+                requirements=reqs,
+                provenance=prov,
+                market_dates={"US": now.date()},
+                config=cfg,
+                base_dir=tmp_path,
+                now=now,
+            )
+            return ev_map, rec_map, quotes_map, reqs, {"NVDA": k_nvda, "AAPL": k_aapl, "MSFT": k_msft}
+
+        # 3a. Zero-row wrong route AND missing route_key
+        for bad_name, bad_meta in (
+            ("wrong_route", {"status": "ok", "source": "strict_roll", "route_key": "venue-b"}),
+            ("missing_key", {"status": "ok", "source": "strict_roll"}),
+        ):
+            ev_m, rec_m, q_m, reqs_m, ks = _run_runner_case(override_meta={"NVDA": bad_meta})
+            # Original 180s sealed quote preserved intact
+            assert q_m[ks["NVDA"]]["bid"] == 1.50
+            assert q_m[ks["NVDA"]]["snapshot_received_at_utc"] == t_old_snap.isoformat()
+            assert ev_m["NVDA"]["contracts_refreshed"] == 0
+            assert ev_m["NVDA"]["status"] == "unavailable"
+            assert "quote_refresh_route_mismatch" in ev_m["NVDA"]["reason_codes"], (bad_name, ev_m["NVDA"])
+            # Final consumer MUST reject NVDA (must NOT inherit 178s frozen LV1)
+            nvda_req = {**reqs_m[runner.advice_position_key(_pos("NVDA", "lot-nvda"))], **(rec_m.get("NVDA") or {})}
+            ev_nvda, fl_nvda = current_position_advice_evidence(
+                position=_pos("NVDA", "lot-nvda"), quote=q_m[ks["NVDA"]], requirement=nvda_req, market="US", now_utc=now,
+            )
+            assert ev_nvda["current_actionable"] is False, (bad_name, ev_nvda, fl_nvda, rec_m)
+            assert "realtime_quote_rights_unproven" in fl_nvda, (bad_name, fl_nvda)
+            # Adjacent healthy route B (AAPL) unaffected & free of A's mismatch reason
+            assert ev_m["AAPL"]["status"] == "refreshed"
+            assert "quote_refresh_route_mismatch" not in ev_m["AAPL"]["reason_codes"], ev_m["AAPL"]
+            aapl_req = {**reqs_m[runner.advice_position_key(_pos("AAPL", "lot-aapl"))], **(rec_m.get("AAPL") or {})}
+            ev_aapl, fl_aapl = current_position_advice_evidence(
+                position=_pos("AAPL", "lot-aapl"), quote=q_m[ks["AAPL"]], requirement=aapl_req, market="US", now_utc=now,
+            )
+            assert ev_aapl["current_actionable"] is True and fl_aapl == [], (bad_name, ev_aapl, fl_aapl)
+            # Fresh un-triggered symbol (MSFT, 30s < 120s) unaffected
+            assert ev_m["MSFT"]["status"] == "not_needed"
+            msft_req = {**reqs_m[runner.advice_position_key(_pos("MSFT", "lot-msft"))], **(rec_m.get("MSFT") or {})}
+            ev_msft, fl_msft = current_position_advice_evidence(
+                position=_pos("MSFT", "lot-msft"), quote=q_m[ks["MSFT"]], requirement=msft_req, market="US", now_utc=now,
+            )
+            assert ev_msft["current_actionable"] is True and fl_msft == [], (bad_name, ev_msft, fl_msft)
+
+        # 3b. Zero-row unmatched frozen contract + route A rights failure
+        ev_u, rec_u, q_u, reqs_u, ks_u = _run_runner_case(
+            override_strike={"NVDA": 95.0},
+            fail_rights={"venue-a"},
+        )
+        assert q_u[ks_u["NVDA"]]["bid"] == 1.50
+        assert q_u[ks_u["NVDA"]]["snapshot_received_at_utc"] == t_old_snap.isoformat()
+        assert ev_u["NVDA"]["contracts_refreshed"] == 0
+        nvda_req_u = {**reqs_u[runner.advice_position_key(_pos("NVDA", "lot-nvda"))], **(rec_u.get("NVDA") or {})}
+        ev_nu, fl_nu = current_position_advice_evidence(
+            position=_pos("NVDA", "lot-nvda"), quote=q_u[ks_u["NVDA"]], requirement=nvda_req_u, market="US", now_utc=now,
+        )
+        assert ev_nu["current_actionable"] is False and "realtime_quote_rights_unproven" in fl_nu, (ev_nu, fl_nu, rec_u)
+        assert "quote_refresh_rights_unavailable" not in ev_u["AAPL"]["reason_codes"], ev_u["AAPL"]
+        aapl_req_u = {**reqs_u[runner.advice_position_key(_pos("AAPL", "lot-aapl"))], **(rec_u.get("AAPL") or {})}
+        ev_au, fl_au = current_position_advice_evidence(
+            position=_pos("AAPL", "lot-aapl"), quote=q_u[ks_u["AAPL"]], requirement=aapl_req_u, market="US", now_utc=now,
+        )
+        assert ev_au["current_actionable"] is True and fl_au == [], (ev_au, fl_au)
+
+        # 3c. Overlaid (overlaid > 0) single-route rights failure: must NOT borrow B's LV1 or keep 178s LV1
+        ev_f, rec_f, q_f, reqs_f, ks_f = _run_runner_case(fail_rights={"venue-a"})
+        assert ev_f["NVDA"]["contracts_refreshed"] == 1
+        assert q_f[ks_f["NVDA"]]["bid"] == 2.50
+        nvda_req_f = {**reqs_f[runner.advice_position_key(_pos("NVDA", "lot-nvda"))], **(rec_f.get("NVDA") or {})}
+        ev_nf, fl_nf = current_position_advice_evidence(
+            position=_pos("NVDA", "lot-nvda"), quote=q_f[ks_f["NVDA"]], requirement=nvda_req_f, market="US", now_utc=now,
+        )
+        assert ev_nf["current_actionable"] is False and "realtime_quote_rights_unproven" in fl_nf, (ev_nf, fl_nf, rec_f)
+        assert ev_f["AAPL"]["status"] == "refreshed"
+        assert "quote_refresh_rights_unavailable" not in ev_f["AAPL"]["reason_codes"], ev_f["AAPL"]
+        aapl_req_f = {**reqs_f[runner.advice_position_key(_pos("AAPL", "lot-aapl"))], **(rec_f.get("AAPL") or {})}
+        ev_af, fl_af = current_position_advice_evidence(
+            position=_pos("AAPL", "lot-aapl"), quote=q_f[ks_f["AAPL"]], requirement=aapl_req_f, market="US", now_utc=now,
+        )
+        assert ev_af["current_actionable"] is True and fl_af == [], (ev_af, fl_af)
+        assert ev_f["MSFT"]["status"] == "not_needed"
+        msft_req_f = {**reqs_f[runner.advice_position_key(_pos("MSFT", "lot-msft"))], **(rec_f.get("MSFT") or {})}
+        ev_mf, fl_mf = current_position_advice_evidence(
+            position=_pos("MSFT", "lot-msft"), quote=q_f[ks_f["MSFT"]], requirement=msft_req_f, market="US", now_utc=now,
+        )
+        assert ev_mf["current_actionable"] is True and fl_mf == [], (ev_mf, fl_mf)
+
+        # 3d. Ordinary failure (not route mismatch / missing key / rights failure) keeps prior zero-row policy
+        pos_ord = _pos("NVDA", "lot-nvda", 100.0)
+        k_ord = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+        ev_ord, rec_ord = runner._roll_quote_refresh(
+            refresh_fn=lambda **_kw: {"status": "unavailable", "rows": {}, "reason_codes": ["quote_refresh_failed"]},
+            quotes={k_ord: _sealed_quote("NVDA", 100.0, t_old_snap, bid=1.50, ask=1.60)},
+            quote_keys_by_symbol={"NVDA": [k_ord]},
+            positions=[pos_ord],
+            requirements={runner.advice_position_key(pos_ord): _frozen_req("NVDA", "venue-a", state_dt=t_old_state, rights_dt=t_old_rights)},
+            provenance={"NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}}},
+            market_dates={"US": now.date()},
+            config=cfg,
+            base_dir=tmp_path,
+            now=now,
+        )
+        assert ev_ord["NVDA"]["status"] == "unavailable"
+        assert "quote_refresh_failed" in ev_ord["NVDA"]["reason_codes"]
+        assert "NVDA" not in rec_ord, rec_ord
+
+
+def test_wu3_classify_market_error_equivalence_and_out_of_repo_cwd_roots(tmp_path: Path) -> None:
+    """WU-3 Slice 2:
+    1. classify_market_error returns plain .value strings (RATE_LIMIT / UNKNOWN, not enum repr)
+       equivalent to classify_option_chain_error;
+    2. From an out-of-repo cwd with empty PYTHONPATH, all 6 migrated Futu modules resolve
+       REPO_ROOT to this worktree root (not src/) and _query_worker_subprocess_env() resolves
+       `-m src.adapters.futu.gateway --query-worker` cleanly offline.
+    """
+    import os
+    import subprocess
+    import sys
+    from src.adapters.futu.option_chain_fetching import classify_option_chain_error
+    from src.application.provider_admission import classify_market_error
+
+    for err in (RuntimeError("rate limit exceeded"), RuntimeError("boom")):
+        assert classify_market_error(err, provider="opend") == classify_option_chain_error(err)
+    assert classify_market_error(RuntimeError("rate limit exceeded"), provider="opend") == "RATE_LIMIT"
+    assert classify_market_error(RuntimeError("boom"), provider="opend") == "UNKNOWN"
+
+    repo_root = Path(__file__).resolve().parents[1]
+    out_cwd = tmp_path / "outside"
+    out_cwd.mkdir()
+    probe_script = (
+        "import os, sys; "
+        f"sys.path.insert(0, {str(repo_root)!r}); "
+        "from pathlib import Path; "
+        "from src.adapters.futu import gateway, market_snapshot_fetching, symbol_chain_fetching, symbol_fetching, symbol_fetching_cli; "
+        f"expected = Path({str(repo_root)!r}).resolve(); "
+        "assert Path(gateway._REPO_ROOT).resolve() == expected, gateway._REPO_ROOT; "
+        "assert market_snapshot_fetching.REPO_ROOT.resolve() == expected; "
+        "assert symbol_chain_fetching.REPO_ROOT.resolve() == expected; "
+        "assert symbol_fetching.REPO_ROOT.resolve() == expected; "
+        "assert symbol_fetching_cli.REPO_ROOT.resolve() == expected; "
+        "env = gateway._query_worker_subprocess_env(); "
+        "assert str(expected) in env.get('PYTHONPATH', '').split(os.pathsep), env.get('PYTHONPATH'); "
+        "print('OUT_OF_REPO_ROOTS_OK')"
+    )
+    clean_env = {k: v for k, v in os.environ.items() if k != "PYTHONPATH"}
+    proc = subprocess.run(
+        [sys.executable, "-B", "-c", probe_script],
+        cwd=str(out_cwd),
+        env=clean_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    assert "OUT_OF_REPO_ROOTS_OK" in proc.stdout
+
+    # Verify child -m src.adapters.futu.gateway --query-worker entrypoint resolves with _query_worker_subprocess_env
+    from src.adapters.futu.gateway import _query_worker_subprocess_env
+
+    child_env = {k: v for k, v in _query_worker_subprocess_env().items()}
+    child = subprocess.run(
+        [sys.executable, "-B", "-m", "src.adapters.futu.gateway"],
+        cwd=str(out_cwd),
+        env=child_env,
+        capture_output=True,
+        text=True,
+        timeout=30,
+    )
+    assert child.returncode != 0
+    assert "usage: futu_gateway --query-worker" in (child.stdout + child.stderr)
+
+
+def test_r1_02_zero_overlay_explicit_negative_rights_invalidates_stale_lv1_without_granting_positive(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-02: Zero-overlay refresh where route's latest rights query returns status='ok' with
+    explicit negative rights (dual NO or single-sided NO) MUST invalidate stale frozen LV1 in
+    final consumer while preserving sealed quote price/timestamp, and MUST NOT grant positive
+    rights to an old unverified/NO frozen quote when zero contracts overlaid.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.application import close_advice_runner as runner
+    from src.application import roll_quote_refresh as rqr
+    from src.application.position_advice_evidence import current_position_advice_evidence
+    from src.ports.option_chain import SymbolOptionChainRequest
+
+    now = datetime(2026, 7, 24, 15, 5, 0, tzinfo=timezone.utc)
+    t_old_snap = now - timedelta(seconds=180)
+    t_old_state = now - timedelta(seconds=179)
+    t_old_rights = now - timedelta(seconds=178)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(rqr, "datetime", _FixedDatetime)
+
+    def _sealed_quote(symbol: str, strike: float) -> dict[str, Any]:
+        return {
+            "symbol": symbol,
+            "option_type": "put",
+            "expiration": "2026-08-21",
+            "strike": strike,
+            "bid": 1.50,
+            "ask": 1.60,
+            "spot": 100.0,
+            "market_state": "MORNING",
+            "underlier_observation_status": "ready",
+            "underlier_sec_status": "NORMAL",
+            "underlier_suspension": "false",
+            "option_sec_status": "NORMAL",
+            "option_suspension": "false",
+            "snapshot_requested_at_utc": (t_old_snap - timedelta(seconds=1)).isoformat(),
+            "spot_observed_at_utc": t_old_snap.isoformat(),
+            "snapshot_received_at_utc": t_old_snap.isoformat(),
+        }
+
+    def _frozen_req(route_key: str, *, underlier: str = "LV1", option: str = "LV1") -> dict[str, Any]:
+        return {
+            "roll_scope": {"max_new_expiration": "2026-09-18", "max_dte": 60},
+            "fetch_binding": {"source": "strict_roll", "route_key": route_key},
+            "market_state_after_snapshot": "MORNING",
+            "market_state_received_at_utc": t_old_state.isoformat(),
+            "quote_rights_status": "ok",
+            "quote_rights_market": "US",
+            "quote_rights_underlier": underlier,
+            "quote_rights_option": option,
+            "quote_rights_received_at_utc": t_old_rights.isoformat(),
+        }
+
+    def _pos(symbol: str, lot_id: str, strike: float = 100.0) -> dict[str, Any]:
+        return {
+            "lot_id": lot_id,
+            "account": "lx",
+            "broker": "富途",
+            "symbol": symbol,
+            "option_type": "put",
+            "side": "short",
+            "strike": strike,
+            "expiration_ymd": "2026-08-21",
+            "contracts_open": 1,
+            "multiplier": 100,
+            "currency": "USD",
+            "avg_open_price": 3.0,
+            "status": "open",
+        }
+
+    cfg = {"market_data": {"provider": "strict_roll"}}
+    state_box: dict[str, Any] = {
+        "rights": {"venue-a": ("NO", "NO"), "venue-b": ("LV1", "LV1")},
+        "strike_by_sym": {"NVDA": 110.0, "AAPL": 100.0},  # NVDA 110 != frozen 100 -> 0 overlay
+    }
+
+    class _Sess:
+        def __init__(self, rkey: str) -> None:
+            self.route_key = rkey
+
+        def close(self) -> None:
+            return None
+
+    class _QPort:
+        provider_name = "strict_roll"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "strict_roll"
+
+        def open_session(self, route: MarketQuoteRoute | None = None, **_kw: Any) -> Any:
+            return _Sess(route.route_key if route and route.route_key else "unknown")
+
+        def get_market_state(self, session: Any, codes: Sequence[str], **_kw: Any) -> list[dict[str, Any]]:
+            return [{"code": c, "market_state": "MORNING"} for c in codes]
+
+        def get_quote_rights(self, session: Any, *, market: str, **_kw: Any) -> dict[str, Any]:
+            u_r, o_r = state_box["rights"][session.route_key]
+            return {"status": "ok", "market": market, "underlier_right": u_r, "option_right": o_r}
+
+    class _CPort:
+        provider_name = "strict_roll"
+
+        def fetch_symbol_chain(self, req: SymbolOptionChainRequest, **_kw: Any) -> dict[str, Any]:
+            rkey = req.route.route_key if req.route else None
+            row = _sealed_quote(req.symbol, state_box["strike_by_sym"][req.symbol])
+            row["bid"] = 2.25
+            row["ask"] = 2.35
+            row["snapshot_requested_at_utc"] = (now - timedelta(seconds=2)).isoformat()
+            row["spot_observed_at_utc"] = (now - timedelta(seconds=1)).isoformat()
+            row["snapshot_received_at_utc"] = (now - timedelta(seconds=1)).isoformat()
+            return {"rows": [row], "meta": {"status": "ok", "source": "strict_roll", "route_key": rkey}}
+
+    with override_market_provider_for_test("strict_roll", quote_port=_QPort(), option_chain_port=_CPort()):
+        # Case 1 & 2: dual NO and both single-sided NO with 0 overlay on NVDA (strike 110 != 100),
+        # while adjacent healthy route B (AAPL, strike 100 == 100) stays actionable.
+        for a_rights in (("NO", "NO"), ("LV1", "NO"), ("NO", "LV1")):
+            state_box["rights"]["venue-a"] = a_rights
+            state_box["strike_by_sym"] = {"NVDA": 110.0, "AAPL": 100.0}
+            pos_a, pos_b = _pos("NVDA", "lot-a"), _pos("AAPL", "lot-b")
+            k_a = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+            k_b = runner._quote_key("AAPL", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+            quotes = {k_a: _sealed_quote("NVDA", 100.0), k_b: _sealed_quote("AAPL", 100.0)}
+            reqs = {
+                runner.advice_position_key(pos_a): _frozen_req("venue-a"),
+                runner.advice_position_key(pos_b): _frozen_req("venue-b"),
+            }
+            prov = {
+                "NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}},
+                "AAPL": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-b"}}},
+            }
+            ev, rec = runner._roll_quote_refresh(
+                refresh_fn=rqr.refresh_roll_quote_evidence,
+                quotes=quotes,
+                quote_keys_by_symbol={"NVDA": [k_a], "AAPL": [k_b]},
+                positions=[pos_a, pos_b],
+                requirements=reqs,
+                provenance=prov,
+                market_dates={"US": now.date()},
+                config=cfg,
+                base_dir=tmp_path,
+                now=now,
+            )
+            assert ev["NVDA"]["contracts_refreshed"] == 0
+            assert quotes[k_a]["bid"] == 1.50
+            assert quotes[k_a]["snapshot_received_at_utc"] == t_old_snap.isoformat()
+            assert "NVDA" in rec
+            merged_a = {**reqs[runner.advice_position_key(pos_a)], **rec["NVDA"]}
+            res_a, flags_a = current_position_advice_evidence(
+                position=pos_a, quote=quotes[k_a], requirement=merged_a, market="US", now_utc=now
+            )
+            assert res_a["current_actionable"] is False, (a_rights, res_a, flags_a)
+            assert "realtime_quote_rights_unproven" in flags_a
+            assert res_a["quote_rights_underlier"] == a_rights[0]
+            assert res_a["quote_rights_option"] == a_rights[1]
+
+            merged_b = {**reqs[runner.advice_position_key(pos_b)], **rec["AAPL"]}
+            res_b, flags_b = current_position_advice_evidence(
+                position=pos_b, quote=quotes[k_b], requirement=merged_b, market="US", now_utc=now
+            )
+            assert res_b["current_actionable"] is True and flags_b == []
+
+        # Case 3: Matched strike (100 == 100) with dual NO control also fails closed
+        state_box["rights"]["venue-a"] = ("NO", "NO")
+        state_box["strike_by_sym"] = {"NVDA": 100.0}
+        pos_hit = _pos("NVDA", "lot-hit")
+        k_hit = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+        quotes_hit = {k_hit: _sealed_quote("NVDA", 100.0)}
+        reqs_hit = {runner.advice_position_key(pos_hit): _frozen_req("venue-a")}
+        ev_hit, rec_hit = runner._roll_quote_refresh(
+            refresh_fn=rqr.refresh_roll_quote_evidence,
+            quotes=quotes_hit,
+            quote_keys_by_symbol={"NVDA": [k_hit]},
+            positions=[pos_hit],
+            requirements=reqs_hit,
+            provenance={"NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}}},
+            market_dates={"US": now.date()},
+            config=cfg,
+            base_dir=tmp_path,
+            now=now,
+        )
+        assert ev_hit["NVDA"]["contracts_refreshed"] == 1
+        res_hit, flags_hit = current_position_advice_evidence(
+            position=pos_hit, quote=quotes_hit[k_hit],
+            requirement={**reqs_hit[runner.advice_position_key(pos_hit)], **rec_hit["NVDA"]},
+            market="US", now_utc=now,
+        )
+        assert res_hit["current_actionable"] is False and "realtime_quote_rights_unproven" in flags_hit
+
+        # Case 4: Zero overlay with positive dual LV1 MUST NOT grant positive rights to old NO quote
+        state_box["rights"]["venue-a"] = ("LV1", "LV1")
+        state_box["strike_by_sym"] = {"NVDA": 110.0}
+        pos_old_no = _pos("NVDA", "lot-old-no")
+        k_old_no = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+        quotes_old_no = {k_old_no: _sealed_quote("NVDA", 100.0)}
+        reqs_old_no = {runner.advice_position_key(pos_old_no): _frozen_req("venue-a", underlier="NO", option="NO")}
+        ev_pos, rec_pos = runner._roll_quote_refresh(
+            refresh_fn=rqr.refresh_roll_quote_evidence,
+            quotes=quotes_old_no,
+            quote_keys_by_symbol={"NVDA": [k_old_no]},
+            positions=[pos_old_no],
+            requirements=reqs_old_no,
+            provenance={"NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}}},
+            market_dates={"US": now.date()},
+            config=cfg,
+            base_dir=tmp_path,
+            now=now,
+        )
+        assert ev_pos["NVDA"]["contracts_refreshed"] == 0
+        assert "NVDA" not in rec_pos, rec_pos
+        res_old_no, flags_old_no = current_position_advice_evidence(
+            position=pos_old_no, quote=quotes_old_no[k_old_no],
+            requirement=reqs_old_no[runner.advice_position_key(pos_old_no)],
+            market="US", now_utc=now,
+        )
+        assert res_old_no["current_actionable"] is False and "realtime_quote_rights_unproven" in flags_old_no
+
+
+def test_r1_03_roll_refresh_separates_identity_from_payload_error_status(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R1-03: Identity verification runs before payload status check:
+    1. Same-route status='error' empty payload -> quote_refresh_failed (NOT route_mismatch),
+       preserves valid-window frozen LV1 rights (same policy as ordinary exception);
+    2. Wrong-route status='error' payload -> identity mismatch wins -> quote_refresh_route_mismatch
+       + unavailable rights -> current_actionable=False;
+    3. Missing expected route_key (status='error' or 'ok') -> identity mismatch wins ->
+       quote_refresh_route_mismatch + unavailable rights -> current_actionable=False.
+    """
+    from datetime import datetime, timedelta, timezone
+    from src.application import close_advice_runner as runner
+    from src.application import roll_quote_refresh as rqr
+    from src.application.position_advice_evidence import current_position_advice_evidence
+    from src.ports.option_chain import SymbolOptionChainRequest
+
+    now = datetime(2026, 7, 24, 15, 5, 0, tzinfo=timezone.utc)
+    t_old_snap = now - timedelta(seconds=180)
+    t_old_state = now - timedelta(seconds=179)
+    t_old_rights = now - timedelta(seconds=178)
+
+    class _FixedDatetime(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return now if tz is None else now.astimezone(tz)
+
+    monkeypatch.setattr(rqr, "datetime", _FixedDatetime)
+
+    def _sealed_quote() -> dict[str, Any]:
+        return {
+            "symbol": "NVDA",
+            "option_type": "put",
+            "expiration": "2026-08-21",
+            "strike": 100.0,
+            "bid": 1.50,
+            "ask": 1.60,
+            "spot": 100.0,
+            "market_state": "MORNING",
+            "underlier_observation_status": "ready",
+            "underlier_sec_status": "NORMAL",
+            "underlier_suspension": "false",
+            "option_sec_status": "NORMAL",
+            "option_suspension": "false",
+            "snapshot_requested_at_utc": (t_old_snap - timedelta(seconds=1)).isoformat(),
+            "spot_observed_at_utc": t_old_snap.isoformat(),
+            "snapshot_received_at_utc": t_old_snap.isoformat(),
+        }
+
+    def _frozen_req() -> dict[str, Any]:
+        return {
+            "roll_scope": {"max_new_expiration": "2026-09-18", "max_dte": 60},
+            "fetch_binding": {"source": "strict_roll", "route_key": "venue-a"},
+            "market_state_after_snapshot": "MORNING",
+            "market_state_received_at_utc": t_old_state.isoformat(),
+            "quote_rights_status": "ok",
+            "quote_rights_market": "US",
+            "quote_rights_underlier": "LV1",
+            "quote_rights_option": "LV1",
+            "quote_rights_received_at_utc": t_old_rights.isoformat(),
+        }
+
+    pos = {
+        "lot_id": "lot-r1-03",
+        "account": "lx",
+        "broker": "富途",
+        "symbol": "NVDA",
+        "option_type": "put",
+        "side": "short",
+        "strike": 100.0,
+        "expiration_ymd": "2026-08-21",
+        "contracts_open": 1,
+        "multiplier": 100,
+        "currency": "USD",
+        "avg_open_price": 3.0,
+        "status": "open",
+    }
+    cfg = {"market_data": {"provider": "strict_roll"}}
+    scenario: dict[str, Any] = {"response": None, "raise_exc": False}
+
+    class _QPort:
+        provider_name = "strict_roll"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "strict_roll"
+
+    class _CPort:
+        provider_name = "strict_roll"
+
+        def fetch_symbol_chain(self, req: SymbolOptionChainRequest, **_kw: Any) -> dict[str, Any]:
+            if scenario["raise_exc"]:
+                raise RuntimeError("transient upstream error")
+            return scenario["response"]
+
+    def _run_case() -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], list[str], dict[str, Any]]:
+        k = runner._quote_key("NVDA", "put", "2026-08-21", 100.0, base_dir=tmp_path)
+        quotes = {k: _sealed_quote()}
+        reqs = {runner.advice_position_key(pos): _frozen_req()}
+        ev, rec = runner._roll_quote_refresh(
+            refresh_fn=rqr.refresh_roll_quote_evidence,
+            quotes=quotes,
+            quote_keys_by_symbol={"NVDA": [k]},
+            positions=[pos],
+            requirements=reqs,
+            provenance={"NVDA": {"expected_fetch_contract": {"fetch_binding": {"source": "strict_roll", "route_key": "venue-a"}}}},
+            market_dates={"US": now.date()},
+            config=cfg,
+            base_dir=tmp_path,
+            now=now,
+        )
+        merged = {**reqs[runner.advice_position_key(pos)], **(rec.get("NVDA") or {})}
+        res, flags = current_position_advice_evidence(
+            position=pos, quote=quotes[k], requirement=merged, market="US", now_utc=now
+        )
+        return ev["NVDA"], rec, res, flags, quotes[k]
+
+    with override_market_provider_for_test("strict_roll", quote_port=_QPort(), option_chain_port=_CPort()):
+        # 1. Same-route status='error' empty payload -> ordinary failure (no route_mismatch, keeps valid frozen LV1)
+        scenario["raise_exc"] = False
+        scenario["response"] = {"rows": [], "meta": {"status": "error", "source": "strict_roll", "route_key": "venue-a"}}
+        ev1, rec1, res1, flags1, q1 = _run_case()
+        assert "quote_refresh_failed" in ev1["reason_codes"]
+        assert "quote_refresh_route_mismatch" not in ev1["reason_codes"]
+        assert "NVDA" not in rec1
+        assert res1["current_actionable"] is True and flags1 == []
+        assert q1["bid"] == 1.50
+
+        # 1b. Same-route status='error' with spurious rows -> must NOT overlay error rows
+        bad_row = {**_sealed_quote(), "bid": 9.99, "ask": 10.0}
+        scenario["response"] = {"rows": [bad_row], "meta": {"status": "error", "source": "strict_roll", "route_key": "venue-a"}}
+        ev1b, rec1b, res1b, flags1b, q1b = _run_case()
+        assert "quote_refresh_failed" in ev1b["reason_codes"]
+        assert "quote_refresh_route_mismatch" not in ev1b["reason_codes"]
+        assert q1b["bid"] == 1.50
+        assert "NVDA" not in rec1b and res1b["current_actionable"] is True
+
+        # 2. Ordinary exception control -> identical policy
+        scenario["raise_exc"] = True
+        ev2, rec2, res2, flags2, _q2 = _run_case()
+        assert "quote_refresh_failed" in ev2["reason_codes"]
+        assert "quote_refresh_route_mismatch" not in ev2["reason_codes"]
+        assert "NVDA" not in rec2 and res2["current_actionable"] is True and flags2 == []
+
+        # 3. Wrong-route status='error' payload -> identity mismatch wins -> invalidates frozen rights
+        scenario["raise_exc"] = False
+        scenario["response"] = {"rows": [], "meta": {"status": "error", "source": "strict_roll", "route_key": "venue-b"}}
+        ev3, rec3, res3, flags3, _q3 = _run_case()
+        assert "quote_refresh_route_mismatch" in ev3["reason_codes"]
+        assert "NVDA" in rec3
+        assert res3["current_actionable"] is False and "realtime_quote_rights_unproven" in flags3
+
+        # 4. Missing expected route_key with status='error' -> identity mismatch wins -> invalidates frozen rights
+        scenario["response"] = {"rows": [], "meta": {"status": "error", "source": "strict_roll"}}
+        ev4, rec4, res4, flags4, _q4 = _run_case()
+        assert "quote_refresh_route_mismatch" in ev4["reason_codes"]
+        assert "NVDA" in rec4
+        assert res4["current_actionable"] is False and "realtime_quote_rights_unproven" in flags4
+
+
+@pytest.mark.parametrize("signal_kind", ["fetch_timeout", "futures_cancel", "asyncio_cancel"])
+def test_r1_04_settlement_preparation_control_signal_with_first_close_failure(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    signal_kind: str,
+) -> None:
+    """R1-04: When _ensure_settlement_gateways raises any of the 3 caller control signals after
+    open_broker_settlement_ports succeeds AND the first settlement port close() raises RuntimeError,
+    cleanup must isolate the close error, close every opened resource exactly once, clear references,
+    not enter heartbeat/reconnecting, and re-raise the exact original control exception object.
+    """
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / f"ledger_r104_{signal_kind}.sqlite3")
+    close_counts = {
+        "listener": 0,
+        "history_client": 0,
+        "settlement_history": 0,
+        "settlement_portfolio": 0,
+    }
+    status_writes: list[dict[str, Any]] = []
+
+    if signal_kind == "fetch_timeout":
+        injected: BaseException = FetchControlTimeout("r1-04-prep-timeout")
+        exc_type: type[BaseException] = FetchControlTimeout
+    elif signal_kind == "futures_cancel":
+        injected = concurrent.futures.CancelledError("r1-04-prep-futures-cancel")
+        exc_type = concurrent.futures.CancelledError
+    else:
+        injected = asyncio.CancelledError("r1-04-prep-asyncio-cancel")
+        exc_type = asyncio.CancelledError
+
+    class _BoomHistPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_history"] += 1
+            raise RuntimeError("prep first close boom")
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _PortPort:
+        broker_id = "futu"
+
+        def close(self) -> None:
+            close_counts["settlement_portfolio"] += 1
+
+        def release_idle(self, *, idle_before: float) -> None:
+            return None
+
+    class _PushAdapter:
+        broker_id = "futu"
+
+        def start(self, *, cancel_event=None, on_wait=None) -> None:
+            return None
+
+        def check_health(self) -> None:
+            return None
+
+        def close(self) -> None:
+            close_counts["listener"] += 1
+
+    class _FakeHistoryClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            close_counts["history_client"] += 1
+
+    class _QPort:
+        provider_name = "fixture"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "fixture"
+
+        def resolve_route(self, config: Mapping[str, Any], **_kw: Any) -> MarketQuoteRoute:
+            return MarketQuoteRoute(provider="fixture", source="fixture", status="ok", route_key="r-04")
+
+    stop = threading.Event()
+    watchdog = threading.Timer(3.0, stop.set)
+    watchdog.daemon = True
+
+    def _record_status(_path: Any, payload: dict[str, Any], **kw: Any) -> None:
+        merged = {**dict(payload), **kw}
+        status_writes.append(merged)
+        if merged.get("last_lifecycle_due_error"):
+            stop.set()
+
+    def _raise_control_in_prep(*_a: Any, **_kw: Any) -> Any:
+        raise injected
+
+    monkeypatch.setattr(auto_intake, "open_broker_settlement_ports", lambda *_a, **_kw: (_BoomHistPort(), _PortPort()))
+    monkeypatch.setattr(auto_intake, "require_market_quote_port", _raise_control_in_prep)
+    monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _PushAdapter())
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", _record_status)
+
+    cfg = {
+        "market_data": {"provider": "fixture"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "1001", "trd_env": "REAL", "host": "offline", "port": 11111}},
+        },
+    }
+    source = {
+        "id": "lx",
+        "account": "lx",
+        "host": "offline",
+        "port": 11111,
+        "account_mapping": {"1001": "lx"},
+        "futu_account_ids": ["1001"],
+        "state_path": tmp_path / f"state_{signal_kind}.json",
+        "audit_path": tmp_path / f"audit_{signal_kind}.jsonl",
+        "status_path": tmp_path / f"status_{signal_kind}.json",
+        "inbox_path": tmp_path / f"inbox_{signal_kind}.sqlite3",
+        "backfill_checkpoint_path": tmp_path / f"backfill_{signal_kind}.json",
+        "reconnect_sec": 1,
+        "backfill": {"enabled": False},
+        "receipt": {"enabled": False},
+        "combo_reconciliation_mode": "off",
+        "settlement_observation": {"enabled": True, "poll_interval_sec": 0.01},
+    }
+    watchdog.start()
+    try:
+        with override_market_provider_for_test("fixture", quote_port=_QPort()):
+            with pytest.raises(exc_type) as exc_info:
+                auto_intake._run_listener_source_loop(
+                    source=source,
+                    repo=repo,
+                    cfg=cfg,
+                    cfg_path=tmp_path / "config.json",
+                    runtime_root=tmp_path,
+                    runtime_root_source="test",
+                    intake_cfg={"mode": "apply", "enabled": True},
+                    apply_changes=True,
+                    receipt_callback=lambda _: {},
+                    process_lock=threading.RLock(),
+                    stop_event=stop,
+                )
+        assert exc_info.value is injected
+        assert close_counts == {
+            "listener": 1,
+            "history_client": 1,
+            "settlement_history": 1,
+            "settlement_portfolio": 1,
+        }
+        assert status_writes
+        assert not any(w.get("status") == "reconnecting" for w in status_writes), status_writes
+        assert not any(w.get("listener_connection_state") == "reconnecting" for w in status_writes), status_writes
+        assert all(int(w.get("restart_count") or 0) == 0 for w in status_writes), status_writes
+        assert not any(w.get("last_lifecycle_due_error") for w in status_writes), status_writes
+    finally:
+        watchdog.cancel()
+
+
+def test_r2_04t_ordinary_disconnect_positive_control_records_reconnecting_and_restart_count(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """R2-04t positive control: ordinary listener disconnect writes real status='reconnecting',
+    listener_connection_state='reconnecting', and restart_count=1 through _write_listener_status,
+    proving the zero-reconnect assertions in test_r1_04_* have true discriminating power.
+    """
+    from src.application.ledger.repository import SQLiteOptionPositionsRepository
+    from src.application.trades import auto_intake
+
+    repo = SQLiteOptionPositionsRepository(tmp_path / "ledger_r204t_disconnect.sqlite3")
+    status_writes: list[dict[str, Any]] = []
+    close_counts = {"listener": 0, "history_client": 0}
+
+    class _DisconnectPushAdapter:
+        broker_id = "futu"
+
+        def start(self, *, cancel_event=None, on_wait=None) -> None:
+            return None
+
+        def check_health(self) -> None:
+            raise RuntimeError("transient broker disconnect")
+
+        def close(self) -> None:
+            close_counts["listener"] += 1
+
+    class _FakeHistoryClient:
+        def __init__(self, **_kw: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            close_counts["history_client"] += 1
+
+    stop = threading.Event()
+    watchdog = threading.Timer(3.0, stop.set)
+    watchdog.daemon = True
+
+    def _record_status(_path: Any, payload: dict[str, Any], **kw: Any) -> None:
+        merged = {**dict(payload), **kw}
+        status_writes.append(merged)
+        if merged.get("status") == "reconnecting":
+            stop.set()
+
+    monkeypatch.setattr(auto_intake, "open_broker_trade_push_port", lambda *_a, **_kw: _DisconnectPushAdapter())
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", _FakeHistoryClient)
+    monkeypatch.setattr(auto_intake, "_write_listener_status", _record_status)
+
+    cfg = {
+        "market_data": {"provider": "fixture"},
+        "accounts": ["lx"],
+        "account_settings": {
+            "lx": {"type": "futu", "futu": {"account_id": "1001", "trd_env": "REAL", "host": "offline", "port": 11111}},
+        },
+    }
+    source = {
+        "id": "lx",
+        "account": "lx",
+        "host": "offline",
+        "port": 11111,
+        "account_mapping": {"1001": "lx"},
+        "futu_account_ids": ["1001"],
+        "state_path": tmp_path / "state_disconnect.json",
+        "audit_path": tmp_path / "audit_disconnect.jsonl",
+        "status_path": tmp_path / "status_disconnect.json",
+        "inbox_path": tmp_path / "inbox_disconnect.sqlite3",
+        "backfill_checkpoint_path": tmp_path / "backfill_disconnect.json",
+        "reconnect_sec": 1,
+        "backfill": {"enabled": False},
+        "receipt": {"enabled": False},
+        "combo_reconciliation_mode": "off",
+        "settlement_observation": {"enabled": False},
+    }
+    watchdog.start()
+    try:
+        rc = auto_intake._run_listener_source_loop(
+            source=source,
+            repo=repo,
+            cfg=cfg,
+            cfg_path=tmp_path / "config.json",
+            runtime_root=tmp_path,
+            runtime_root_source="test",
+            intake_cfg={"mode": "apply", "enabled": True},
+            apply_changes=True,
+            receipt_callback=lambda _: {},
+            process_lock=threading.RLock(),
+            stop_event=stop,
+        )
+        assert rc == 0
+        reconnecting = [
+            w
+            for w in status_writes
+            if w.get("status") == "reconnecting" and w.get("listener_connection_state") == "reconnecting"
+        ]
+        assert len(reconnecting) == 1, status_writes
+        assert int(reconnecting[0].get("restart_count") or 0) == 1, reconnecting
+        assert reconnecting[0].get("state") is None
+    finally:
+        watchdog.cancel()

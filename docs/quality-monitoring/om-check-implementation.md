@@ -96,7 +96,7 @@ adapter、数据集与三个消费者门禁；不以合成输入证明真实 pro
 |---|---|---|
 | 原子 artifact | `src/infrastructure/quality/artifact_repository.py` | schema-valid service 发布测试 |
 | 控制状态 | `src/infrastructure/quality/control_state_repository.py` | transient→persistent、首次 deep reconcile 测试 |
-| OpenD 只读快照 | `src/application/quality/opend_position_adapter.py` | fake adapter、请求市场隔离与 position/lifecycle 测试 |
+| OpenD 只读快照 | `src/adapters/futu/position_adapter.py` | fake adapter、请求市场隔离与 position/lifecycle 测试 |
 | CLI | `src/interfaces/quality/cli.py` | 复用同一 service/artifact |
 | Agent tool | `src/application/agent_tools/quality.py` | agent contract/plugin smoke 全量回归 |
 | 本地门禁 | `src/application/quality/gate.py` | onboarding 前无效；onboarding 后按 account/market/consumer 阻断；目标持仓数据集缺失/重复和 stale 均 fail closed |
@@ -244,7 +244,7 @@ trade-intake 对账证据。每份状态仍读取相应的状态文件和审计�
 
 | 责任 | 当前 owner 与约束 |
 | --- | --- |
-| 持仓输入 | `src/application/futu_portfolio_context.py::build_futu_position_snapshot` 规范化 short 的有符号数量/可卖量；方向冲突、越界、非法数值仍拒绝。 |
+| 持仓输入 | `src/application/portfolio_context_qualification.py::build_futu_position_snapshot` 规范化 short 的有符号数量/可卖量；方向冲突、越界、非法数值仍拒绝。 |
 | 采集后时钟 | `src/application/quality/service.py` 在 OpenD 采集后取得 scope 时钟，再验证快照及刷新时效；真实 future/stale、错账户与不完整输入仍失败。 |
 | 合法拆分与重复 | `src/application/quality/ledger_checks.py` 复用 `domain/domain/trade_execution.py` 的完整 execution 证明；物理账户、环境、namespace、经济内容、分配目标/索引与数量必须完整一致，void 后重算有效事件。 |
 | 完成状态收口 | `src/application/trades/state_reconcile.py` 使用 coherent lifecycle anchors、有效终态及完整 allocation 证明；裸 deal ID、case status 或部分分配不能关闭 pending。 |

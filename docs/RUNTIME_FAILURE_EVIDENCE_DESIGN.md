@@ -23,7 +23,7 @@
 | 责任 | owner 与边界 |
 | --- | --- |
 | Tick 失败与恢复收据 | `src/application/tick_cron.py`、`src/application/multi_account_tick.py`、`src/application/tick_run_context.py`；按市场保存终态，完整计划 Tick 收据才证明恢复 |
-| OpenD 原因码与人工动作 | `src/infrastructure/opend_watchdog.py`、`src/application/multi_tick_watchdog.py`、`src/application/tick_guard_flow.py`；瞬态未登录/未就绪有界复探、按共享行情与账户交易分层隔离，登录故障非零退出，全部所需探测确认恢复后清 pending marker |
+| OpenD 原因码与人工动作 | `src/adapters/futu/watchdog.py`、`src/application/multi_tick_watchdog.py`、`src/application/tick_guard_flow.py`；瞬态未登录/未就绪有界复探、按共享行情与账户交易分层隔离，登录故障非零退出，全部所需探测确认恢复后清 pending marker |
 | 告警认领 | `src/application/multi_tick/opend_guard.py`；用现有限流状态和窄锁认领事故，不把发送尝试当送达 |
 | 只读状态 | `src/application/agent_tools/runtime_status_impl.py`、`src/application/quality/runtime_checks.py`；读取同一终态和 pending/账户证据，不实时查询 OpenD |
 | 通知取证 | `src/application/notification_perception_read.py`；近期尾部读取与显式历史窗口共享事件解释、脱敏和会话隔离 |

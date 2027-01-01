@@ -27,7 +27,7 @@ def _worker(with_frames: bool, seconds: int) -> None:
 
     sys.addaudithook(reject_external_io)
     from src.application.trades import auto_intake as intake
-    from src.infrastructure import futu_trade_push
+    from src.adapters.futu import trade_push as futu_trade_push
     from src.application.bot.control import attribution_operations
     from src.application.trades import attribution  # noqa: F401 - idle recovery imports
 

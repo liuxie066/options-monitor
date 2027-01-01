@@ -56,20 +56,21 @@ PLUGIN_CATALOG = {
         },
         "market-opend": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.market_opend",
+            "module": "src.adapters.futu.market_opend",
             "submodules": ("upgrade",),
             "delivery": "builtin",
             "kind": "market",
         },
         "broker-futu": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.broker_futu",
+            "module": "src.adapters.futu.broker_futu",
             "delivery": "builtin",
             "kind": "broker",
         },
         "broker-longbridge": {
             "distribution": "options-monitor",
-            "module": "src.application.plugins.broker_longbridge",
+            "module": "src.adapters.longbridge",
+            "submodules": ("gateway", "portfolio_context"),
             "delivery": "builtin",
             "kind": "broker",
             "runtime_requirements": "requirements/longbridge.txt",
@@ -141,6 +142,7 @@ def parse_release_plugin_catalog(path: Path) -> tuple[int, dict[str, dict]]:
 
 
 _MODERN_OR_PLUGIN_ERA_MARKERS: tuple[str, ...] = (
+    "src/adapters",
     "src/application/plugins",
     "domain/domain/position_advice",
     "domain/domain/close_advice_contracts.py",
@@ -617,6 +619,8 @@ def validate_plugin_import(plugin_id: str, *, require_optional_sdk: bool = True)
         assert Path(ilink_mod.__file__).resolve().is_relative_to(package_root)
     elif plugin_id == "market-opend":
         assert callable(plugin.OpenDMarketDataProvider)
+        assert callable(plugin.OpenDMarketQuoteAdapter)
+        assert callable(plugin.OpenDOptionChainAdapter)
         upgrade_mod = importlib.import_module(module + ".upgrade")
         assert callable(upgrade_mod.run_upgrade)
         assert Path(upgrade_mod.__file__).resolve().is_relative_to(package_root)
@@ -624,6 +628,11 @@ def validate_plugin_import(plugin_id: str, *, require_optional_sdk: bool = True)
         assert callable(plugin.resolve_portfolio_provider) and callable(plugin.build_ready_broker_gateway)
     elif plugin_id == "broker-longbridge":
         assert callable(plugin.LongbridgeGateway) and callable(plugin.resolve_portfolio_provider)
+        gw_mod = importlib.import_module(module + ".gateway")
+        pc_mod = importlib.import_module(module + ".portfolio_context")
+        assert callable(gw_mod.LongbridgeGateway) and callable(pc_mod.fetch_longbridge_portfolio_context)
+        assert Path(gw_mod.__file__).resolve().is_relative_to(package_root)
+        assert Path(pc_mod.__file__).resolve().is_relative_to(package_root)
         if require_optional_sdk:
             validate_longbridge_sdk()
 

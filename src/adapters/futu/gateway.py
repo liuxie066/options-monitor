@@ -44,7 +44,7 @@ from src.infrastructure.fetch_control import (
     check_fetch_control,
     wait_fetch_control,
 )
-from src.infrastructure.opend_retcodes import OpenDRetCode, classify_opend_error
+from src.adapters.futu.retcodes import OpenDRetCode, classify_opend_error
 from src.infrastructure.net_port import port_open
 from src.infrastructure.tabular_records import dataframe_records
 
@@ -303,7 +303,7 @@ def _ensure_futu_api_importable() -> None:
 _FETCH_CONTROL: ContextVar[tuple[Any, Any] | None] = ContextVar("futu_fetch_control", default=None)
 _SDK_WORKER_OWNER: tuple[int, float] | None = None
 _SUPERVISED_SUBPROCESS_PARENT_ENV = SUPERVISED_SUBPROCESS_PARENT_ENV
-_REPO_ROOT = str(Path(__file__).resolve().parents[2])
+_REPO_ROOT = str(Path(__file__).resolve().parents[3])
 _ORIGINAL_MP_GET_CONTEXT = multiprocessing.get_context
 _LIVE_SUBPROCESS_QUERY_WORKERS: weakref.WeakSet[_SubprocessQueryProcess] = weakref.WeakSet()
 _LIVE_SUBPROCESS_QUERY_WORKERS_LOCK = threading.Lock()
@@ -546,7 +546,7 @@ class _FutuContextProcess:
                     sys.executable,
                     *flags,
                     "-m",
-                    "src.infrastructure.futu_gateway",
+                    "src.adapters.futu.gateway",
                     "--query-worker",
                     str(child_fd),
                     str(sentinel_w),

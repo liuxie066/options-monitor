@@ -9,10 +9,10 @@ import pytest
 from domain.domain.engine.candidate_engine import (
     CandidateCalculationError, calculate_opening_candidate_metrics, evaluate_opening_candidate_policy,
 )
-from src.application import option_candidates as app, opend_symbol_fetching as fetch
-from src.application import opening_quote_evidence as quotes, opend_market_snapshot_fetching as snapshots
+from src.adapters.futu import market_snapshot_fetching as snapshots, symbol_fetching as fetch
+from src.application import opening_quote_evidence as quotes, option_candidates as app
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.option_chain_fetching import FileRateLimiter
+from src.adapters.futu.option_chain_fetching import FileRateLimiter
 from src.application.short_vol_metrics import RealizedVolatilitySnapshot, TermMatchedRVObservation
 from src.interfaces.cli import main as cli_main
 
@@ -101,7 +101,7 @@ def closed_query(monkeypatch, tmp_path):
             if state["on_close"]:
                 state["on_close"]()
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
     real_fetch = fetch.fetch_symbol_request
 
     def fetch_and_record(request):
@@ -109,7 +109,7 @@ def closed_query(monkeypatch, tmp_path):
         state["bundles"].append(bundle)
         return bundle
 
-    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fetch_and_record)
+    monkeypatch.setattr("src.adapters.futu.symbol_fetching.fetch_symbol_request", fetch_and_record)
 
     def rv(*args, **kwargs):
         state["rv_dates"].append(kwargs["trading_day"])

@@ -37,8 +37,8 @@ def offline(monkeypatch):
 
     for name in ("load_runtime_config", "current_exchange_rate_snapshot"):
         monkeypatch.setattr(app, name, forbidden)
-    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", forbidden)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", forbidden)
+    monkeypatch.setattr("src.adapters.futu.symbol_fetching.fetch_symbol_request", forbidden)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", forbidden)
 
     def rates(snapshot, *, purpose, now):
         assert snapshot is FX and purpose == "capacity" and now.tzinfo is not None

@@ -46,7 +46,7 @@ class Gateway:
 
 def refresh(monkeypatch, tmp_path, *, clock=NOW):
     gateway = Gateway()
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: gateway)
 
     def observe(_gateway, codes, **kwargs):
         code = codes[0]
@@ -58,7 +58,7 @@ def refresh(monkeypatch, tmp_path, *, clock=NOW):
             market_state_row={'code': code, 'market_state': 'CLOSED'}, now_utc=clock)
         return {code: value}
 
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", observe)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", observe)
     stamp = int(clock.timestamp() * 1000)
     result = quotes.refresh_assigned_stock_quote_snapshots(
         [{'symbol': c[0], 'shares_remaining': 100} for c in CASES], cfg={},
@@ -297,7 +297,7 @@ def test_public_ytd_completed_close_preserves_ledger_basis_and_metric_gaps(
     config.write_text(json.dumps(cfg))
     gateway = Gateway()
     gateway.missing = 'US.PDD' if missing_pdd else None
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: gateway)
 
     def observe(_gateway, codes, **kwargs):
         code = codes[0]
@@ -307,7 +307,7 @@ def test_public_ytd_completed_close_preserves_ledger_basis_and_metric_gaps(
                           'sec_status': 'NORMAL', 'suspension': False},
             market_state_row={'code': code, 'market_state': 'CLOSED'}, now_utc=NOW)}
 
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", observe)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", observe)
     monkeypatch.setattr(report, 'current_exchange_rate_snapshot', lambda **kw: {})
     monkeypatch.setattr(report, 'project_exchange_rate_snapshot', lambda *a, **kw: {'pairs': {
         c + 'CNY': {'display_eligible': True, 'quote_at_utc': '2026-11-25T13:29:00Z',
@@ -426,7 +426,7 @@ def test_shared_close_quote_and_default_refresh_accept_terminal_history_pages(mo
 
 @pytest.mark.parametrize('case', CASES)
 def test_common_current_spot_and_performance_collector_use_completed_close(monkeypatch, tmp_path, case):
-    from src.application import opend_market_snapshot_fetching as shared
+    from src.adapters.futu import market_snapshot_fetching as shared
     from src.application.performance.evidence_collection import collect_current_performance_evidence
     from domain.domain.performance.models import StockInstrumentKey
 
@@ -442,7 +442,7 @@ def test_common_current_spot_and_performance_collector_use_completed_close(monke
         market_state_row={'code': case[1], 'market_state': 'CLOSED'}, now_utc=NOW)
     monkeypatch.setattr(shared, 'datetime', Clock)
     monkeypatch.setattr(shared, 'build_ready_futu_quote_gateway', lambda **kw: gateway)
-    monkeypatch.setattr('src.infrastructure.futu_gateway.build_ready_futu_quote_gateway', lambda **kw: gateway)
+    monkeypatch.setattr('src.adapters.futu.gateway.build_ready_futu_quote_gateway', lambda **kw: gateway)
     monkeypatch.setattr(shared, 'get_underlier_observations_opend', lambda *a, **kw: {case[1]: raw})
     quote = shared.get_underlier_spot_quote(case[0], base_dir=tmp_path)
     assert quote['price'] == case[4]
@@ -468,7 +468,7 @@ def test_common_current_spot_and_performance_collector_use_completed_close(monke
 @pytest.mark.parametrize('stop_after', ['before', 'calendar', 'history', 'deadline'])
 def test_shared_close_acquisition_respects_cancellation_and_deadline(monkeypatch, tmp_path, stop_after):
     from time import monotonic
-    from src.application import opend_market_snapshot_fetching as shared
+    from src.adapters.futu import market_snapshot_fetching as shared
     from src.application.opend_fetch_config import OpenDFetchLimits
     from src.application.opend_utils import normalize_underlier
     stopped = [stop_after == 'before']

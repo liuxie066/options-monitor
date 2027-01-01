@@ -85,7 +85,7 @@ def test_query_sell_put_cash_uses_futu_portfolio_context_when_runtime_config_all
             "source_observed_at": datetime.now(timezone.utc).isoformat(),
         }, account_id=FAKE_FUTU_ACC_ID_LX)
 
-    import src.application.futu_portfolio_context as fpc
+    import src.adapters.futu.portfolio_context as fpc
 
     with _patched(fpc, fetch_futu_portfolio_context=fake_fetch_futu_portfolio_context), _patched(
         m,

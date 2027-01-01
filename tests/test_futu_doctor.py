@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
 import pytest
-from src.application import futu_doctor
+from src.adapters.futu import doctor as futu_doctor
 
 
 def test_discovery_facade_forwards_exact_endpoint_scope_and_limit_and_closes(monkeypatch):
@@ -32,7 +32,7 @@ def test_discovery_facade_forwards_exact_endpoint_scope_and_limit_and_closes(mon
 
 
 def test_discovery_facade_failure_is_sanitized_and_closed(monkeypatch, capsys):
-    from src.infrastructure.futu_gateway import FutuGatewayAuthExpiredError
+    from src.adapters.futu.gateway import FutuGatewayAuthExpiredError
 
     closed = []
 
@@ -207,7 +207,7 @@ def test_option_probe_reuses_deadline_and_always_closes(monkeypatch, stop_after)
 @pytest.mark.parametrize("path", ["quote_retry", "port_retry", "start", "broker"])
 def test_watchdog_subpaths_share_remaining_deadline(monkeypatch, path):
     from types import SimpleNamespace
-    from src.infrastructure import opend_watchdog as watchdog, futu_gateway
+    from src.adapters.futu import gateway as futu_gateway, watchdog
     clock = [10.0]
     calls = []
     monkeypatch.setattr(watchdog.time, "monotonic", lambda: clock[0])

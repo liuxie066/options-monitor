@@ -11,8 +11,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.infrastructure import futu_gateway as gateway
-from src.infrastructure import futu_trade_push as push
+from src.adapters.futu import gateway as gateway
+from src.adapters.futu import trade_push as push
 
 
 class _Attempt:
@@ -399,9 +399,9 @@ def test_actual_coordinator_preserves_auth_source_and_sibling_cancel(sdk_lab, mo
     def forbidden(*_args, **_kwargs):
         raise AssertionError("unexpected real provider")
 
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     monkeypatch.setattr(auto_intake, "atomic_write_json", capture)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", forbidden)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_futu_gateway", forbidden)
     sources = [{"id": name, "account": name, "host": name + ".invalid", "port": 1,
                 "state_path": tmp_path / name / "state.json", "audit_path": tmp_path / name / "audit.jsonl",
                 "status_path": tmp_path / name / "status.json", "account_mapping": {}, "futu_account_ids": [],

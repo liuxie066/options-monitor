@@ -2570,6 +2570,161 @@
       "module": "src/application/service_drift.py",
       "name": "set_service_auto_upgrade",
       "reason": "Retired scheduled OM auto-upgrade (options-monitor-upgrade.timer/.service, service auto-upgrade CLI, and profile auto_upgrade field) under Plan B explicit controlled upgrades; residual legacy upgrade units are retired once by service drift / update apply."
+    },
+    {
+      "module": "src/infrastructure/futu_gateway.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD/Futu transport gateway and --query-worker entrypoint into src/adapters/futu/gateway.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/futu_gateway_pool.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD thread-local gateway pool into src/adapters/futu/gateway_pool.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/opend_retcodes.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD retcode classification leaf into src/adapters/futu/retcodes.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_rate_gate.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD cross-process file rate gate into src/adapters/futu/rate_gate.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_call_coordinator.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD endpoint call coordinator into src/adapters/futu/call_coordinator.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/futu_quote_routing.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD quote route projection into src/adapters/futu/quote_routing.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/market_opend/__init__.py",
+      "name": "*",
+      "reason": "WU-3 moved built-in market-opend capability entry to src/adapters/futu/market_opend/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/market_opend/upgrade.py",
+      "name": "*",
+      "reason": "WU-3 moved built-in market-opend weekly upgrade submodule to src/adapters/futu/market_opend/upgrade.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_expiration_cache.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD expiration cache into src/adapters/futu/expiration_cache.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/option_chain_fetching.py",
+      "name": "*",
+      "reason": "WU-3 extracted pure date window within_option_chain_window to src/application/expiration_normalization.py and consolidated OpenD option chain fetching into src/adapters/futu/option_chain_fetching.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_market_snapshot_fetching.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD snapshot and trading-calendar fetching into src/adapters/futu/market_snapshot_fetching.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_symbol_chain_fetching.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD symbol chain fetching into src/adapters/futu/symbol_chain_fetching.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_symbol_fetching.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD symbol fetching orchestration into src/adapters/futu/symbol_fetching.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/opend_symbol_fetching_cli.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD symbol fetching -m CLI into src/adapters/futu/symbol_fetching_cli.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/opend_watchdog.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD operational watchdog and -m entrypoint into src/adapters/futu/watchdog.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/futu_doctor.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD/Futu diagnostics and account discovery into src/adapters/futu/doctor.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/futu_routing_audit.py",
+      "name": "*",
+      "reason": "WU-3 consolidated Futu routing audit into src/adapters/futu/routing_audit.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/broker_futu/__init__.py",
+      "name": "*",
+      "reason": "WU-3 moved built-in broker-futu capability entry and Futu broker port adapters to src/adapters/futu/broker_futu/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/futu_portfolio_context.py",
+      "name": "*",
+      "reason": "WU-3 split core financial qualification into src/application/portfolio_context_qualification.py and moved Futu broker network fetching into src/adapters/futu/portfolio_context.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/futu_option_terms.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD option contract terms enrichment into src/adapters/futu/option_terms.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/quality/opend_position_adapter.py",
+      "name": "*",
+      "reason": "WU-3 consolidated OpenD position quality snapshot adapter into src/adapters/futu/position_adapter.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/futu_history_deals.py",
+      "name": "*",
+      "reason": "WU-3 consolidated Futu history deals/orders/fees transport client into src/adapters/futu/history_deals.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/futu_trade_push.py",
+      "name": "*",
+      "reason": "WU-3 consolidated Futu live trade push listener into src/adapters/futu/trade_push.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/trades/futu_detail_lookup.py",
+      "name": "*",
+      "reason": "WU-3 consolidated Futu trade-push account-id reverse lookup into src/adapters/futu/detail_lookup.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/plugins/broker_longbridge/__init__.py",
+      "name": "*",
+      "reason": "WU-3 moved built-in broker-longbridge capability entry and portfolio adapter to src/adapters/longbridge/__init__.py with zero compatibility shells."
+    },
+    {
+      "module": "src/infrastructure/longbridge_gateway.py",
+      "name": "*",
+      "reason": "WU-3 merged LongbridgeGateway and -m offline binding CLI into single-source src/adapters/longbridge/gateway.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/longbridge_portfolio_context.py",
+      "name": "*",
+      "reason": "WU-3 consolidated Longbridge portfolio context adapter into src/adapters/longbridge/portfolio_context.py with zero compatibility shells."
+    },
+    {
+      "module": "src/application/earnings_calendar.py",
+      "name": "fetch_market_earnings_calendar",
+      "reason": "WU-3 moved OpenD earnings-calendar fetch into src/adapters/futu/earnings_calendar.py while keeping core snapshot/validation/projection in src/application/earnings_calendar.py."
+    },
+    {
+      "module": "src/application/earnings_calendar.py",
+      "name": "prefetch_market_earnings_calendars",
+      "reason": "WU-3 moved OpenD earnings-calendar prefetch into src/adapters/futu/earnings_calendar.py while keeping core snapshot/validation/projection in src/application/earnings_calendar.py."
+    },
+    {
+      "module": "src/infrastructure/external_services.py",
+      "name": "run_opend_watchdog",
+      "reason": "WU-3 moved OpenD watchdog subprocess launcher into src/adapters/futu/watchdog.py (bridged via src/application/provider_admission.py::run_market_watchdog)."
+    },
+    {
+      "module": "src/infrastructure/external_services.py",
+      "name": "trading_day_via_futu",
+      "reason": "WU-3 retired zero-caller legacy Futu trading-day probe from generic external_services infrastructure."
     }
   ]
 }
