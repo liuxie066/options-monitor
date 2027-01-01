@@ -73,6 +73,15 @@ remaining_max_annualized_return
 
 `remaining_dte` 是自然日；周末和假期仍计入资金占用与年化。临期例外按相应市场的可交易日计数；未来交易日计入，当天仅在期权快照接收时或之后取得、同一市场日期的 `MORNING`/`AFTERNOON` 状态可证明仍在交易时才计入。已证实收市则不计入；状态未知时分别计算包含和不包含今天的上下界。半日市计 1 日，临时停市可能仍出现在提供方日历中。
 
+### 独立交易日历与紧邻跨年口径
+
+`close_advice_required_data.py::enrich_close_advice_required_data_plan` 按 `(market, host, port, expiration.year)` 分组封存独立交易日历：
+
+- **同年区间（`end.year == start.year`）**：保持单次 OpenD `get_trading_days_with_receipt` 查询、既有 `page_count=1` 回执结构及 `trading_calendar_input_hash` 不变。
+- **紧邻次年区间（`end.year == start.year + 1`）**：拆分为当年 `[start, start.year-12-31]` 与次年 `[end.year-01-01, group_end]` 两段 OpenD 查询，透传并检查 `deadline`/`cancelled` 控制；当年段须完整有效且非空无重复，次年段 `rows` 仅接受原始 Python `list`（禁止先经 `to_dict` 转换 DataFrame）。复用 `src/application/scheduled_market_calendar.py` 与 `domain/domain/scheduled_calendar_policy.py` 的 SHA-256 固化已审核日历（HK/US 2027）：次年严格成功且原生 `rows == []` 时，通过 `build_scheduled_next_year_calendar` 附带显式 `scheduled_next_year` 凭证；次年非空时，按 `validate_native_future_receipt` 结合 SHA-256 校验后的 `reviewed_next_year_dataset` 核对全区间交易日集及半日/全日时段类型（拒绝中间漏日、尾日缺失、周末/假日混入与半日市错配）。`trading_calendar_receipt` 保留 `page_count=2`、原始分段回执（`current_receipt` / `future_receipt`）及真实原生 `row_count`（`len(current_rows) + len(future_rows)`，不把计划日计入原生行数），不改动 CSV 列与策略版本。
+- **未审核年份与跨两年及以上**：未进入 `REVIEWED_SCHEDULED_YEAR_ANCHORS` 的次年（如 2028，无论原生空或非空）一律拒绝（`scheduled_next_year_unreviewed`）；跨两年及以上（`end.year > start.year + 1`）不发起 OpenD 交易日历查询（权限与市场状态查询保持既有行为），直接记 `calendar_cross_year_unsupported`；同批内的同年组与跨年组相互隔离。
+- **Runner 独立复验**：`close_advice_runner.py::_close_advice_calendar_evidence` 不信任自报日期列表、会话摘要或伪造 `row_count`：要求请求末日与持仓到期日同年（`end.year == expiry.year` 且 `end >= expiry`），防止同年持仓借用次年组回执，同时保留同到期年组内共享最远到期日；同年分支拒绝跨年区间与跨年字段，防止单段绕过；跨年分支独立复验两段原生回执、真实 `row_count`、`validate_native_future_receipt`、`validate_scheduled_next_year_calendar`（按固定 SHA-256 锚点推导全区间）、重算日期集及 `trading_calendar_input_hash`，任一失配即 `unavailable` 且 fail closed。下游 `position_advice_history.py`（跨年 `closing_baseline_for` 与历史参考）与 `daily_decision_brief_service.py` 直接消费既有封存 CSV 契约。
+
 平仓价按 ask 而非 mid 计算，不使用 `last_price` fallback。代理分母不是券商冻结保证金或已核验的股票覆盖；年化值不是期望收益，也不是买回后可获得的替代收益。有效宽价差报价可触发建议，价差只作诊断。阈值是版本化的固定策略，不接受运行配置调整。`max_items_per_account` 只限制消息展示条数，不改变任何持仓的决策。历史 `strict_profit_capture.v1` 的 90%、14 DTE、半程、成本比和价差门槛已退役。
 
 ## 必需证据

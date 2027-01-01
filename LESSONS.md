@@ -65,10 +65,10 @@
 
 ### L010：OpenD 跨年查询成功仍可能只返回当年交易日
 
-- 触发条件：休市估值或候选参考需要跨年确定下一次开盘。
-- 错误原因：跨年请求返回当年行且状态成功，无法据此判断次年是否已有日历。次年单查成功但为空，也不能推断整个区间休市；仅校验首开盘或信任自报会话摘要会漏检首日之后的中间漏日/周末/半日市错配，先 `to_dict` 会把空 DataFrame 误判为原生空列表；若领域单段分支未按实际年份拒绝跨年区间或分段首段未约束同年，调用方合并两段为单段即可绕过次年完整校验与跨年午休门禁。
-- 下次检查方式：分别核对两段原生回执及市场本地日期，次年空必须核对原始 Python `list`（禁止先 `to_dict`）；领域层普通单段按实际年份严格拒绝跨年并约束分段首段保持单年内（独立保留 v1 历史路径）。已审核年份的原生次年非空须与整个请求区间的完整交易日集和时段类型完全匹配（含首日之后中间漏日、尾日、周末与半日市），并在 domain 按固定 SHA-256 复验官方原始载荷后独立推导完整区间，不复制日历表也不信任重算自报摘要。仅在当年有效且次年完整成功返回原始空列表时，才考虑有独立来源凭证的已审核计划。重验时区分已完成收盘与计划开盘，计划不能证明实际收盘，跨年午休等盘中休市时段两端均 fail closed。
-- 证据：#1662、`src/application/opend_market_snapshot_fetching.py::fetch_market_calendar_receipts`、`domain/domain/scheduled_calendar_policy.py`、`tests/test_cross_year_closed_market_calendar.py`。
+- 触发条件：休市估值、候选参考或 Close Advice 独立交易日历需要跨年查询交易日/确定下一次开盘。
+- 错误原因：跨年请求返回当年行且状态成功，无法据此判断次年是否已有日历。次年单查成功但为空，也不能推断整个区间休市；仅校验首开盘或信任自报会话摘要会漏检首日之后的中间漏日/周末/半日市错配，先 `to_dict` 会把空 DataFrame 误判为原生空列表；若领域单段分支或 Close Advice runner 未按实际年份拒绝跨年区间或分段首段未约束同年，调用方合并两段为单段即可绕过次年完整校验与跨年午休门禁。
+- 下次检查方式：分别核对两段原生回执及市场本地日期，次年空必须核对原始 Python `list`（禁止先 `to_dict`）；领域层普通单段与 Close Advice runner 均按实际年份严格拒绝跨年并约束分段首段保持单年内（独立保留 v1 历史路径），Close Advice runner 同时约束组末日与持仓到期日同年（`end.year == expiry.year` 且 `end >= expiry`）以防同年持仓借用次年组回执。已审核年份的原生次年非空须与整个请求区间的完整交易日集和时段类型完全匹配（含首日之后中间漏日、尾日、周末与半日市），并在 domain 按固定 SHA-256 复验官方原始载荷后独立推导完整区间，不复制日历表也不信任重算自报摘要或伪造原生 `row_count`。仅在当年有效且次年完整成功返回原始空列表时，才考虑有独立来源凭证的已审核计划（Close Advice 对未审核年份一律拒绝）。重验时区分已完成收盘与计划开盘，计划不能证明实际收盘，跨年午休等盘中休市时段两端均 fail closed。
+- 证据：#1662、`src/application/opend_market_snapshot_fetching.py::fetch_market_calendar_receipts`、`domain/domain/scheduled_calendar_policy.py`、`tests/test_cross_year_closed_market_calendar.py`；#1663、`src/application/close_advice_required_data.py::enrich_close_advice_required_data_plan`、`src/application/close_advice_runner.py::_close_advice_calendar_evidence`、`tests/test_close_advice_cross_year_calendar.py`。
 
 ### L009：同一失败测试 ID 不等于同一根因，对照验证须核对真实失败步骤与断言并隔离环境干扰
 

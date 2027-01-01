@@ -18,6 +18,11 @@ from domain.domain.candidate_defaults import (
     resolve_candidate_window,
 )
 from domain.domain.decision_state_fingerprint import canonical_sha256
+from domain.domain.scheduled_calendar_policy import (
+    REVIEWED_SCHEDULED_YEAR_ANCHORS,
+    validate_native_future_receipt,
+    validate_scheduled_next_year_calendar,
+)
 from domain.domain.expiration_dates import MARKET_TIMEZONES, expiration_market_date
 from domain.domain.fetch_source import (
     is_futu_fetch_source,
@@ -48,6 +53,10 @@ from src.infrastructure.io_utils import atomic_write_json
 from src.application.payload_helpers import required_text
 from src.application.opend_utils import normalize_underlier
 from src.application.opend_market_snapshot_fetching import trading_calendar_dates
+from src.application.scheduled_market_calendar import (
+    build_scheduled_next_year_calendar,
+    reviewed_scheduled_dataset_payload,
+)
 from src.application.market_data_provider import resolve_market_data_provider, provider_by_name, market_data_source
 from src.application.required_data_plan_identity import (
     build_required_data_expected_fetch_contract,
@@ -73,6 +82,266 @@ _ACCOUNT_STATUSES = frozenset(
     {"not_applicable", "ready", "partial", "unavailable"}
 )
 _PLAN_STATUSES = frozenset({"complete", "partial", "failed"})
+_MARKET_TRADE_DATE_TYPES: dict[str, frozenset[str]] = {
+    "HK": frozenset({"WHOLE", "MORNING", "AFTERNOON"}),
+    "US": frozenset({"WHOLE", "MORNING"}),
+}
+_CROSS_YEAR_POLICY_REASONS = frozenset(
+    {
+        "calendar_cross_year_unsupported",
+        "scheduled_next_year_unreviewed",
+        "future_calendar_receipt_incomplete",
+        "future_calendar_rows_invalid",
+        "future_calendar_date_outside_request",
+        "future_calendar_row_invalid",
+        "calendar_day_type_unsupported",
+        "future_calendar_duplicate_date",
+        "future_calendar_source_conflict",
+        "future_calendar_reviewed_dataset_required",
+        "future_calendar_unexpected_reviewed_dataset",
+        "scheduled_next_year_dataset_hash_mismatch",
+        "scheduled_next_year_dataset_payload_invalid",
+        "scheduled_next_year_range_mismatch",
+        "scheduled_next_year_sessions_mismatch",
+        "scheduled_next_year_sessions_hash_mismatch",
+    }
+)
+
+
+def cross_year_calendar_input_hash(
+    *,
+    market: str,
+    start: date,
+    end: date,
+    dates: list[str],
+    current_receipt: Mapping[str, Any],
+    future_receipt: Mapping[str, Any],
+    scheduled_next_year: Mapping[str, Any] | None,
+    reviewed_next_year_dataset: Mapping[str, Any] | None,
+) -> str:
+    payload: dict[str, Any] = {
+        "market": market,
+        "start": start.isoformat(),
+        "end": end.isoformat(),
+        "dates": dates,
+        "current_receipt": {
+            "start": current_receipt["start"],
+            "end": current_receipt["end"],
+            "rows": current_receipt["receipt"]["rows"],
+        },
+        "future_receipt": {
+            "start": future_receipt["start"],
+            "end": future_receipt["end"],
+            "rows": future_receipt["receipt"]["rows"],
+        },
+    }
+    if scheduled_next_year is not None:
+        payload["scheduled_next_year"] = scheduled_next_year
+    if reviewed_next_year_dataset is not None:
+        payload["reviewed_next_year_dataset"] = reviewed_next_year_dataset
+    return canonical_sha256(payload)
+
+
+def _validate_current_year_segment(
+    response: Any,
+    *,
+    market: str,
+    start: date,
+    end: date,
+) -> tuple[list[dict[str, Any]], list[str]]:
+    if (
+        not isinstance(response, Mapping)
+        or type(response.get("retcode")) is not int
+        or response.get("retcode") != 0
+        or response.get("coverage_complete") is not True
+        or response.get("pagination_complete") is not True
+        or type(response.get("page_count")) is not int
+        or response.get("page_count") != 1
+    ):
+        raise ValueError("calendar receipt incomplete")
+    raw_rows = response.get("rows")
+    if hasattr(raw_rows, "to_dict"):
+        raw_rows = raw_rows.to_dict("records")
+    if type(raw_rows) is not list or any(not isinstance(row, Mapping) for row in raw_rows):
+        raise ValueError("provider rows invalid")
+    rows = [dict(row) for row in raw_rows]
+    dates = trading_calendar_dates({**response, "rows": rows}, start=start, end=end, allow_empty=False)
+    if len(dates) != len(rows):
+        raise ValueError("duplicate calendar date")
+    allowed_types = _MARKET_TRADE_DATE_TYPES.get(market)
+    if allowed_types is None:
+        raise ValueError("calendar market invalid")
+    for row in rows:
+        kind = str(row.get("trade_date_type") or "").strip().upper()
+        if kind not in allowed_types:
+            raise ValueError("calendar_day_type_unsupported")
+    return rows, dates
+
+
+def _enrich_adjacent_next_year_calendar(
+    *,
+    provider: Any,
+    gateway: Any,
+    market: str,
+    start: date,
+    end: date,
+    controls: Mapping[str, Any],
+    deadline: float | None,
+    cancelled: Callable[[], bool] | None,
+) -> dict[str, Any]:
+    current_end = date(start.year, 12, 31)
+    future_start = date(end.year, 1, 1)
+    future_end = end
+
+    check_fetch_control(deadline, cancelled)
+    current_raw = provider.get_trading_days_with_receipt(
+        gateway,
+        market=market,
+        start=start.isoformat(),
+        end=current_end.isoformat(),
+        **controls,
+    )
+    check_fetch_control(deadline, cancelled)
+    current_received_at_utc = _utc_iso(datetime.now(timezone.utc))
+    current_rows, current_dates = _validate_current_year_segment(
+        current_raw,
+        market=market,
+        start=start,
+        end=current_end,
+    )
+
+    check_fetch_control(deadline, cancelled)
+    future_raw = provider.get_trading_days_with_receipt(
+        gateway,
+        market=market,
+        start=future_start.isoformat(),
+        end=future_end.isoformat(),
+        **controls,
+    )
+    check_fetch_control(deadline, cancelled)
+    future_received_at_utc = _utc_iso(datetime.now(timezone.utc))
+
+    # Next-year receipt must carry a raw Python list; never coerce DataFrames via to_dict.
+    if (
+        not isinstance(future_raw, Mapping)
+        or type(future_raw.get("retcode")) is not int
+        or future_raw.get("retcode") != 0
+        or future_raw.get("coverage_complete") is not True
+        or future_raw.get("pagination_complete") is not True
+        or type(future_raw.get("page_count")) is not int
+        or future_raw.get("page_count") != 1
+    ):
+        raise ValueError("future_calendar_receipt_incomplete")
+    raw_future_rows = future_raw.get("rows")
+    if type(raw_future_rows) is not list or any(
+        not isinstance(row, Mapping) for row in raw_future_rows
+    ):
+        raise ValueError("future_calendar_rows_invalid")
+    future_rows = [dict(row) for row in raw_future_rows]
+
+    future_segment = {
+        "start": future_start.isoformat(),
+        "end": future_end.isoformat(),
+        "receipt": {
+            "retcode": 0,
+            "coverage_complete": True,
+            "pagination_complete": True,
+            "page_count": 1,
+            "row_count": len(future_rows),
+            "rows": future_rows,
+            "received_at_utc": future_received_at_utc,
+        },
+    }
+
+    if (market, future_start.year) not in REVIEWED_SCHEDULED_YEAR_ANCHORS:
+        raise ValueError("scheduled_next_year_unreviewed")
+    reviewed_dataset = reviewed_scheduled_dataset_payload(market, future_start.year)
+    if reviewed_dataset is None:
+        raise ValueError("scheduled_next_year_unreviewed")
+
+    scheduled_next_year: dict[str, Any] | None = None
+    reviewed_dataset_for_receipt: dict[str, Any] | None = None
+    if not future_rows:
+        future_status, f_start, f_end, _ = validate_native_future_receipt(
+            future_receipt=future_segment,
+            market=market,
+            current_end=current_end,
+            reviewed_dataset=None,
+        )
+        if future_status != "empty" or f_start != future_start or f_end != future_end:
+            raise ValueError("future_calendar_rows_invalid")
+        scheduled_next_year = build_scheduled_next_year_calendar(
+            market=market,
+            year=future_start.year,
+            request_start=future_start,
+            request_end=future_end,
+        )
+        if scheduled_next_year is None:
+            raise ValueError("scheduled_next_year_unreviewed")
+        scheduled_intervals = validate_scheduled_next_year_calendar(
+            scheduled=scheduled_next_year,
+            market=market,
+            expected_year=future_start.year,
+            expected_request_start=future_start,
+            expected_request_end=future_end,
+        )
+        future_dates = sorted({day.isoformat() for day, _, _ in scheduled_intervals})
+    else:
+        future_status, f_start, f_end, future_sessions = validate_native_future_receipt(
+            future_receipt=future_segment,
+            market=market,
+            current_end=current_end,
+            reviewed_dataset=reviewed_dataset,
+        )
+        if future_status != "rows" or f_start != future_start or f_end != future_end:
+            raise ValueError("future_calendar_rows_invalid")
+        future_dates = sorted(future_sessions)
+        reviewed_dataset_for_receipt = reviewed_dataset
+
+    dates = sorted(set(current_dates) | set(future_dates))
+    current_segment = {
+        "start": start.isoformat(),
+        "end": current_end.isoformat(),
+        "receipt": {
+            "retcode": 0,
+            "coverage_complete": True,
+            "pagination_complete": True,
+            "page_count": 1,
+            "row_count": len(current_rows),
+            "rows": current_rows,
+            "received_at_utc": current_received_at_utc,
+        },
+    }
+    receipt_payload: dict[str, Any] = {
+        "retcode": 0,
+        "coverage_complete": True,
+        "pagination_complete": True,
+        "page_count": 2,
+        "row_count": len(current_rows) + len(future_rows),
+        "received_at_utc": _utc_iso(datetime.now(timezone.utc)),
+        "current_receipt": current_segment,
+        "future_receipt": future_segment,
+    }
+    if scheduled_next_year is not None:
+        receipt_payload["scheduled_next_year"] = scheduled_next_year
+    else:
+        receipt_payload["reviewed_next_year_dataset"] = reviewed_dataset_for_receipt
+
+    return {
+        "trading_calendar_status": "ok",
+        "trading_calendar_dates": json.dumps(dates, separators=(",", ":")),
+        "trading_calendar_input_hash": cross_year_calendar_input_hash(
+            market=market,
+            start=start,
+            end=end,
+            dates=dates,
+            current_receipt=current_segment,
+            future_receipt=future_segment,
+            scheduled_next_year=scheduled_next_year,
+            reviewed_next_year_dataset=reviewed_dataset_for_receipt,
+        ),
+        "trading_calendar_receipt": receipt_payload,
+    }
 
 
 class CloseAdviceRequiredDataPlanError(RuntimeError):
@@ -139,27 +408,46 @@ def enrich_close_advice_required_data_plan(
             check_fetch_control(deadline, cancelled)
             try:
                 gateway = gateway_factory(host=host, port=port)
-                if end.year != start.year:
+                if end.year == start.year:
+                    response = provider.get_trading_days_with_receipt(
+                        gateway, market=market, start=start.isoformat(), end=end.isoformat(), **controls,
+                    )
+                    dates = trading_calendar_dates(response, start=start, end=end)
+                    calendar.update({
+                        "trading_calendar_status": "ok",
+                        "trading_calendar_dates": json.dumps(dates, separators=(",", ":")),
+                        "trading_calendar_input_hash": canonical_sha256({
+                            "market": market, "start": start.isoformat(), "end": end.isoformat(), "dates": dates,
+                        }),
+                        "trading_calendar_receipt": {
+                            "retcode": 0, "coverage_complete": True, "pagination_complete": True,
+                            "page_count": 1, "row_count": len(response["rows"]),
+                            "received_at_utc": _utc_iso(datetime.now(timezone.utc)),
+                        },
+                    })
+                elif end.year == start.year + 1:
+                    calendar.update(
+                        _enrich_adjacent_next_year_calendar(
+                            provider=provider,
+                            gateway=gateway,
+                            market=market,
+                            start=start,
+                            end=end,
+                            controls=controls,
+                            deadline=deadline,
+                            cancelled=cancelled,
+                        )
+                    )
+                else:
                     raise ValueError("calendar_cross_year_unsupported")
-                response = provider.get_trading_days_with_receipt(
-                    gateway, market=market, start=start.isoformat(), end=end.isoformat(), **controls,
-                )
-                dates = trading_calendar_dates(response, start=start, end=end)
-                calendar.update({
-                    "trading_calendar_status": "ok",
-                    "trading_calendar_dates": json.dumps(dates, separators=(",", ":")),
-                    "trading_calendar_input_hash": canonical_sha256({
-                        "market": market, "start": start.isoformat(), "end": end.isoformat(), "dates": dates,
-                    }),
-                    "trading_calendar_receipt": {
-                        "retcode": 0, "coverage_complete": True, "pagination_complete": True,
-                        "page_count": 1, "row_count": len(response["rows"]),
-                        "received_at_utc": _utc_iso(datetime.now(timezone.utc)),
-                    },
-                })
             except Exception as exc:
-                calendar["trading_calendar_reason"] = ("calendar_cross_year_unsupported" if end.year != start.year
-                                                       else f"calendar_unavailable:{type(exc).__name__}")
+                check_fetch_control(deadline, cancelled)
+                if end.year != start.year and end.year != start.year + 1:
+                    calendar["trading_calendar_reason"] = "calendar_cross_year_unsupported"
+                elif end.year == start.year + 1 and isinstance(exc, ValueError) and str(exc) in _CROSS_YEAR_POLICY_REASONS:
+                    calendar["trading_calendar_reason"] = str(exc)
+                else:
+                    calendar["trading_calendar_reason"] = f"calendar_unavailable:{type(exc).__name__}"
             check_fetch_control(deadline, cancelled)
             rights = {"quote_rights_status": "unavailable", "quote_rights_market": market,
                       "quote_rights_underlier": "UNKNOWN", "quote_rights_option": "UNKNOWN"}
@@ -1018,6 +1306,7 @@ __all__ = [
     "PLAN_FILE_NAME",
     "account_requirement_index",
     "close_advice_market_date",
+    "cross_year_calendar_input_hash",
     "build_close_advice_required_data_plan",
     "finalize_close_advice_required_data_plan",
     "load_close_advice_required_data_plan",
