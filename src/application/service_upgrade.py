@@ -5068,7 +5068,6 @@ def _ensure_release_runtime(
     include_longbridge: bool = False,
 ) -> dict[str, Any]:
     del previous_dir
-    _runtime_readiness(release_dir=target_dir)
     if _is_runtime_bundle(target_dir):
         runtime_bundle.load_manifest(target_dir, verify_files=True)
         selected = [
@@ -5089,6 +5088,7 @@ def _ensure_release_runtime(
         if result.get("ok") is not True:
             raise RuntimePrepareError("bundled runtime validation failed", runtime_prepare=result)
         return {**result, "installer": "runtime_bundle", "python": str(_release_python(target_dir))}
+    _runtime_readiness(release_dir=target_dir)
     cache = cache_root or default_upgrade_cache_root(target_dir)
     release_venv = target_dir / ".venv"
     release_python = _release_python(target_dir)
