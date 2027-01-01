@@ -694,3 +694,29 @@ def test_load_latest_manifests_accepts_matching_optional_run_fields_and_cli_e2e(
     )
     assert bad.returncode != 0
     assert "unexpected or mixed run_id" in bad.stderr
+
+
+def test_testnodedown_handles_crashed_worker_without_workeroutput(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    _, owner, _ = _diagnostic_receipt(tmp_path, monkeypatch, enabled=False)
+    owner.collected = None
+    owner.selected = []
+    # Crashed xdist WorkerController has no workeroutput attribute at all.
+    crashed_node = SimpleNamespace()
+    owner.pytest_testnodedown(crashed_node, error="Not properly terminated")
+    assert owner.workers == 1
+    assert owner.errors == ["worker failed or omitted collection receipt"]
+    assert owner.collected is None
+
+    # Even if error is falsy, a missing workeroutput must not raise AttributeError.
+    owner.pytest_testnodedown(SimpleNamespace(), error=None)
+    assert owner.workers == 2
+    assert len(owner.errors) == 2
+
+    # When error is truthy and workeroutput is present, do not accept its receipt.
+    node_with_output = SimpleNamespace(workeroutput={"ci_collection": (["a"], ["a"])})
+    owner.pytest_testnodedown(node_with_output, error="worker error")
+    assert owner.workers == 3
+    assert len(owner.errors) == 3
+    assert owner.collected is None
