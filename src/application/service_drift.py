@@ -589,11 +589,7 @@ def _build_drift(ctx: dict[str, Any]) -> dict[str, Any]:
             name for name in sorted(expected_files)
             if name in installed and name.endswith(".timer")
         ]
-        probe_units.extend(
-            name for name in sorted(RETIRED_AUTO_UPGRADE_UNITS)
-            if name.endswith((".timer", ".service")) and name not in probe_units
-        )
-        ctx = {**ctx, "systemd_properties": _systemd_properties(probe_units)}
+        ctx = {**ctx, "systemd_properties": _systemd_properties(probe_units, use_cache=False)}
     missing_profile_units = sorted(set(expected_services) - set(profile_services))
     extra_profile_units = sorted(set(profile_services) - set(expected_services))
     missing_installed_units = sorted(set(expected_files) - set(installed_units))
@@ -1912,7 +1908,7 @@ def _retired_unit_still_loaded_in_manager(
 ) -> bool:
     """Return True when systemd still reports a retired unit as loaded/enabled/active or cannot be verified absent."""
     properties = ctx.get("systemd_properties", {})
-    if name in properties:
+    if name in properties and "LoadState" in properties[name]:
         fields = {str(k): str(v).strip().lower() for k, v in properties[name].items()}
     else:
         show_res = _run_systemctl(

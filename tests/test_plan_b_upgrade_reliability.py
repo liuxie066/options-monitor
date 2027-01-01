@@ -5064,3 +5064,263 @@ def test_superseded_legacy_manifests_pass_upgrade_preview_verify_and_cleanup(
     )
     assert clean_after["ok"] is True, clean_after
     assert clean_after["status"] != "pending_upgrade_recovery_required"
+
+
+# ---------------------------------------------------------------------------
+# Linux live systemd prefetch without LoadState & uncached drift reads
+# ---------------------------------------------------------------------------
+
+
+def test_live_linux_build_drift_retired_units_not_false_positive_without_load_state(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import src.application.service_drift as sd
+    from src.application.service_deploy import RETIRED_AUTO_UPGRADE_UNITS
+
+    repo = tmp_path / "repo"
+    runtime = tmp_path / "runtime"
+    systemd_root = tmp_path / "systemd"
+    repo.mkdir()
+    runtime.mkdir()
+    systemd_root.mkdir()
+
+    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
+    (runtime / "service.profile.json").write_text(
+        next(item["content"] for item in bundle["files"] if item["relative_path"] == "service.profile.json"),
+        encoding="utf-8",
+    )
+    _write_systemd_units_from_bundle(bundle, systemd_root)
+
+    retired_systemd_units = sorted(
+        name for name in RETIRED_AUTO_UPGRADE_UNITS if name.endswith((".timer", ".service"))
+    )
+    seen_probe_units: list[list[str]] = []
+    show_calls: list[list[str]] = []
+
+    def _fake_systemd_properties(names: list[str], **_kwargs: Any) -> dict[str, dict[str, str]]:
+        seen_probe_units.append(list(names))
+        result: dict[str, dict[str, str]] = {}
+        for name in names:
+            if name in retired_systemd_units:
+                # Matches real Linux _SYSTEMD_STATUS_FIELDS (Id,ActiveState,UnitFileState,Result,ExecMainStatus):
+                # LoadState is intentionally absent.
+                result[name] = {
+                    "Id": name,
+                    "ActiveState": "inactive",
+                    "UnitFileState": "",
+                    "Result": "success",
+                    "ExecMainStatus": "0",
+                }
+            else:
+                result[name] = {
+                    "Id": name,
+                    "ActiveState": "active",
+                    "UnitFileState": "enabled",
+                    "Result": "success",
+                    "ExecMainStatus": "0",
+                }
+        return result
+
+    def _fake_subprocess_run(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = [str(part) for part in command]
+        show_calls.append(cmd)
+        assert cmd[:4] == [
+            "systemctl",
+            "show",
+            "--property=LoadState,UnitFileState,ActiveState",
+            "--",
+        ], cmd
+        assert cmd[4] in retired_systemd_units
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n",
+            stderr="",
+        )
+
+    monkeypatch.setattr(sd, "_live_systemctl_enabled", lambda _ctx: True)
+    monkeypatch.setattr(sd, "_systemd_properties", _fake_systemd_properties)
+    monkeypatch.setattr(sd.subprocess, "run", _fake_subprocess_run)
+
+    # Do NOT pass run_cmd so run_cmd_injected=False exercises the real Linux prefetch path.
+    out = sd.service_drift(
+        repo_root=repo,
+        runtime_root=runtime,
+        systemd_unit_root=systemd_root,
+        confirm=False,
+    )
+    assert out["retired_still_loaded_units"] == [], out
+    assert out["summary"]["ok"] is True, out
+    assert len(seen_probe_units) == 1
+    assert not (set(seen_probe_units[0]) & set(retired_systemd_units))
+    assert sorted(cmd[4] for cmd in show_calls) == retired_systemd_units
+
+
+def test_retired_unit_still_loaded_falls_back_when_prefetched_properties_lack_load_state() -> None:
+    from src.application.service_drift import _retired_unit_still_loaded_in_manager
+
+    unit_name = "options-monitor-upgrade.timer"
+    base_ctx = {
+        "profile": {},
+        "systemd_properties": {
+            unit_name: {
+                "Id": unit_name,
+                "ActiveState": "inactive",
+                "UnitFileState": "",
+                "Result": "success",
+                "ExecMainStatus": "0",
+            }
+        },
+    }
+
+    # 1. Missing LoadState in prefetched dict falls back to systemctl show and allows absent unit.
+    calls: list[list[str]] = []
+
+    def _not_found_runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = [str(part) for part in command]
+        calls.append(cmd)
+        return subprocess.CompletedProcess(
+            cmd,
+            0,
+            stdout="LoadState=not-found\nUnitFileState=\nActiveState=inactive\n",
+            stderr="",
+        )
+
+    assert _retired_unit_still_loaded_in_manager(base_ctx, unit_name, run_cmd=_not_found_runner) is False
+    assert calls == [["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState", "--", unit_name]]
+
+    # 2. Fallback strictly blocks loaded/error/masked/bad-setting/stub/missing/empty LoadState.
+    blocking_outputs = [
+        "LoadState=loaded\nUnitFileState=disabled\nActiveState=inactive\n",
+        "LoadState=error\nUnitFileState=\nActiveState=inactive\n",
+        "LoadState=masked\nUnitFileState=masked\nActiveState=inactive\n",
+        "LoadState=bad-setting\nUnitFileState=\nActiveState=inactive\n",
+        "LoadState=stub\nUnitFileState=\nActiveState=inactive\n",
+        "UnitFileState=\nActiveState=inactive\n",
+        "LoadState=\nUnitFileState=\nActiveState=inactive\n",
+    ]
+    for stdout in blocking_outputs:
+        blocking_calls: list[list[str]] = []
+
+        def _blocking_runner(
+            command: list[str],
+            *,
+            _stdout: str = stdout,
+            _log: list[list[str]] = blocking_calls,
+            **_kwargs: Any,
+        ) -> subprocess.CompletedProcess[str]:
+            cmd = [str(part) for part in command]
+            _log.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, stdout=_stdout, stderr="")
+
+        assert _retired_unit_still_loaded_in_manager(base_ctx, unit_name, run_cmd=_blocking_runner) is True, stdout
+        assert blocking_calls == [
+            ["systemctl", "show", "--property=LoadState,UnitFileState,ActiveState", "--", unit_name]
+        ]
+
+    # 3. Explicitly injected dict WITH LoadState is honored without invoking systemctl.
+    def _never_called(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        raise AssertionError(f"unexpected subprocess call: {command}")
+
+    assert (
+        _retired_unit_still_loaded_in_manager(
+            {
+                "profile": {},
+                "systemd_properties": {
+                    unit_name: {"LoadState": "not-found", "UnitFileState": "", "ActiveState": "inactive"}
+                },
+            },
+            unit_name,
+            run_cmd=_never_called,
+        )
+        is False
+    )
+    assert (
+        _retired_unit_still_loaded_in_manager(
+            {
+                "profile": {},
+                "systemd_properties": {
+                    unit_name: {"LoadState": "", "UnitFileState": "", "ActiveState": "inactive"}
+                },
+            },
+            unit_name,
+            run_cmd=_never_called,
+        )
+        is True
+    )
+
+
+def test_build_drift_requests_uncached_systemd_properties(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import src.application.service_deploy as sdep
+    import src.application.service_drift as sd
+
+    repo = tmp_path / "repo"
+    runtime = tmp_path / "runtime"
+    systemd_root = tmp_path / "systemd"
+    repo.mkdir()
+    runtime.mkdir()
+    systemd_root.mkdir()
+
+    bundle = _render_bundle(repo, runtime, accounts=["lx"], markets=["us"])
+    (runtime / "service.profile.json").write_text(
+        next(item["content"] for item in bundle["files"] if item["relative_path"] == "service.profile.json"),
+        encoding="utf-8",
+    )
+    _write_systemd_units_from_bundle(bundle, systemd_root)
+
+    target_timer = "options-monitor-tick-us.timer"
+    unit_states: dict[str, dict[str, str]] = {
+        target_timer: {"UnitFileState": "disabled", "ActiveState": "inactive", "LoadState": "loaded"},
+    }
+    stateful_runner = _stateful_systemd_runner(unit_states=unit_states, unit_root=systemd_root)
+
+    def _batch_show_runner(command: list[str], **_kwargs: Any) -> subprocess.CompletedProcess[str]:
+        cmd = [str(part) for part in command]
+        sep_idx = cmd.index("--")
+        names = cmd[sep_idx + 1 :]
+        sections: list[str] = []
+        for name in names:
+            st = unit_states.get(name, {"UnitFileState": "enabled", "ActiveState": "active"})
+            sections.append(
+                "\n".join(
+                    [
+                        f"Id={name}",
+                        f"ActiveState={st.get('ActiveState', 'active')}",
+                        f"UnitFileState={st.get('UnitFileState', 'enabled')}",
+                        "Result=success",
+                        "ExecMainStatus=0",
+                    ]
+                )
+            )
+        return subprocess.CompletedProcess(cmd, 0, stdout="\n\n".join(sections) + "\n", stderr="")
+
+    recorded_kwargs: list[dict[str, Any]] = []
+    real_systemd_properties = sdep._systemd_properties
+
+    def _spy_systemd_properties(names: list[str], **kwargs: Any) -> dict[str, dict[str, str]]:
+        recorded_kwargs.append(dict(kwargs))
+        return real_systemd_properties(names, run_cmd=_batch_show_runner, **kwargs)
+
+    monkeypatch.setattr(sd, "_live_systemctl_enabled", lambda _ctx: True)
+    monkeypatch.setattr(sd, "_systemd_properties", _spy_systemd_properties)
+    monkeypatch.setattr(sd.subprocess, "run", stateful_runner)
+
+    # Inside an active _service_status_read_scope, after=_build_drift(initial) must NOT reuse stale before cache.
+    with sdep._service_status_read_scope():
+        out = sd.service_drift(
+            repo_root=repo,
+            runtime_root=runtime,
+            systemd_unit_root=systemd_root,
+            confirm=True,
+        )
+
+    assert len(recorded_kwargs) >= 2
+    assert all(call.get("use_cache") is False for call in recorded_kwargs), recorded_kwargs
+    assert out["before"]["activation_states"][target_timer] == "disabled"
+    assert out["activation_states"][target_timer] == "enabled"
+    assert out["active_states"][target_timer] == "active"
+    assert out["summary"]["ok"] is True, out
