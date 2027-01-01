@@ -9,7 +9,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from src.application.wheel import capacity
-from src.infrastructure import futu_gateway as gateway
+from src.adapters.futu import gateway as gateway
 
 
 class WorkerSDK:

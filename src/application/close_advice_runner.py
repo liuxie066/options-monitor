@@ -74,7 +74,11 @@ from src.application.close_advice_required_data import (
 )
 from src.application.position_advice_inputs import advice_position_key, position_economics_sha256, aware_time
 from src.application.close_advice_display import v4_close_lines
-from src.application.position_advice_evidence import current_position_advice_evidence, QUOTE_RIGHTS_FIELDS
+from src.application.position_advice_evidence import (
+    QUOTE_RIGHTS_FIELDS,
+    current_position_advice_evidence,
+    quote_rights_proven,
+)
 from src.application.position_advice_plugin import evaluate_close_advice, position_advice_plugin_status, require_position_advice_plugin, PositionAdviceUnavailableError
 from src.application.source_receipts import sha256_bytes
 from src.application.short_put_roll import evaluate_frozen_position_roll
@@ -1531,9 +1535,15 @@ def _roll_quote_refresh(
         if isinstance(refreshed.get("market_state"), Mapping)
         else {}
     )
-    quote_rights_by_market = (
-        refreshed.get("quote_rights")
-        if isinstance(refreshed.get("quote_rights"), Mapping)
+    quote_rights_by_symbol = (
+        refreshed.get("quote_rights_by_symbol")
+        if isinstance(refreshed.get("quote_rights_by_symbol"), Mapping)
+        else {}
+    )
+    has_symbol_reasons = isinstance(refreshed.get("reason_codes_by_symbol"), Mapping)
+    reason_codes_by_symbol = (
+        refreshed.get("reason_codes_by_symbol")
+        if has_symbol_reasons
         else {}
     )
     refresh_reasons = [
@@ -1541,6 +1551,11 @@ def _roll_quote_refresh(
     ]
     for target, keys, age in pending:
         symbol = str(target["symbol"])
+        symbol_reasons = (
+            [str(reason) for reason in reason_codes_by_symbol.get(symbol) or [] if str(reason)]
+            if has_symbol_reasons
+            else list(refresh_reasons)
+        )
         overlaid = 0
         observations: list[datetime] = []
         for row in rows_by_symbol.get(symbol) or []:
@@ -1563,13 +1578,13 @@ def _roll_quote_refresh(
                     observations.append(value)
         if overlaid == 0:
             status = "unavailable"
-            reasons = [*refresh_reasons, "quote_refresh_unmatched_contracts"]
+            reasons = [*symbol_reasons, "quote_refresh_unmatched_contracts"]
         elif overlaid < len(keys):
             status = "partial"
-            reasons = [*refresh_reasons, "quote_refresh_partial"]
+            reasons = [*symbol_reasons, "quote_refresh_partial"]
         else:
             status = "refreshed"
-            reasons = list(refresh_reasons)
+            reasons = list(symbol_reasons)
         refreshed_observed = min(observations) if observations else None
         if overlaid and (
             refreshed_observed is None
@@ -1589,11 +1604,51 @@ def _roll_quote_refresh(
             "contracts_refreshed": overlaid,
             "reason_codes": sorted(set(reasons)),
         }
+        symbol_market_state = market_state_by_symbol.get(symbol)
+        symbol_quote_rights = quote_rights_by_symbol.get(symbol)
+        unavailable_rights = {
+            "quote_rights_status": "unavailable",
+            "quote_rights_market": _market_for_symbol(symbol),
+            "quote_rights_underlier": "UNKNOWN",
+            "quote_rights_option": "UNKNOWN",
+            "quote_rights_received_at_utc": None,
+        }
+        unavailable_state = {
+            "market_state_after_snapshot": None,
+            "market_state_received_at_utc": None,
+        }
         if overlaid:
             receipts[symbol] = {
-                **(market_state_by_symbol.get(symbol) or {}),
-                **(quote_rights_by_market.get(_market_for_symbol(symbol)) or {}),
+                **(
+                    dict(symbol_market_state)
+                    if isinstance(symbol_market_state, Mapping) and symbol_market_state
+                    else unavailable_state
+                ),
+                **(
+                    dict(symbol_quote_rights)
+                    if isinstance(symbol_quote_rights, Mapping) and symbol_quote_rights
+                    else unavailable_rights
+                ),
             }
+        else:
+            has_new_rights = isinstance(symbol_quote_rights, Mapping) and bool(symbol_quote_rights)
+            rights_invalidated = (
+                "quote_refresh_route_mismatch" in symbol_reasons
+                or "quote_refresh_rights_unavailable" in symbol_reasons
+                or (
+                    has_new_rights
+                    and not quote_rights_proven(
+                        symbol_quote_rights,
+                        market=_market_for_symbol(symbol),
+                    )
+                )
+            )
+            if rights_invalidated:
+                receipts[symbol] = (
+                    dict(symbol_quote_rights)
+                    if has_new_rights
+                    else unavailable_rights
+                )
     return evidence, receipts
 
 

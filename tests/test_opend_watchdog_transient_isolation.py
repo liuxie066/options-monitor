@@ -21,7 +21,7 @@ from src.application.tick_account_execution import TickAccountExecutionOutcome
 from src.application.tick_brief_preparation import TickBriefPreparation
 from src.application.tick_guard_flow import TickGuardRequest, run_tick_guard_flow
 from src.application.tick_notification_flow import TickNotificationOutcome
-from src.infrastructure import futu_gateway, opend_watchdog
+from src.adapters.futu import gateway as futu_gateway, watchdog as opend_watchdog
 
 
 def _dual_account_cfg(*, include_quote: bool = True, alert_threshold: int = 1) -> dict:
@@ -1816,9 +1816,9 @@ def test_p1_6_fetch_control_cancel_and_deadline_propagate_without_account_fault_
             last_runs.append((acct, payload))
 
     if kind == "cancelled":
-        runner = partial(external_services.run_opend_watchdog, cancelled=lambda: True)
+        runner = partial(opend_watchdog.run_opend_watchdog, cancelled=lambda: True)
     else:
-        runner = partial(external_services.run_opend_watchdog, deadline=time.monotonic() - 1.0)
+        runner = partial(opend_watchdog.run_opend_watchdog, deadline=time.monotonic() - 1.0)
 
     with pytest.raises(_FetchControlTimeout):
         run_multi_tick_watchdog(
@@ -2947,15 +2947,15 @@ def test_r2_p2_4_real_broker_futu_plugin_and_futu_gateway_preserve_original_and_
     monkeypatch, caplog
 ) -> None:
     """Real broker-futu plugin and FutuGateway.close() must never mask original/control errors or swallow close errors."""
-    from src.application.plugins import broker_futu
+    from src.adapters.futu import broker_futu
     from src.infrastructure.fetch_control import _FetchControlTimeout
 
     loaded_plugin_path = Path(str(broker_futu.__file__))
     repo_plugin_path = (
         Path(__file__).resolve().parents[1]
         / "src"
-        / "application"
-        / "plugins"
+        / "adapters"
+        / "futu"
         / "broker_futu"
         / "__init__.py"
     )
@@ -3791,7 +3791,7 @@ def test_r4_p1_3_missing_broker_futu_plugin_keeps_legacy_global_phone_verify_mar
     quiet = lambda *a, **k: None
 
     # Only market-opend installed; broker-futu absent -> quote probe passes, brokers skipped -> marker MUST stay.
-    monkeypatch.setattr(mtw, "plugin_installed", lambda pid: pid == "market-opend")
+    monkeypatch.setattr("src.application.plugin_runtime.plugin_installed", lambda pid: pid == "market-opend")
     probed_without_plugin: list[tuple[str, int]] = []
     out_no_broker = run_tick_guard_flow(
         TickGuardRequest(
@@ -3819,7 +3819,7 @@ def test_r4_p1_3_missing_broker_futu_plugin_keeps_legacy_global_phone_verify_mar
     assert opend_guard.is_opend_phone_verify_pending(tmp_path) is True
 
     # Once broker-futu is installed and all 3 probes (quote + lx + sy) pass -> legacy global marker IS cleared.
-    monkeypatch.setattr(mtw, "plugin_installed", lambda pid: pid in {"market-opend", "broker-futu"})
+    monkeypatch.setattr("src.application.plugin_runtime.plugin_installed", lambda pid: pid in {"market-opend", "broker-futu"})
     probed_with_plugin: list[tuple[str, int]] = []
     out_full = run_tick_guard_flow(
         TickGuardRequest(
@@ -6240,7 +6240,7 @@ def test_r10_p1_2_mixed_2fa_and_login_expired_vs_transient_trade_not_logged_in(
     3) Bare 'trade not logged in' (including FutuGateway's AUTH_EXPIRED wrapper and raw 'AUTH_EXPIRED: OpenD trade not logged in') -> stays transient OPEND_TRD_NOT_LOGINED and retries normally.
     """
     from src.application import service_upgrade
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import gateway as futu_gateway
 
     monkeypatch.setattr(opend_watchdog, "port_open", lambda *_a, **_k: True)
     monkeypatch.setattr(opend_watchdog, "wait_fetch_control", lambda *_a, **_k: None)
@@ -6324,7 +6324,7 @@ def test_r10_p1_2_mixed_2fa_and_login_expired_vs_transient_trade_not_logged_in(
         now = {"t": 0.0}
 
         def _fake_run_cmd(cmd, **kwargs):
-            if "src.infrastructure.opend_watchdog" not in cmd:
+            if "src.adapters.futu.watchdog" not in cmd:
                 return subprocess.CompletedProcess(cmd, 0, "ok", "")
             p = payloads[min(idx["i"], len(payloads) - 1)]
             idx["i"] += 1
@@ -6340,6 +6340,8 @@ def test_r10_p1_2_mixed_2fa_and_login_expired_vs_transient_trade_not_logged_in(
             "services": [{"name": service}],
             "opend": {"services": [{"service_name": service, "host": "127.0.0.1", "port": 11111}]},
         }
+        (tmp_path / "src/adapters/futu").mkdir(parents=True, exist_ok=True)
+        (tmp_path / "src/adapters/futu/watchdog.py").write_text("# fixture watchdog\n", encoding="utf-8")
         operations: list[dict] = []
         res = service_upgrade._post_upgrade_service_health(
             profile=profile,

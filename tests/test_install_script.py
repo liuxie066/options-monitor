@@ -75,7 +75,7 @@ for arg in "$@"; do
 done
 mkdir -p "$dest/requirements" "$dest/constraints" "$dest/src/application/bot" "$dest/scripts"
 mkdir -p "$dest/src/application/plugins/pm" "$dest/src/application/plugins/feishu" "$dest/src/application/plugins/wechat"
-mkdir -p "$dest/src/application/plugins/market_opend" "$dest/src/application/plugins/broker_futu" "$dest/src/application/plugins/broker_longbridge"
+mkdir -p "$dest/src/adapters/futu/market_opend" "$dest/src/adapters/futu/broker_futu" "$dest/src/adapters/longbridge"
 mkdir -p "$dest/domain/domain/position_advice"
 mkdir -p "$dest/.agents/skills/private" "$dest/src/nested" "$dest/.git"
 printf 'Private developer instructions\n' > "$dest/AGENTS.md"
@@ -87,16 +87,21 @@ printf 'Git metadata required by update\n' > "$dest/.git/config"
 : > "$dest/src/application/__init__.py"
 : > "$dest/src/application/bot/__init__.py"
 : > "$dest/src/application/plugins/__init__.py"
+: > "$dest/src/adapters/__init__.py"
+: > "$dest/src/adapters/futu/__init__.py"
+: > "$dest/src/adapters/futu/market_opend/__init__.py"
+: > "$dest/src/adapters/futu/broker_futu/__init__.py"
+: > "$dest/src/adapters/longbridge/__init__.py"
 : > "$dest/domain/__init__.py"
 : > "$dest/domain/domain/__init__.py"
-for p in pm feishu wechat market_opend broker_futu broker_longbridge; do
+for p in pm feishu wechat; do
   : > "$dest/src/application/plugins/$p/__init__.py"
 done
 : > "$dest/src/application/plugins/pm/client.py"
 : > "$dest/src/application/plugins/feishu/bot.py"
 : > "$dest/src/application/plugins/feishu/ws_client.py"
 : > "$dest/src/application/plugins/wechat/ilink_client.py"
-: > "$dest/src/application/plugins/market_opend/upgrade.py"
+: > "$dest/src/adapters/futu/market_opend/upgrade.py"
 : > "$dest/domain/domain/position_advice/__init__.py"
 : > "$dest/domain/domain/position_advice/policy.py"
 cat > "$dest/src/application/plugin_runtime.py" <<'PYRT'
@@ -108,9 +113,9 @@ PLUGIN_CATALOG = {
         "position-advice": {"delivery": "builtin", "distribution": "om-position-advice-plugin", "module": "domain.domain.position_advice", "submodules": ("policy",)},
         "feishu": {"delivery": "builtin", "distribution": "om-feishu-channel-plugin", "module": "src.application.plugins.feishu", "submodules": ("bot", "ws_client")},
         "wechat": {"delivery": "builtin", "distribution": "om-wechat-channel-plugin", "module": "src.application.plugins.wechat", "submodules": ("ilink_client",)},
-        "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.application.plugins.market_opend", "kind": "market", "submodules": ("upgrade",)},
-        "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.application.plugins.broker_futu", "kind": "broker"},
-        "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.application.plugins.broker_longbridge", "kind": "broker"},
+        "market-opend": {"delivery": "builtin", "distribution": "om-market-opend-plugin", "module": "src.adapters.futu.market_opend", "kind": "market", "submodules": ("upgrade",)},
+        "broker-futu": {"delivery": "builtin", "distribution": "om-broker-futu-plugin", "module": "src.adapters.futu.broker_futu", "kind": "broker"},
+        "broker-longbridge": {"delivery": "builtin", "distribution": "om-broker-longbridge-plugin", "module": "src.adapters.longbridge", "kind": "broker"},
     },
 }
 PLUGINS = PLUGIN_CATALOG["plugins"]

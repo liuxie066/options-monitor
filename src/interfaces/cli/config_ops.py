@@ -220,9 +220,9 @@ def handle_config_command(
                     markets.add(related_market)
                     resolved_paths.append(resolved)
                     loaded.append((related_market.lower() or None, path, cfg))
-                from src.application.futu_routing_audit import build_futu_routing_audit
+                from src.application.provider_admission import build_provider_routing_audit
 
-                audit = build_futu_routing_audit(loaded)
+                audit = build_provider_routing_audit(configs=loaded)
                 result["futu_routing_audit"] = audit
                 result["ok"] = bool(result.get("ok", True) and audit["ok"])
             return build_response(
@@ -263,9 +263,9 @@ def handle_config_command(
             markets.add(related_market)
             resolved_paths.append(resolved)
             loaded.append((related_market.lower() or None, path, cfg))
-        from src.application.futu_routing_audit import build_futu_routing_audit
+        from src.application.provider_admission import build_provider_routing_audit
 
-        audit = build_futu_routing_audit(loaded)
+        audit = build_provider_routing_audit(configs=loaded)
         result["futu_routing_audit"] = audit
         result["ok"] = bool(result.get("ok", True) and audit["ok"])
         return result

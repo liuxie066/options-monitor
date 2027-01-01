@@ -26,6 +26,7 @@ Workflow: `.github/workflows/guardrails.yml`
 - Docs check: forbid treating `config.json` / `config.scheduled` / `config.market_*` as OM runtime entry, require the living-doc authority graph and local Markdown document targets to remain present, and reject missing repository paths or explicit Python module symbols in indexed living docs
 - Runtime config tracking check: forbid committing root runtime configs such as `config.us.json` / `config.hk.json`; commit only templates under `configs/examples/`
 - Sensitive artifact check: reject high-confidence provider credentials, private keys, credentialed URLs, known private runtime/financial/email fingerprints, and literal personal home or mounted-volume paths without printing the blocked value
+- Provider & ports layer boundaries check: run `scripts/guardrails_check.py --check-provider-boundaries` in a single AST pass (`<= 1` `ast.parse` per `.py` file under `src/` and `domain/`) to enforce pure-stdlib `src/ports/`, `domain/` isolation, core confinement of `src.adapters`/`src.providers`/vendor SDKs/`RETIRED_PROVIDER_MODULES`/vendor `require_plugin` IDs to explicit composition roots and allowlists, bilateral `futu <-> longbridge` isolation, zero retired compatibility shells on disk, `fetch_control` import ownership, and empty stale whitelists
 - Public surface check: compare the declared public names of `src/`, `domain/` and `scripts/` against the merge base of the pull request and reject any name that disappeared without a recorded retirement
 - Lint: run `python -m ruff check .`
 - Dependency graph: run `scripts/generate_dependency_graph.py --check` in the unconditional fast checks job; `make lint` also runs it locally
@@ -49,7 +50,17 @@ Four workers overlap independent test files, `loadfile` keeps each test module i
 
 The dependency declaration and exact version pin live in `requirements/dev.txt` and `constraints/dev.txt`; the workflow owns the required invocation.
 
-The retired-column registry tests share one module-scoped scan of the unchanged source tree; planted-input scans and the CLI check stay independent. Performance-query HTTP tests use a shorter server shutdown polling interval while preserving real requests, request timeouts, and thread cleanup assertions.
+The retired-column registry tests share one module-scoped scan of the unchanged source tree; planted-input scans and the CLI check stay independent. The provider-layer boundary tests (`tests/test_provider_layer_boundaries.py`) likewise share one module-scoped single-pass `scan_provider_boundaries(ROOT)` across the unchanged repository guards while keeping planted `tmp_path` negative tests and CLI subprocess checks independent. Performance-query HTTP tests use a shorter server shutdown polling interval while preserving real requests, request timeouts, and thread cleanup assertions.
+
+### Provider & Ports Layer Boundaries
+
+`scripts/guardrails_check.py --check-provider-boundaries` scans `src/` and `domain/` once via `scan_provider_boundaries` (at most one `ast.parse` per `.py` file) and feeds all architectural boundary rules from that immutable `ProviderBoundaryScan`:
+
+- **Pure-leaf `src/ports/`**: stdlib + `__future__` + intra-`src.ports` imports only; forbids internal/third-party imports (including relative escapes), dynamic imports/plugin admission (literal or non-literal), and vendor-specific identifiers.
+- **`domain/` isolation**: forbids `src`, `scripts`, `plugins`, vendor SDK/module prefixes, and any `require_plugin` call (literal or non-literal).
+- **Core (`src/application/`, `src/interfaces/`, `src/infrastructure/`)**: forbids direct `src.adapters` (except `src/application/provider_admission.py`), `src.providers`, 30 `RETIRED_PROVIDER_MODULES` (imports and on-disk shells), `fetch_control` via `futu_gateway`, direct `futu`/`longbridge` SDKs (except the direct body of `src/application/plugin_runtime.py::validate_longbridge_sdk` for `longbridge` only — nested `def`/`async def`/`class` bodies do not inherit this exception), and direct vendor `require_plugin` IDs (`broker-futu`, `market-opend`, `broker-longbridge`; allowlisted only in `provider_admission.py` and narrowly `market-opend` in `opend_upgrade_receipt.py`). `src/application/plugins/*` remains exempt only in the legacy in-place whitelist edges, not for direct adapter/SDK/vendor-ID access.
+- **Bilateral adapter isolation**: `src/adapters/longbridge/` forbids `futu`/`opend` modules and `broker-futu`/`market-opend`; `src/adapters/futu/` forbids `longbridge` modules and `broker-longbridge`.
+- **Static non-goals & complementary gates**: the scanner uses flat file-level import-alias sets and static definition-body boundaries; it deliberately does not implement a Python lexical-scope, closure-rebinding, or control-flow interpreter (`try`/`except` normal-import preemption, loop-`else` rebinding, builtin `__import__` rebinding aliases, or dynamic string reflection). Runtime boundaries and cycle freedom are complemented by `scripts/generate_dependency_graph.py --check` (`cycles=0`) and `tests/test_ports_contracts.py::test_cold_start_ports_and_admission_zero_sdk_and_zero_pandas`.
 
 ### Declared public surface
 

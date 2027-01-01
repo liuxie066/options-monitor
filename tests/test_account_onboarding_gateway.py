@@ -7,7 +7,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from src.infrastructure import futu_gateway as mod
+from src.adapters.futu import gateway as mod
 
 
 @pytest.fixture
@@ -176,7 +176,7 @@ def test_hk_real_metadata_scope_does_not_borrow_simulate_us_account(sdk):
 
 @pytest.mark.parametrize("failure", [KeyboardInterrupt, TimeoutError])
 def test_cancel_or_query_timeout_closes_sdk_in_application_facade(sdk, failure):
-    from src.application.futu_doctor import discover_account_candidates
+    from src.adapters.futu.doctor import discover_account_candidates
 
     sdk.query_error = failure()
     if failure is KeyboardInterrupt:

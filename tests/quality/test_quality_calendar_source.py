@@ -9,12 +9,12 @@ from types import SimpleNamespace
 import pytest
 
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
-from src.application.quality import opend_position_adapter as adapter_module
+from src.adapters.futu import position_adapter as adapter_module
 from src.application.quality import service as service_module
 from src.application.quality.gate import QualityGateBlocked, assert_quality_allows
-from src.application.quality.opend_position_adapter import OpenDOptionPositionAdapter
+from src.adapters.futu.position_adapter import OpenDOptionPositionAdapter
 from src.application.quality.service import OMQualityService
-from src.infrastructure.futu_gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
+from src.adapters.futu.gateway import FutuGateway, _FutuAPIBackend, _FutuAPIClient
 from src.infrastructure.quality.artifact_repository import QualityArtifactRepository
 from src.infrastructure.quality.control_state_repository import QualityControlStateRepository
 from src.interfaces.quality import cli as quality_cli

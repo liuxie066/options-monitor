@@ -21,7 +21,7 @@ def _rate_limit_gateway():
 
 
 def _seeded_put_shard(root: Path, *, asof_date: str):
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         option_chain_shard_cache_path,
         save_option_chain_shard,
     )
@@ -46,7 +46,7 @@ def _seeded_put_shard(root: Path, *, asof_date: str):
 
 
 def _fetch_nvda_put_through_rate_limit(tmp_path: Path, *, saved_asof_date: str, **request_overrides):
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
 
     root = Path(tmp_path)
     _seeded_put_shard(root, asof_date=saved_asof_date)
@@ -68,7 +68,7 @@ def _fetch_nvda_put_through_rate_limit(tmp_path: Path, *, saved_asof_date: str, 
 
 
 def _fetch_explicit_nvda_chain(tmp_path: Path, gateway, *, expirations: list[str]):
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
 
     return fetch_option_chains(
         gateway=gateway,
@@ -96,7 +96,7 @@ def _seed_parsed_pdd_csv(tmp_path: Path):
 
 def test_chain_cache_helpers_roundtrip(tmp_path: Path) -> None:
 
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         load_option_chain_shard,
         option_chain_shard_cache_path,
         save_option_chain_shard,
@@ -119,7 +119,7 @@ def test_chain_cache_helpers_roundtrip(tmp_path: Path) -> None:
 
 def test_chain_cache_fresh_check(tmp_path: Path) -> None:
 
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         load_option_chain_shard,
         option_chain_shard_cache_path,
         save_option_chain_shard,
@@ -178,7 +178,7 @@ def test_chain_fetch_ignores_stale_cache_older_than_cache_horizon_on_rate_limit(
 
 def test_chain_cache_must_cover_explicit_expirations() -> None:
 
-    from src.application.option_chain_fetching import option_chain_shard_cache_path
+    from src.adapters.futu.option_chain_fetching import option_chain_shard_cache_path
 
     root = Path("/tmp/cache-root")
     assert option_chain_shard_cache_path(root, "US.NVDA", "2026-05-28") != option_chain_shard_cache_path(root, "US.NVDA", "2026-04-29")
@@ -186,7 +186,7 @@ def test_chain_cache_must_cover_explicit_expirations() -> None:
 
 def test_chain_cache_separates_single_side_option_type_scope() -> None:
 
-    from src.application.option_chain_fetching import option_chain_shard_cache_path
+    from src.adapters.futu.option_chain_fetching import option_chain_shard_cache_path
 
     root = Path("/tmp/cache-root")
     all_path = option_chain_shard_cache_path(root, "US.NVDA", "2026-05-28")
@@ -199,7 +199,7 @@ def test_chain_cache_separates_single_side_option_type_scope() -> None:
 
 def test_chain_cache_does_not_trust_declared_expirations_without_rows(tmp_path: Path) -> None:
 
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         load_option_chain_shard,
         option_chain_shard_cache_path,
     )
@@ -215,8 +215,8 @@ def test_chain_cache_prune_by_mtime(tmp_path: Path) -> None:
     import time
 
 
-    from src.application.opend_symbol_chain_fetching import prune_chain_cache
-    from src.application.option_chain_fetching import option_chain_shard_cache_path, save_option_chain_shard
+    from src.adapters.futu.symbol_chain_fetching import prune_chain_cache
+    from src.adapters.futu.option_chain_fetching import option_chain_shard_cache_path, save_option_chain_shard
 
     td = tmp_path
     root = Path(td)
@@ -249,7 +249,7 @@ def test_chain_cache_prune_by_mtime(tmp_path: Path) -> None:
 def test_option_chain_shard_cache_hit_does_not_call_opend(tmp_path: Path) -> None:
 
 
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
         option_chain_shard_cache_path,
@@ -297,7 +297,7 @@ def test_option_chain_shard_cache_hit_does_not_call_opend(tmp_path: Path) -> Non
 def test_option_chain_single_side_request_passes_option_type_to_opend(tmp_path: Path) -> None:
 
 
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
 
     td = tmp_path
     root = Path(td)
@@ -331,7 +331,7 @@ def test_partitioned_incident_plan_makes_17_calls_for_21_side_date_scopes(
 ) -> None:
     import pandas as pd
 
-    from src.application.opend_symbol_fetching import fetch_symbol
+    from src.adapters.futu.symbol_fetching import fetch_symbol
     from src.application.required_data_planning import (
         OptionSideFetchPlan,
         StrikeWindowPlan,
@@ -479,7 +479,7 @@ def test_partitioned_incident_plan_makes_17_calls_for_21_side_date_scopes(
 def test_put_only_warm_cache_has_full_or_partial_formal_reuse_by_scope(
     tmp_path: Path,
 ) -> None:
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
     )
@@ -542,7 +542,7 @@ def test_put_only_warm_cache_has_full_or_partial_formal_reuse_by_scope(
 
 def test_option_chain_legacy_option_type_fallback_records_rate_limit() -> None:
 
-    from src.application.option_chain_fetching import OptionChainFetchRequest, _fetch_one_chain
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, _fetch_one_chain
 
     class _Limiter:
         def __init__(self) -> None:
@@ -577,7 +577,7 @@ def test_option_chain_legacy_option_type_fallback_records_rate_limit() -> None:
 def test_option_chain_error_shard_does_not_count_as_cache_coverage(tmp_path: Path) -> None:
 
 
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         load_option_chain_shard,
         option_chain_shard_cache_path,
     )
@@ -607,7 +607,7 @@ def test_file_rate_limiter_coordinates_instances_through_state_file(tmp_path: Pa
     import time
 
 
-    from src.application.option_chain_fetching import FileRateLimiter
+    from src.adapters.futu.option_chain_fetching import FileRateLimiter
 
     td = tmp_path
     state_path = Path(td) / "limiter.json"
@@ -678,7 +678,7 @@ def test_save_outputs_preserves_existing_parsed_csv_on_nonempty_fetch_error(tmp_
 
 
 def test_explicit_option_chain_all_empty_is_success_empty(tmp_path: Path) -> None:
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
     )
@@ -698,7 +698,7 @@ def test_explicit_option_chain_all_empty_is_success_empty(tmp_path: Path) -> Non
 
 
 def test_explicit_option_chain_empty_plus_error_fails_closed(tmp_path: Path) -> None:
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
     )
@@ -720,7 +720,7 @@ def test_explicit_option_chain_empty_plus_error_fails_closed(tmp_path: Path) -> 
 
 
 def test_explicit_option_chain_rows_plus_error_fails_closed(tmp_path: Path) -> None:
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
     )
@@ -746,7 +746,7 @@ def test_explicit_option_chain_rows_plus_error_fails_closed(tmp_path: Path) -> N
 
 
 def test_explicit_option_chain_invalid_response_is_parse_error(tmp_path: Path) -> None:
-    from src.application.option_chain_fetching import (
+    from src.adapters.futu.option_chain_fetching import (
         OptionChainFetchRequest,
         fetch_option_chains,
     )

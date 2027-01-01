@@ -77,7 +77,7 @@ def _verify(instance: OpenDInstance, release: str) -> None:
             or not listener or Path(f"/proc/{listener[1]}/exe").resolve(strict=True) != executable):
         raise RuntimeError(f"{instance.unit} running version or listener mismatch")
     output = _run(
-        sys.executable, "-m", "src.infrastructure.opend_watchdog", "--json",
+        sys.executable, "-m", "src.adapters.futu.watchdog", "--json",
         "--host", "127.0.0.1", "--port", str(instance.port), "--required-capability", "both",
         "--retry-enabled", "--retry-timeout-sec", "25", "--retry-interval-sec", "5",
         "--success-threshold", "2", timeout=60,

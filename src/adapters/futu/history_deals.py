@@ -13,7 +13,7 @@ from zoneinfo import ZoneInfo
 
 from domain.domain.option_position_identity import normalize_currency
 from domain.domain.trade_account_identity import extract_visible_account_fields
-from src.infrastructure.futu_gateway import (
+from src.adapters.futu.gateway import (
     FutuGatewayError,
     FutuGatewayRateLimitError,
     FutuGatewayUnreachableError,

@@ -38,11 +38,11 @@ def test_lazy_class_keeps_static_public_declaration():
 
 
 def test_package_metadata_and_lazy_class_export():
-    from src.application.plugins import market_opend
+    from src.adapters.futu import market_opend
 
     spec = plugin_runtime.PLUGINS["market-opend"]
     assert spec["delivery"] == "builtin"
-    assert spec["module"] == "src.application.plugins.market_opend"
+    assert spec["module"] == "src.adapters.futu.market_opend"
     quote_port = admission.require_market_quote_port({})
     assert quote_port.provider_name == "opend"
     assert quote_port._provider.__class__ is market_opend.OpenDMarketDataProvider
@@ -88,7 +88,7 @@ def test_missing_market_admission_precedes_prefetch_and_calendar_io(monkeypatch,
 
 def test_no_broker_still_evaluates_real_opend_public_quote_facade(monkeypatch, tmp_path):
     from src.application import option_candidates as candidates
-    from src.application import opend_symbol_fetching as opend
+    from src.adapters.futu import symbol_fetching as opend
     from src.application.tool_execution import execute_tool
     from test_option_candidates_contract import NOW, _bundle, _row
 
@@ -104,11 +104,11 @@ def test_no_broker_still_evaluates_real_opend_public_quote_facade(monkeypatch, t
     monkeypatch.setattr(candidates, "_now", lambda: NOW)
     monkeypatch.setattr(candidates, "current_exchange_rate_snapshot", lambda **kw: {})
     monkeypatch.setattr(candidates, "rates_for_purpose", lambda *a, **kw: {"USDCNY": 7.2})
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway",
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway",
                         lambda **kw: gateway)
     monkeypatch.setattr(opend, "fetch_symbol_request", lambda request, **kw:
                         calls.append(request) or payload)
-    monkeypatch.setattr("src.application.earnings_calendar.fetch_market_earnings_calendar", lambda **kw: None)
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.fetch_market_earnings_calendar", lambda **kw: None)
     with candidates.option_candidates_context(runtime_root=tmp_path):
         response = execute_tool("option_candidates", {"queries": [{"symbol": "NVDA", "strategy": "short_put"}]})
     assert response["ok"], response
@@ -142,7 +142,7 @@ def test_missing_broker_has_no_watchdog_or_phone_probe(monkeypatch, tmp_path, pr
     from test_market_data_provider import RecordingProvider, install
 
     install(monkeypatch, RecordingProvider(None))
-    monkeypatch.setattr(multi_tick_watchdog, "plugin_installed", lambda key: False)
+    monkeypatch.setattr("src.application.plugin_runtime.plugin_installed", lambda key: key != "broker-futu")
     calls, phone_checks = [], []
     quiet = lambda *a, **kw: None
     result = run_tick_guard_flow(TickGuardRequest(base=tmp_path, base_cfg=_config(provider, "futu"),

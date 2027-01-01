@@ -45,7 +45,7 @@ run tick --experience --no-send
 | 正常账户执行会先准备 portfolio、option positions、Wheel 和 close advice | `src/application/tick_account_execution.py` | 体验模式必须在调用这些 owner 前旁路，不能事后丢弃 |
 | 实际策略扫描由独立 `scan-pipeline` 子进程执行 | `src/application/account_run.py`、`src/infrastructure/external_services.py`、`src/application/pipeline_runtime.py` | `experience` 必须显式传入子进程，外层 request 不会自动生效 |
 | 子进程仍会自行构建 pipeline context | `src/application/pipeline_watchlist.py`、`src/application/pipeline_context.py` | 即使外层没有 prepared manifest，也必须禁止子进程回退查询账户资产 |
-| broker readiness 会建立 physical account authority，portfolio fetch 会继续查询资产 | `src/infrastructure/futu_gateway.py`、`src/application/futu_portfolio_context.py` | 体验模式不能复用完整 readiness/portfolio 入口 |
+| broker readiness 会建立 physical account authority，portfolio fetch 会继续查询资产 | `src/adapters/futu/gateway.py`、`src/adapters/futu/portfolio_context.py` | 体验模式不能复用完整 readiness/portfolio 入口 |
 | CC 会在父进程预取和子进程 symbol monitoring 中两次经过正式持仓 prefilter | `src/application/prefilters.py`、`src/application/required_data_prefetch_planning.py`、`src/application/pipeline_watchlist.py`、`src/application/symbol_monitoring.py` | 两处都需识别 demo capacity，不能只放行父进程预取 |
 | CSP 和 CC 已有各自容量 owner | `src/application/sell_put_cash.py`、`src/application/scan_sell_call.py` | 演示容量只进入这些逐候选、逐合约入口 |
 | 开仓快照当前要求 physical account 与五类依赖 | `src/application/opening_candidate_snapshot.py`、`src/application/candidate_snapshot_contract.py` | 体验快照需有明确的非 physical 合同，不能伪造依赖 |
@@ -110,7 +110,7 @@ run tick --experience --no-send
 
 ### 4.1 最小读取面
 
-在现有 `src/infrastructure/futu_gateway.py` 增加一个只返回脱敏账户元数据的读取函数，复用现有 OpenD
+在现有 `src/adapters/futu/gateway.py` 增加一个只返回脱敏账户元数据的读取函数，复用现有 OpenD
 连接参数和返回值解析，不增加新的 gateway/interface 层。该函数只允许调用 `get_acc_list()`。
 
 允许返回给 application 的字段：
@@ -333,7 +333,7 @@ Wheel 继续使用默认值。
 |---|---|
 | `src/interfaces/cli/run_ops.py` | 只为 `run tick` 增加并转发 `--experience` |
 | `src/application/multi_account_tick.py` | workspace 前校验；传递体验标识；跳过 notification flow 与 portfolio sidecar |
-| `src/infrastructure/futu_gateway.py` | 增加脱敏 `get_acc_list()` 元数据读取与纯显示名组合 |
+| `src/adapters/futu/gateway.py` | 增加脱敏 `get_acc_list()` 元数据读取与纯显示名组合 |
 | `src/application/tick_account_execution.py` | 旁路账户型准备、Wheel、close advice；保留 required-data 和候选链路 |
 | `src/application/account_run.py`、`src/infrastructure/external_services.py` | 将 `experience` 显式传入 `scan-pipeline` 子进程 |
 | `src/application/pipeline_runtime.py` | 解析内部 flag；跳过 alert、notification bundle 和 cash footer |

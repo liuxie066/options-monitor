@@ -54,7 +54,7 @@ def _load_portfolio_ctx(
     portfolio_source: str = "auto",
 ):
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     logs: list[str] = []
     root = Path(tmp_path).resolve()
@@ -79,7 +79,7 @@ def _load_portfolio_ctx(
 
 def test_build_pipeline_context_uses_futu_account_source(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     captured: dict[str, object] = {}
     old_load_portfolio_context = pc.load_portfolio_context
@@ -147,7 +147,7 @@ def test_build_pipeline_context_keeps_account_context_for_underwriting(
     option_payload: dict,
 ) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_load_portfolio_context = pc.load_portfolio_context
     old_load_option_positions_context = pc.load_option_positions_context
@@ -193,7 +193,7 @@ def test_build_pipeline_context_keeps_account_context_for_underwriting(
 
 def test_shared_context_reuses_fetch_calls_across_accounts(tmp_path: Path, monkeypatch) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     shared_portfolio = {
         "as_of_utc": "2026-04-14T00:00:00+00:00",
@@ -377,7 +377,7 @@ def test_option_context_rejects_foreign_account_cache_before_adapter(
     tmp_path: Path,
 ) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     monkeypatch.setattr(
         pc,
@@ -426,7 +426,7 @@ def test_option_context_rejects_foreign_account_cache_before_adapter(
 
 def test_load_portfolio_context_auto_prefers_futu_when_available(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_fetch = futu_pc.fetch_futu_portfolio_context
     try:
@@ -450,7 +450,7 @@ def test_load_portfolio_context_auto_prefers_futu_when_available(tmp_path: Path)
 
 def test_load_portfolio_context_auto_skips_fresh_holdings_cache_and_uses_futu(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
@@ -493,7 +493,7 @@ def test_load_portfolio_context_auto_skips_fresh_holdings_cache_and_uses_futu(tm
 
 def test_load_portfolio_context_auto_does_not_fall_back_when_futu_unavailable(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_fetch = futu_pc.fetch_futu_portfolio_context
 
@@ -511,7 +511,7 @@ def test_load_portfolio_context_auto_does_not_fall_back_when_futu_unavailable(tm
 
 def test_load_portfolio_context_auto_ignores_local_holdings_cache_when_futu_fails(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
@@ -547,7 +547,7 @@ def test_load_portfolio_context_auto_ignores_local_holdings_cache_when_futu_fail
 
 def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_filters_account(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
@@ -599,7 +599,7 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_filters_a
 
 def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_stock_account(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json
@@ -640,7 +640,7 @@ def test_load_portfolio_context_rejects_stale_account_cache_with_wrong_stock_acc
 
 def test_load_portfolio_context_futu_refreshes_matching_cache_for_withdrawals(tmp_path: Path) -> None:
     import src.application.pipeline_context as pc
-    import src.application.futu_portfolio_context as futu_pc
+    import src.adapters.futu.portfolio_context as futu_pc
 
     old_is_fresh = pc.is_fresh
     old_load_cached_json = pc.load_cached_json

@@ -200,7 +200,7 @@ def test_old_deal_rotation_retains_each_query_scope(tmp_path, replacement):
 def test_old_deal_rotation_reaches_original_dates_through_history_adapter(tmp_path, monkeypatch, bucket):
     import socket
     import subprocess
-    from src.infrastructure import futu_history_deals
+    from src.adapters.futu import history_deals as futu_history_deals
 
     state_path, inbox_path = _seed_pending_old_deals(tmp_path, bucket)
     original = state_path.read_bytes(), inbox_path.read_bytes()
@@ -596,7 +596,7 @@ def test_push_lookup_persists_only_exact_deal_economics_once(tmp_path, monkeypat
             return None
 
     monkeypatch.setattr(
-        "src.application.trades.futu_detail_lookup.build_ready_futu_broker_gateway",
+        "src.adapters.futu.detail_lookup.build_ready_futu_broker_gateway",
         lambda **kwargs: FakeGateway(),
     )
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
@@ -644,7 +644,7 @@ def test_push_lookup_account_mismatch_keeps_missing_economics_in_review(tmp_path
             return None
 
     monkeypatch.setattr(
-        "src.application.trades.futu_detail_lookup.build_ready_futu_broker_gateway",
+        "src.adapters.futu.detail_lookup.build_ready_futu_broker_gateway",
         lambda **kwargs: FakeGateway(),
     )
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")

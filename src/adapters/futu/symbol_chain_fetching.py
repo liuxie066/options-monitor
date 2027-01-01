@@ -8,25 +8,25 @@ from pathlib import Path
 from typing import Any, Callable, Iterator, Literal
 
 from src.application.expiration_normalization import normalize_expiration_ymd
-from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.adapters.futu.call_coordinator import rate_limited_opend_call
 from src.application.opend_fetch_config import OpenDEndpointRateLimit, OpenDFetchLimits
 from src.application.opend_utils import get_trading_date, normalize_underlier
-from src.application.opend_expiration_cache import (
+from src.adapters.futu.expiration_cache import (
     load_option_expiration_cache,
     option_expiration_cache_path,
     save_option_expiration_cache,
 )
-from src.application.option_chain_fetching import (
+from src.adapters.futu.option_chain_fetching import (
     OptionChainFetchRequest,
     OptionChainFetchResult,
     fetch_option_chains,
     prune_option_chain_cache,
 )
-from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.adapters.futu.gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
 from src.infrastructure.fetch_control import check_fetch_control
 
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
+REPO_ROOT = Path(__file__).resolve().parents[3]
 
 ExpirationDiscoveryOutcome = Literal[
     "success_rows",

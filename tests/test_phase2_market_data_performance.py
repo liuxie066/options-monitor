@@ -10,15 +10,15 @@ import pytest
 
 from src.application import opend_symbol_outputs as outputs
 from src.application import required_data_snapshot as snapshots
-from src.application import opend_symbol_chain_fetching as chain_fetching
+from src.adapters.futu import symbol_chain_fetching as chain_fetching
 from src.application import opend_utils, required_data_planning as planning
 from src.application.multi_tick import required_data_prefetch as prefetch
-from src.application.opend_expiration_cache import option_expiration_cache_path, save_option_expiration_cache
-from src.application.opend_symbol_fetching import _PrefetchRVFacts
-from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
+from src.adapters.futu.expiration_cache import option_expiration_cache_path, save_option_expiration_cache
+from src.adapters.futu.symbol_fetching import _PrefetchRVFacts
+from src.adapters.futu.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
 from src.application.short_vol_metrics import _provider_calendar_rows, fetch_realized_volatility_snapshot
-from src.infrastructure import futu_gateway
-from src.infrastructure.futu_gateway import FutuGateway
+from src.adapters.futu import gateway as futu_gateway
+from src.adapters.futu.gateway import FutuGateway
 from tests import test_required_data_prefetch_inprocess as prefetch_fixtures
 from tests import test_required_data_snapshot as snapshot_fixtures
 from tests import test_short_vol_metrics as rv_fixtures
@@ -34,7 +34,7 @@ for name in ("src.application.ledger.api", "src.application.wheel.capacity",
              "src.application.prepared_option_positions_context"):
     assert name not in sys.modules, name
 from src.application import pipeline_runtime, pipeline_context, prepared_option_positions_context
-from src.application import opend_symbol_fetching
+from src.adapters.futu import symbol_fetching as opend_symbol_fetching
 assert "domain.domain.performance.strategy_evaluation" not in sys.modules
 prepared_option_positions_context.validate_option_positions_context_account(
     {"filters": {"account": "lx", "broker": "futu"}, "open_positions_min": []},
@@ -250,10 +250,10 @@ def test_prefetch_reuses_worker_and_quote_gateways_across_waves(tmp_path, monkey
         chain_fetching, "build_ready_futu_quote_gateway",
         lambda **_kwargs: pytest.fail("prefetch should open expiration gateways through its pool"),
     )
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
     monkeypatch.setattr(prefetch, "resolve_watchlist_config", lambda _cfg: watchlist)
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **_kwargs: ({}, set()))
-    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
     monkeypatch.setattr(prefetch, "fetch_symbol", fake_fetch)
     prefetch_fixtures._patch_success_finalizer(monkeypatch)
     prefetch_fixtures._silence_source_snapshot_events(monkeypatch)
@@ -300,11 +300,11 @@ def test_concurrent_prefetch_cleanup_leaves_peer_gateway_open(tmp_path, monkeypa
         return prefetch_fixtures._strict_success_rows_for_fetch(symbol, kwargs)
 
     monkeypatch.setattr(futu_gateway, "build_ready_futu_quote_gateway", make_gateway)
-    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: prefetch_fixtures._upcoming_expirations())
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
+    monkeypatch.setattr("src.adapters.futu.symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: prefetch_fixtures._upcoming_expirations())
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: 100.0)
     monkeypatch.setattr(prefetch, "resolve_watchlist_config", lambda _cfg: watchlist)
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **_kwargs: ({}, set()))
-    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
+    monkeypatch.setattr("src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars", lambda **_kwargs: {})
     monkeypatch.setattr(prefetch, "fetch_symbol", fetch)
     prefetch_fixtures._patch_success_finalizer(monkeypatch)
     prefetch_fixtures._silence_source_snapshot_events(monkeypatch)

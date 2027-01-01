@@ -10,9 +10,9 @@ import pytest
 
 from domain.domain.daily_decision_brief import diff_daily_decision_briefs
 from src.application.daily_decision_brief_service import _candidate_event_risk
+from src.adapters.futu.earnings_calendar import fetch_market_earnings_calendar
 from src.application.earnings_calendar import (
     annotate_candidates_with_earnings_evidence,
-    fetch_market_earnings_calendar,
 )
 from test_earnings_calendar import _rehash
 from test_daily_decision_brief_service import (

@@ -138,7 +138,7 @@ def test_future_branch_does_not_own_past_fill_and_missing_evidence_stays_pending
 
 
 def test_capacity_counts_booked_calls_once_and_refuses_mismatch_or_stale():
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     ref = {"broker_id": "futu", "external_account_id": "1001", "environment": "REAL"}
     now = int(datetime.now(timezone.utc).timestamp() * 1000)
     observed = datetime.fromtimestamp(now / 1000, timezone.utc).isoformat()
@@ -249,7 +249,7 @@ def _writable_call_scope(tmp_path, monkeypatch, contracts=1, fill_time=3000):
 
 
 def _call_capacity_observation(contracts=1, now_ms=4000):
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     snapshot = build_futu_position_snapshot(rows=[
         {"code": "US.NVDA", "sec_type": "STOCK", "qty": contracts * 100, "can_sell_qty": 0},
         {"code": "US.NVDA260821C00110000", "stock_owner": "US.NVDA", "sec_type": "OPTION",
@@ -776,7 +776,7 @@ def test_conflict_remains_durable_when_candidate_reader_and_inbox_are_unavailabl
 
 
 def test_put_capacity_reuses_fx_pool_and_rejects_wrong_contract_units(monkeypatch):
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     from src.infrastructure import exchange_rates as fx
     instant = datetime(2026, 9, 30, 6, tzinfo=timezone.utc)
     monkeypatch.setattr(fx, "_utc_now", lambda: instant)
@@ -878,7 +878,7 @@ def test_provider_budget_terminates_its_worker(monkeypatch, tmp_path, cancel):
 def test_put_intent_consumption_releases_cash_before_final_capacity_check(tmp_path, monkeypatch, entrypoint):
     from domain.domain.ledger import ContractKey, TradeEvent
     from domain.domain.wheel import build_wheel_event, project_wheel_linkage_candidates
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     from src.application.ledger.repository import SQLiteOptionPositionsRepository
     from src.application.ledger.writer import persist_trade_event_objects_atomically
     from src.application.trades import attribution
@@ -1038,7 +1038,7 @@ def test_capacity_worker_uses_shared_cash_reader_without_writes(tmp_path, monkey
             fetch_portfolio_context=lambda **params: (futu_provider or fetch)(**params),
         ),
     )
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fetch)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", fetch)
     monkeypatch.setattr(capacity, "current_exchange_rate_snapshot", fx)
     class Connection:
         def send(self, value):

@@ -121,6 +121,8 @@ def layer_name(module: str) -> str:
         return "application"
     if module.startswith("src.ports"):
         return "ports"
+    if module.startswith("src.adapters"):
+        return "adapters"
     if module.startswith("src.infrastructure"):
         return "infrastructure"
     if module.startswith("domain.domain"):
@@ -141,6 +143,8 @@ def package_group(module: str) -> str:
     if parts[0] == "src":
         if len(parts) >= 3 and parts[1] == "application":
             return ".".join(parts[:3]) if parts[2] in APPLICATION_SUBPACKAGES else "src.application"
+        if len(parts) >= 3 and parts[1] == "adapters" and parts[2] in {"futu", "longbridge"}:
+            return ".".join(parts[:3])
         return ".".join(parts[:2])
     if parts[0] == "domain":
         if len(parts) >= 3 and parts[1] == "domain":
@@ -209,6 +213,26 @@ def boundary_violations(edges: list[DependencyEdge]) -> list[BoundaryViolation]:
             dependency == "src.ports" or dependency.startswith("src.ports.")
         ):
             violations.append(BoundaryViolation(importer, dependency, "src.ports must remain a pure leaf with zero internal dependencies"))
+        if (importer == "src.adapters.longbridge" or importer.startswith("src.adapters.longbridge.")) and (
+            dependency == "src.adapters.futu" or dependency.startswith("src.adapters.futu.")
+        ):
+            violations.append(BoundaryViolation(importer, dependency, "src.adapters.longbridge must not import src.adapters.futu"))
+        if (importer == "src.adapters.futu" or importer.startswith("src.adapters.futu.")) and (
+            dependency == "src.adapters.longbridge" or dependency.startswith("src.adapters.longbridge.")
+        ):
+            violations.append(BoundaryViolation(importer, dependency, "src.adapters.futu must not import src.adapters.longbridge"))
+        if (
+            importer.startswith(("src.application.", "src.interfaces.", "src.infrastructure."))
+            and importer != "src.application.provider_admission"
+            and (dependency == "src.adapters" or dependency.startswith("src.adapters."))
+        ):
+            violations.append(
+                BoundaryViolation(
+                    importer,
+                    dependency,
+                    "core modules must not import src.adapters directly outside src.application.provider_admission",
+                )
+            )
     return violations
 
 
@@ -273,13 +297,14 @@ def mermaid_id(name: str) -> str:
 
 
 def render_layer_mermaid(layer_edges: Counter[tuple[str, str]]) -> str:
-    layer_order = ["tests", "scripts", "interfaces", "application", "ports", "infrastructure", "domain_services", "domain", "storage"]
+    layer_order = ["tests", "scripts", "interfaces", "application", "ports", "adapters", "infrastructure", "domain_services", "domain", "storage"]
     labels = {
         "tests": "tests",
         "scripts": "scripts",
         "interfaces": "src.interfaces",
         "application": "src.application",
         "ports": "src.ports",
+        "adapters": "src.adapters",
         "infrastructure": "src.infrastructure",
         "domain_services": "domain.services",
         "domain": "domain.domain",
@@ -315,7 +340,9 @@ def render_boundary_violations(violations: list[BoundaryViolation]) -> str:
     if not violations:
         return (
             "No forbidden imports found for `domain.domain -> src/scripts`, "
-            "`src.application -> scripts`, or `src.ports -> internal`."
+            "`src.application -> scripts`, `src.ports -> internal`, "
+            "`src.adapters.longbridge <-> src.adapters.futu`, or core `-> src.adapters` "
+            "outside `src.application.provider_admission`."
         )
     return "\n".join(
         f"- `{item.importer}` -> `{item.dependency}`: {item.reason}"
@@ -397,7 +424,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 {render_boundary_violations(graph.boundary_violations)}
 
-This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, `src/application/` must not import `scripts/`, and `src/ports/` must remain a pure leaf with zero internal dependencies.
+This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, `src/application/` must not import `scripts/`, `src/ports/` must remain a pure leaf with zero internal dependencies, `src/adapters/longbridge/` and `src/adapters/futu/` must never cross-import, and core modules must access `src/adapters/` exclusively through `src/application/provider_admission.py`.
 
 ## Cycles
 

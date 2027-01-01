@@ -262,7 +262,7 @@ import threading
 import time
 
 from src.application.trades import auto_intake, process_supervisor
-from src.infrastructure import futu_history_deals, futu_trade_push
+from src.adapters.futu import history_deals as futu_history_deals, trade_push as futu_trade_push
 
 
 class _FakeTransportListener:

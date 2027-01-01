@@ -893,7 +893,7 @@ class _NativeFutuExpiryOrderGateway(_Gateway):
     create_time = "2026-08-21 16:00:00"
 
     def get_history_orders(self, **kwargs: object) -> dict:
-        from src.infrastructure.futu_gateway import (
+        from src.adapters.futu.gateway import (
             _annotate_futu_history_order_receipt,
         )
 
@@ -921,7 +921,7 @@ class _NativeFutuPositiveOrderGateway(
     _NativeFutuExpiryOrderGateway
 ):
     def get_history_orders(self, **kwargs: object) -> dict:
-        from src.infrastructure.futu_gateway import (
+        from src.adapters.futu.gateway import (
             _annotate_futu_history_order_receipt,
         )
 

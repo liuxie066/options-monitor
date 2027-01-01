@@ -49,7 +49,7 @@
 ## 当前实现入口与约束
 
 - CLI/Tool Gateway 经 `src/application/portfolio_assignment_scenario.py` 组装富途、账本和可选 PM 证据，再调用 `domain/domain/portfolio_assignment_scenario.py::project_assignment_scenario`；领域函数不做 I/O。
-- 期权事实归 `src/application/ledger/api.py::list_open_short_assignment_rows`；富途仓位和现金归 `src/application/futu_portfolio_context.py`。`cash_by_currency` 已含 MMF 现金等价物，不重复加总。
+- 期权事实归 `src/application/ledger/api.py::list_open_short_assignment_rows`；富途仓位和现金归 `src/adapters/futu/portfolio_context.py`（纯资格计算归 `src/application/portfolio_context_qualification.py`）。`cash_by_currency` 已含 MMF 现金等价物，不重复加总。
 - 同次请求取得一次当前 FX 快照，按 display/capacity 用途投影，并传入各账户上下文。汇率规则归 [当前汇率契约](EXCHANGE_RATE_FACT_DESIGN.md)，不能在此另设 24 小时或假期门槛。
 - PM 补充通过 `holdings_scope=non_futu` 的 scoped API，并由 `src/infrastructure/portfolio_management_client.py` 核验账户、scope、来源清单及计数。以下 PM 部分是跨项目接口契约，不能据此认定目标 PM 服务版本已支持。
 - 现金按账户、券商、币种保留有符号桶；资金覆盖只用富途现金及富途期权，资产分布保留负债。PM 账户级持仓证据不足以证明非富途券商的完整终局资产。
@@ -61,8 +61,8 @@
 | 概念或实现 | 归属裁定 |
 | --- | --- |
 | 开关、预览、配置回读 | 复用 OM src/application/config_yaml_holdings.py、config_validator.py；仅保留 portfolio.holdings.enabled；来源清单用于展示和校验完整性，不保存人工批准名单。现有配置发布、备份、生成和回读流程负责开关。旧 approved_non_futu_brokers 字段加载时忽略，重新配置时移除。 |
-| 富途账户仓位、现金/MMF 与账户身份 | 复用 OM src/application/futu_portfolio_context.py::fetch_futu_portfolio_context、build_futu_position_snapshot、cash_components_by_currency。 |
-| OpenD 批量行情与连接 | 复用 OM src/application/opend_market_snapshot_fetching.py 的批量读取、src/application/futu_quote_routing.py::resolve_futu_quote_route 与 futu_portfolio_context.py::infer_futu_portfolio_settings。新增的只是此情景的估值有效性判定；开仓判定不能复用其业务 status。 |
+| 富途账户仓位、现金/MMF 与账户身份 | 复用 OM src/adapters/futu/portfolio_context.py::fetch_futu_portfolio_context、src/application/portfolio_context_qualification.py::build_futu_position_snapshot、cash_components_by_currency。 |
+| OpenD 批量行情与连接 | 复用 OM src/adapters/futu/market_snapshot_fetching.py 的批量读取、src/adapters/futu/quote_routing.py::resolve_futu_quote_route 与 src/adapters/futu/portfolio_context.py::infer_futu_portfolio_settings。新增的只是此情景的估值有效性判定；开仓判定不能复用其业务 status。 |
 | 外汇取数和质量 | 复用 OM src/infrastructure/exchange_rates.py::current_exchange_rate_snapshot、project_exchange_rate_snapshot；同次情景共享一份快照及用途判定。 |
 | 期权事实、符号、券商归一化与投影 | 复用 OM ledger/api.py::list_open_short_assignment_rows、domain/domain/symbol_identity.py::canonical_symbol、option_position_identity.py::normalize_broker、portfolio_assignment_scenario.py::project_assignment_scenario。账本仍读取全部券商期权；按账户、券商、币种隔离指派现金，非富途缺少完整起始资产时只保留可证实的原币种变化。 |
 | PM 估值 HTTP 契约与来源切片 | 复用 PM src/service/http.py、src/service/application.py::get_valuation_evidence、src/app/portfolio_read_service.py::build_valuation_evidence 及 OM src/infrastructure/portfolio_management_client.py。外部合同含可选 holdings_scope，但 OM 默认显式发送 non_futu 并在调用前拒绝其他范围；PM 的 src/feishu/repositories/holdings_repository.py 负责通过既有 get_raw_holdings 取得不发布缓存的完整原始账户切片，并在该 owner 内先分类、后转换纳入行。外部 all 路径不属于 OM 本地可调用子集。 |

@@ -728,12 +728,12 @@ def test_direct_delegate_commands_do_not_import_business_executors_on_help_or_pa
         (
             ["--no-local-env-file", "trade-events", "--help"],
             0,
-            ("src.application.trades.review", "src.infrastructure.futu_history_deals", "src.application.ledger.api"),
+            ("src.application.trades.review", "src.adapters.futu.history_deals", "src.application.ledger.api"),
         ),
         (
             ["--no-local-env-file", "trade-events", "bogus", "--json"],
             2,
-            ("src.application.trades.review", "src.infrastructure.futu_history_deals", "src.application.ledger.api"),
+            ("src.application.trades.review", "src.adapters.futu.history_deals", "src.application.ledger.api"),
         ),
         (
             ["--no-local-env-file", "option-positions", "list", "--help"],

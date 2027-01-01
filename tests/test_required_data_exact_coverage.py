@@ -11,7 +11,7 @@ from src.application.required_data_coverage import (
     required_data_frame_covers_fetch_plan_debug,
 )
 from src.application.required_data_plan_identity import required_data_request_sha256
-from src.application.opend_symbol_chain_fetching import (
+from src.adapters.futu.symbol_chain_fetching import (
     OptionExpirationDiscoveryResult,
 )
 from src.application.required_data_planning import (

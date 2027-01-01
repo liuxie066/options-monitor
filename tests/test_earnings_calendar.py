@@ -10,16 +10,18 @@ import pytest
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 import src.application.earnings_calendar as earnings_calendar
+from src.adapters.futu.earnings_calendar import (
+    fetch_market_earnings_calendar,
+    prefetch_market_earnings_calendars,
+)
 from src.application.earnings_calendar import (
     annotate_candidates_with_earnings_evidence,
     earnings_calendar_intervals,
     earnings_calendar_scan_date,
-    fetch_market_earnings_calendar,
-    prefetch_market_earnings_calendars,
     project_earnings_for_expiry,
     validate_earnings_calendar_snapshot,
 )
-from src.infrastructure.futu_gateway import (
+from src.adapters.futu.gateway import (
     FutuGatewayCapabilityUnavailableError,
 )
 

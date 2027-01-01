@@ -11,8 +11,8 @@ from typing import Any
 
 
 def _imports() -> tuple[type, type, type]:
-    rate_gate_module = importlib.import_module("src.application.opend_rate_gate")
-    option_chain_module = importlib.import_module("src.application.option_chain_fetching")
+    rate_gate_module = importlib.import_module("src.adapters.futu.rate_gate")
+    option_chain_module = importlib.import_module("src.adapters.futu.option_chain_fetching")
 
     return (
         rate_gate_module.OpenDRateGate,

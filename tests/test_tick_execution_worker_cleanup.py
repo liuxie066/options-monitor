@@ -15,7 +15,7 @@ import pytest
 
 from src.application import prepared_portfolio_context as prepared, tick_cron
 from src.application.tick_run_workspace import publish_account_run_config
-from src.infrastructure import futu_gateway
+from src.adapters.futu import gateway as futu_gateway
 from tests.cash_evidence_helpers import cash_config
 
 

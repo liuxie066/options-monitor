@@ -596,7 +596,7 @@ def test_lazy_pandas_modules_do_not_eagerly_import_pandas() -> None:
         "src.application.short_vol_metrics",
         "src.application.numeric_helpers",
         "src.application.opend_fetch_config",
-        "src.application.option_chain_fetching",
+        "src.adapters.futu.option_chain_fetching",
         "src.application.wheel.config",
         "src.application.agent_tools.diagnostics",
         "src.application.agent_tools.runtime",

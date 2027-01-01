@@ -368,7 +368,7 @@ def test_finding05_offline_projection_and_broker_settings_agree_on_non_opend_omi
     from src.application import plugin_runtime
     from src.application.account_config import resolve_account_broker_binding_sets
     from src.application.broker_identity import infer_futu_broker_settings_offline
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
     from src.application.provider_admission import (
         open_broker_trade_history_port,
         require_broker_portfolio_port,
@@ -407,7 +407,7 @@ def test_finding05_offline_projection_and_broker_settings_agree_on_non_opend_omi
     # Pre-connection admission must fail closed rather than falling back to localhost:11111 or non-opend.invalid
     built: list[dict] = []
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_broker_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_broker_gateway",
         lambda **kw: built.append(kw) or (_ for _ in ()).throw(AssertionError("must not connect")),
     )
     with pytest.raises(PortRouteUnavailableError):

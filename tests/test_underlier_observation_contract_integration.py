@@ -31,8 +31,8 @@ import sys
 import pandas as pd
 import pytest
 
-from src.application import opend_market_snapshot_fetching as snapshot_fetching
-from src.application import opend_symbol_fetching as symbol_fetching
+from src.adapters.futu import market_snapshot_fetching as snapshot_fetching
+from src.adapters.futu import symbol_fetching as symbol_fetching
 from src.application import required_data_fetching
 from src.application import required_data_planning as planning
 from src.application.opend_fetch_config import OpenDEndpointRateLimit
@@ -48,7 +48,7 @@ from src.application.required_data_plan_identity import (
 from src.application.source_receipts import SourceReceiptError
 from src.application.required_data_snapshot import seal_required_data_snapshot
 from src.application.required_data_steps import ensure_required_data
-from src.infrastructure import futu_gateway
+from src.adapters.futu import gateway as futu_gateway
 from tests.test_required_data_snapshot import _summary
 
 
@@ -315,7 +315,7 @@ def _prepare_run(
 
     expirations = sorted({expiration for expiration, _side in chain_specs})
     monkeypatch.setattr(
-        "src.application.opend_symbol_chain_fetching.list_option_expirations",
+        "src.adapters.futu.symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: list(expirations),
     )
 

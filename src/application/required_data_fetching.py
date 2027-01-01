@@ -272,6 +272,21 @@ def merge_required_data_payloads(*, symbol: str, payloads: list[dict[str, object
             copied = dict(row)
             seen_rows[contract_identity] = copied
             rows.append(copied)
+    common_route_key = (
+        _common_provider_route_key(meta_items)
+        if len(meta_items) == len(payloads)
+        else None
+    )
+    merged_meta: dict[str, object] = {
+        "source": _common_provider_meta_value(meta_items, "source"),
+        "request_count": len(payloads),
+        "requests": meta_items,
+        "underlier_observation": underlier_observation,
+        "reconciled_contract_overlap_count": len(reconciled_overlaps),
+        "reconciled_contract_overlaps": sorted(reconciled_overlaps),
+    }
+    if common_route_key is not None:
+        merged_meta["route_key"] = common_route_key
     return {
         "symbol": symbol,
         "underlier_code": underlier_code,
@@ -279,14 +294,7 @@ def merge_required_data_payloads(*, symbol: str, payloads: list[dict[str, object
         "expiration_count": len(expirations),
         "expirations": sorted(expirations),
         "rows": rows,
-        "meta": {
-            "source": _common_provider_meta_value(meta_items, "source"),
-            "request_count": len(payloads),
-            "requests": meta_items,
-            "underlier_observation": underlier_observation,
-            "reconciled_contract_overlap_count": len(reconciled_overlaps),
-            "reconciled_contract_overlaps": sorted(reconciled_overlaps),
-        },
+        "meta": merged_meta,
     }
 
 
@@ -437,6 +445,11 @@ def bind_merged_payload_evidence(
     )
     missing_codes = requested_codes.difference(returned_codes)
     unexpected_codes = returned_codes.difference(requested_codes)
+    common_route_key = (
+        _common_provider_route_key(request_meta)
+        if len(request_meta) == len(payloads)
+        else None
+    )
     aggregate.update(
         {
             "status": "ok" if all_ok else "error",
@@ -472,6 +485,10 @@ def bind_merged_payload_evidence(
             and all(item.get("snapshot_complete") is True for item in request_meta),
         }
     )
+    if common_route_key is not None:
+        aggregate["route_key"] = common_route_key
+    else:
+        aggregate.pop("route_key", None)
     if rv_meta is not None:
         aggregate["realized_volatility"] = rv_meta
     observed_at = _provider_meta_time(
@@ -711,6 +728,20 @@ def _merged_realized_volatility_meta(
         "requests": calendar_items,
     }
     return merged, True
+
+
+def _common_provider_route_key(
+    request_meta: list[dict[str, object]],
+) -> str | None:
+    if not request_meta:
+        return None
+    values = [str(item.get("route_key") or "").strip() for item in request_meta]
+    if any(not value for value in values):
+        return None
+    first = values[0]
+    if all(value == first for value in values[1:]):
+        return first
+    return None
 
 
 def _common_provider_meta_value(

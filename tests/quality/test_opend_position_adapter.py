@@ -4,8 +4,8 @@ from datetime import date, datetime, timezone
 
 import pytest
 
-import src.application.quality.opend_position_adapter as adapter_module
-from src.application.quality.opend_position_adapter import (
+import src.adapters.futu.position_adapter as adapter_module
+from src.adapters.futu.position_adapter import (
     OpenDOptionPositionAdapter,
 )
 from src.application.quality.position_checks import build_position_dataset
@@ -232,7 +232,7 @@ def test_adapter_scopes_contract_term_snapshot_to_requested_market(
         },
     )
     _wire(monkeypatch, gateway)
-    monkeypatch.setattr("src.application.futu_option_terms._MARKET_SNAPSHOT_BATCH_SIZE", 1)
+    monkeypatch.setattr("src.adapters.futu.option_terms._MARKET_SNAPSHOT_BATCH_SIZE", 1)
 
     snapshot = _fetch(market="us")
 

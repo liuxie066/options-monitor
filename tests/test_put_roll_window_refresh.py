@@ -358,7 +358,7 @@ def test_runner_clock_accepts_evidence_received_during_put_refresh(
 
     monkeypatch.setattr("socket.create_connection", forbidden)
     monkeypatch.setattr("urllib.request.urlopen", forbidden)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", forbidden)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", forbidden)
     started_at, row, roll = _run_close_advice(
         tmp_path, monkeypatch, pipeline,
         refresh_fn=refresh_roll_quote_evidence,

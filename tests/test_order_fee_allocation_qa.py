@@ -130,7 +130,7 @@ def test_qa_actual_expense_has_manual_source_and_repairs_real_metrics_without_ex
             forbidden[kind] += 1
             raise AssertionError(f"forbidden {kind} contact")
         return denied
-    import src.infrastructure.futu_gateway as gateway
+    import src.adapters.futu.gateway as gateway
     monkeypatch.setattr(gateway, "build_futu_gateway", forbid("provider"))
     monkeypatch.setattr(order_fee_migration, "load_cash_fx_payload", forbid("fx_cache"))
     preview, result = _apply(repo, request, tmp_path)

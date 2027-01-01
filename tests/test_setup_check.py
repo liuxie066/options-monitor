@@ -174,7 +174,7 @@ def test_setup_check_no_longer_requires_yfinance(monkeypatch, tmp_path: Path) ->
 def test_setup_check_reports_earnings_calendar_sdk_capability(monkeypatch, tmp_path: Path) -> None:
     _minimal_repo(tmp_path)
     monkeypatch.setattr(
-        "src.application.setup.check.inspect_futu_sdk_earnings_calendar_capability",
+        "src.application.setup.check.inspect_market_earnings_calendar_capability",
         lambda: {
             "supported": False,
             "installed": True,

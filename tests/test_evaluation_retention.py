@@ -9,7 +9,8 @@ import sys
 
 import pytest
 
-from src.application import current_fx_run, futu_portfolio_context, portfolio_context_service
+from src.adapters.futu import portfolio_context as futu_portfolio_context
+from src.application import current_fx_run, portfolio_context_service
 from src.application import prepared_portfolio_context as portfolio, tick_account_execution as tick
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.performance import evaluation_archive, evaluation_retention

@@ -14,8 +14,8 @@ from domain.domain.engine.candidate_engine import (
     calculate_opening_candidate_metrics,
 )
 from domain.domain.performance.models import OptionInstrumentKey, OptionValuationPosition
-from src.application import opend_market_snapshot_fetching as snapshots
-from src.application import opend_symbol_fetching as symbols
+from src.adapters.futu import market_snapshot_fetching as snapshots
+from src.adapters.futu import symbol_fetching as symbols
 from src.application import opend_symbol_outputs as outputs
 from src.application import opening_quote_evidence as quotes
 from src.application.candidate_models import CandidateContractInput
@@ -312,7 +312,7 @@ def _symbol_payload(monkeypatch, tmp_path, clock, mode, *, failure=None, missing
 
 
 def test_snapshot_gate_timing_excludes_provider_work(monkeypatch, tmp_path, clock):
-    from src.application import opend_call_coordinator as coordinator
+    from src.adapters.futu import call_coordinator as coordinator
 
     # The two admissions take 0.25s and 0.5s; the fake provider advances its own clock.
     stamps = iter((1.0, 1.25, 20.0, 20.5))
@@ -395,7 +395,7 @@ def test_real_performance_adapter_and_marks_use_matching_row(monkeypatch, tmp_pa
     positions = [_position("A", "150"), _position("B", "145")]
     responses = [(1, _rows("A")), (2, _rows("B"))] if batch == 1 else [(3, _rows("A", "B"))]
     gateway = Gateway(clock, responses)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_: gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_: gateway)
     real_fetch = snapshots.fetch_option_snapshots
 
     def fetch(**kwargs):

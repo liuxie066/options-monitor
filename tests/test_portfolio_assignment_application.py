@@ -120,7 +120,7 @@ def _patch_positions(monkeypatch, positions, *, holdings_enabled=False, approved
         ),
     )
     monkeypatch.setattr(
-        "src.application.futu_portfolio_context.fetch_futu_portfolio_context",
+        "src.adapters.futu.portfolio_context.fetch_futu_portfolio_context",
         lambda *, cfg, account, exchange_rate_observation, **_kwargs: (
             futu_context
             or cash_portfolio({
@@ -369,7 +369,7 @@ def test_query_uses_one_fx_observation_for_all_requested_futu_accounts(monkeypat
             "filters": {"account": account},
         }, account=account)
 
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", read_context)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", read_context)
     monkeypatch.setattr(application, "read_portfolio_valuation_evidence", lambda **_kwargs: pytest.fail("PM read while off"))
 
     result = application.query_portfolio_assignment_scenario(["lx", "sy"])
@@ -415,7 +415,7 @@ def test_query_keeps_shared_fx_cache_read_only(monkeypatch, tmp_path, existing_c
     monkeypatch.setattr(application, "_load_runtime_and_positions", lambda _accounts: (
         [], "config.us.json", {**cash_config(), "account_settings": {**cash_config()["account_settings"], **cash_config("sy")["account_settings"]}, "portfolio": {"holdings": {"enabled": False}}},
     ))
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **_kwargs: cash_portfolio({
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", lambda **_kwargs: cash_portfolio({
         "source_observed_at": now.isoformat(),
         "cash_by_currency": {"CNY": 1},
         "cash_balance_reliable": True,
@@ -456,7 +456,7 @@ def test_query_holiday_fx_supports_cash_valuation_and_coverage(monkeypatch):
             "filters": {"account": account},
         }, account=account)
 
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", read_context)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", read_context)
     result = application.query_portfolio_assignment_scenario(["lx"])
 
     assert result["cash_coverage"]["available_cash_and_mmf_cny"] == "92.00"
@@ -476,10 +476,10 @@ def test_futu_quote_adapter_uses_opend_snapshot_and_scenario_fx(monkeypatch):
         request_history_kline=lambda **kw: _daily(kw['code'], 45, '2026-07-23') if kw['code'] == 'US.TSLA'
                                         else {'data': [], 'page_req_key': None})
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg: SimpleNamespace(ok=True, status="ok", host="127.0.0.1", port=11111),
     )
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kwargs: gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_kwargs: gateway)
 
     def fetch_observations(used_gateway, codes, **kwargs):
         assert used_gateway is gateway
@@ -492,7 +492,7 @@ def test_futu_quote_adapter_uses_opend_snapshot_and_scenario_fx(monkeypatch):
             'US.MSFT': _observed('US.MSFT', 300, '2026-07-14T20:00:00Z', state='CLOSED'),
         }
 
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", fetch_observations)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", fetch_observations)
     quotes, warnings = application._read_futu_quotes(
         ["NVDA", "TSLA", "AAPL", "MSFT"],
         runtime_config={},
@@ -804,7 +804,7 @@ def test_query_uses_futu_baseline_and_only_optional_non_futu_pm_rows(
 def test_query_fails_closed_when_futu_baseline_is_unavailable(monkeypatch):
     _patch_positions(monkeypatch, [])
     monkeypatch.setattr(
-        "src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("OpenD down"))
+        "src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", lambda **_kwargs: (_ for _ in ()).throw(RuntimeError("OpenD down"))
     )
     monkeypatch.setattr(
         application, "read_portfolio_valuation_evidence", lambda **_kwargs: pytest.fail("PM should not replace Futu")
@@ -957,7 +957,7 @@ def test_assignment_evaluates_cash_after_provider_returns(tmp_path, monkeypatch,
         observed = clock[0] + (timedelta(seconds=1) if future else timedelta())
         return cash_portfolio({"cash_source_observed_at": observed.isoformat(),
             "source_observed_at": observed.isoformat(), "cash_by_currency": {"CNY": 100}})
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fetch)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", fetch)
     result = application.query_portfolio_assignment_scenario(["lx"])
     snapshot = result["snapshot"]["cash_snapshots"]["lx"]
     assert snapshot["status"] == ("unknown" if future else "fresh")
@@ -982,10 +982,10 @@ def test_closed_market_valuation_requires_completed_daily_close(monkeypatch, obs
         def request_history_kline(self, **kwargs):
             calls.append(kwargs)
             return _daily('US.TSLA', 45, bar_day)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda cfg: SimpleNamespace(ok=True, status='ok', host='offline', port=11111))
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda cfg: SimpleNamespace(ok=True, status='ok', host='offline', port=11111))
     observation = _observed('US.TSLA', 50, observed_at, state='CLOSED')
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {'US.TSLA': observation})
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {'US.TSLA': observation})
     quotes, warnings = application._read_futu_quotes(
         ['TSLA'], runtime_config={}, contexts={'lx': {}}, fx_observation={'rates': {'USDCNY': 7.2}})
     assert bool(quotes) is available
@@ -1014,9 +1014,9 @@ def test_closed_market_recent_quote_still_requires_verified_close(monkeypatch):
         def request_history_kline(self, **kwargs):
             calls.append('daily')
             return _daily('US.TSLA', 44, '2026-07-23')
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda cfg: SimpleNamespace(ok=True, status='ok', host='offline', port=11111))
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda cfg: SimpleNamespace(ok=True, status='ok', host='offline', port=11111))
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {
         'US.TSLA': _observed('US.TSLA', 50, '2026-07-24T00:59:59Z', state='CLOSED')})
     quotes, warnings = application._read_futu_quotes(
         ['TSLA'], runtime_config={}, contexts={'lx': {}}, fx_observation={'rates': {'USDCNY': 7.2}})
@@ -1134,7 +1134,7 @@ def test_assignment_consumers_revalidate_stocks_after_quote_io(monkeypatch, entr
 @pytest.fixture
 def sizing_recovery_inputs(monkeypatch):
     from datetime import timedelta
-    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
     from src.application.opening_quote_evidence import normalize_underlier_observation
     from src.application.required_data_snapshot import FrozenRequiredDataBatch
 
@@ -1197,9 +1197,9 @@ def sizing_recovery_inputs(monkeypatch):
         def close(self):
             pass
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kw: _Gateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_kw: _Gateway())
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend",
         lambda *a, **kw: {"US.TIGR": stale_obs},
     )
     context["position_sizing_evidence"] = application.collect_assignment_portfolio_evidence(
@@ -1437,9 +1437,9 @@ def test_quote_recovery_preserves_non_futu_holdings_and_closed_market_quotes(siz
         def request_history_kline(self, **kwargs):
             return _daily("US.TSLA", 45, "2026-07-23")
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: _ClosedGateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: _ClosedGateway())
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend",
         lambda *a, **kw: {"US.TSLA": _observed("US.TSLA", 50, "2026-07-23T20:00:00Z", state="CLOSED")},
     )
     closed_quotes, closed_warnings = application._read_futu_quotes(
@@ -1473,7 +1473,7 @@ def test_ledger_read_failure_keeps_account_cash_unknown_through_public_consumers
         pytest.fail("ledger failure must not fetch portfolio/provider evidence")
 
     monkeypatch.setattr(application, "_load_runtime_and_positions", failed_ledger)
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", forbidden)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", forbidden)
     monkeypatch.setattr(application, "read_portfolio_valuation_evidence", forbidden)
     monkeypatch.setattr(application, "_read_futu_quotes", forbidden)
     if entry == "query":
@@ -1497,7 +1497,7 @@ def test_ledger_read_failure_keeps_account_cash_unknown_through_public_consumers
 
 
 def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_audit_quotes(monkeypatch):
-    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
     from src.application.opening_quote_evidence import OpeningUnderlierObservation, normalize_underlier_observation
 
     reopen_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)  # 13:00:38 HKT
@@ -1523,9 +1523,9 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
             calendar_calls.append(kwargs)
             return _calendar(["2026-12-01", "2026-12-02", "2026-12-03"])
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg: SimpleNamespace(ok=True, status="ok", host="offline", port=11111),
     )
 
@@ -1568,7 +1568,7 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
         "HK.00883": make_obs("HK.00883", 21.36, "2026-12-02 11:50:00", bid=21.34, ask=21.38, prev_close=21.40),
         "HK.09992": make_obs("HK.09992", 0.0, "2026-12-02 13:00:10", bid=134.6, ask=134.8, prev_close=135.0),
     }
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: observations)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: observations)
 
     rejected: list[dict[str, object]] = []
     quotes, warnings = application._read_futu_quotes(
@@ -1628,7 +1628,7 @@ def test_hk_lunch_reopen_valuation_uses_lazy_calendar_and_preserves_rejected_aud
 
 def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_false_fx_error(monkeypatch):
     from domain.domain.short_vol_assessment import portfolio_concentration_fields
-    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
     from src.application.opening_quote_evidence import normalize_underlier_observation
     from src.application.short_vol_risk_context import build_portfolio_risk_context
     from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
@@ -1654,9 +1654,9 @@ def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_fal
         def get_trading_days_with_receipt(self, **_kwargs):
             return _calendar(["2026-12-01", "2026-12-02", "2026-12-03"])
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg: SimpleNamespace(ok=True, status="ok", host="offline", port=11111),
     )
 
@@ -1682,7 +1682,7 @@ def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_fal
         )
 
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend",
         lambda *a, **kw: {
             "HK.09992": make_obs("HK.09992", 134.7, "2026-12-02 13:00:02"),
             "HK.09898": make_obs("HK.09898", 38.92, "2026-12-02 11:45:00"),
@@ -1774,7 +1774,7 @@ def test_prepare_position_sizing_evidence_isolates_rejected_quotes_and_omits_fal
 
 def test_get_underlier_observations_opend_populates_receipt_and_raw_diagnostics(tmp_path):
     from src.application.opend_fetch_config import OpenDEndpointRateLimit
-    from src.application.opend_market_snapshot_fetching import get_underlier_observations_opend
+    from src.adapters.futu.market_snapshot_fetching import get_underlier_observations_opend
     from src.application.opening_quote_evidence import OpeningUnderlierObservation
 
     reopen_utc = datetime(2026, 12, 2, 5, 0, 38, tzinfo=timezone.utc)
@@ -1836,7 +1836,7 @@ def test_9898_live_mid_restores_0700_position_sizing_end_to_end(monkeypatch):
     """The production 9898 holding must not disable the account's 0700 sizing."""
     from decimal import Decimal
     from domain.domain.short_vol_assessment import portfolio_concentration_fields
-    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
     from src.application.opening_quote_evidence import normalize_underlier_observation
     from src.application.short_vol_risk_context import build_portfolio_risk_context
     from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
@@ -1864,8 +1864,8 @@ def test_9898_live_mid_restores_0700_position_sizing_end_to_end(monkeypatch):
             calls.append(("rights", market))
             return {"status": "ok", "market": market, "underlier_right": "LV1"}
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda _cfg: SimpleNamespace(
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **_kw: Gateway())
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", lambda _cfg: SimpleNamespace(
         ok=True, status="ok", host="offline", port=11111))
 
     def make_obs(code, last, update, bid, ask):
@@ -1885,7 +1885,7 @@ def test_9898_live_mid_restores_0700_position_sizing_end_to_end(monkeypatch):
         "HK.09898": make_obs("HK.09898", 38.58, "2026-12-08 14:55:18", 38.54, 38.60),
     }
     assert observations["HK.09898"].reason_code == "underlier_quote_stale"
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: observations)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: observations)
     context = cash_portfolio({
         "cash_by_currency": {"CNY": 674716.3}, "source_observed_at": received.isoformat(),
         "position_snapshot_input": {"rows": [{
@@ -1932,7 +1932,7 @@ def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(
     sizing_recovery_inputs, monkeypatch, age_seconds, recovers
 ):
     from datetime import timedelta
-    from src.application.opend_market_snapshot_fetching import OpenDUnderlierObservation
+    from src.adapters.futu.market_snapshot_fetching import OpenDUnderlierObservation
     from src.application.opening_quote_evidence import normalize_underlier_observation
 
     context, cfg, batch = sizing_recovery_inputs
@@ -2009,8 +2009,8 @@ def test_recovery_keeps_live_mid_source_subject_to_300_second_recheck(
         snapshot_received_at_utc=session_capture.isoformat(),
         raw_snapshot_diagnostics={"bid_price": 99.9, "ask_price": 100.1, "bid_vol": 100, "ask_vol": 100},
     )
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: _LiveMidGateway())
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {"US.NVDA": nvda_obs})
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", lambda **kw: _LiveMidGateway())
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {"US.NVDA": nvda_obs})
     mid_quotes, mid_warnings = application._read_futu_quotes(
         ["NVDA"], runtime_config=cfg, contexts={"lx": context}, fx_observation={"rates": {"USDCNY": 7.2}}
     )

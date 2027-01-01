@@ -22,7 +22,7 @@ REPO = Path(__file__).resolve().parents[1]
 @pytest.mark.parametrize("environment", ["REAL", "SIMULATE"])
 def test_setup_selected_endpoint_reaches_quote_route_and_future_symbols(tmp_path, market, symbol, added, environment):
     from src.application.account_config import resolve_account_futu_settings
-    from src.application.futu_quote_routing import resolve_futu_quote_route
+    from src.adapters.futu.quote_routing import resolve_futu_quote_route
 
     root = tmp_path / "runtime"
     args = parse_args(["setup", "init", "--account-label", "lx", "--output-dir", str(root), "--market", market,
@@ -80,7 +80,7 @@ def test_starter_rejects_wrong_market_or_conflicting_alias_policies_before_write
 
 
 def test_new_market_account_canonicalizes_initial_symbols_and_policies(tmp_path):
-    from src.application.futu_quote_routing import resolve_futu_quote_route
+    from src.adapters.futu.quote_routing import resolve_futu_quote_route
 
     source = _source(tmp_path)
     result = mutate_yaml_account_config(repo_root=REPO, config_path=source, action="add", market="hk",

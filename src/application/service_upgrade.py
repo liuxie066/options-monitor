@@ -60,8 +60,9 @@ from src.application.service_drift import (
     service_drift,
 )
 from src.infrastructure.io_utils import parse_last_json_obj
-from src.infrastructure.opend_watchdog import (
-    is_non_retryable_opend_watchdog_payload,
+from src.application.provider_admission import (
+    build_market_watchdog_command,
+    is_non_retryable_market_watchdog_payload,
 )
 
 _CHILD_ENV_PASSTHROUGH_NAMES = {
@@ -1550,6 +1551,43 @@ def _restart_services_from_loaded_profile(
     return restarted
 
 
+_TARGET_OPEND_WATCHDOG_LAYOUTS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    ("src.adapters.futu.watchdog", ("src", "adapters", "futu", "watchdog.py")),
+    ("src.infrastructure.opend_watchdog", ("src", "infrastructure", "opend_watchdog.py")),
+)
+
+
+def _resolve_target_market_watchdog_module(repo_root: Path) -> str | None:
+    """Resolve OpenD watchdog -m entrypoint strictly from the trusted target release tree.
+
+    Allows ``repo_root`` itself to be a symlink (e.g. ``current -> releases/<ver>``),
+    but rejects any symlink component inside the release tree and never falls back to
+    the controller's own checkout.
+    """
+    try:
+        resolved_root = Path(repo_root).resolve()
+    except OSError:
+        return None
+    if not resolved_root.is_dir():
+        return None
+    for module_name, parts in _TARGET_OPEND_WATCHDOG_LAYOUTS:
+        cur = resolved_root
+        escaped = False
+        for part in parts:
+            cur = cur / part
+            if cur.is_symlink():
+                escaped = True
+                break
+        if escaped or not cur.is_file():
+            continue
+        try:
+            if cur.resolve().is_relative_to(resolved_root):
+                return module_name
+        except OSError:
+            continue
+    return None
+
+
 def _post_upgrade_service_health(
     *,
     profile: dict[str, Any],
@@ -1630,6 +1668,7 @@ def _post_upgrade_service_health(
                     and candidate > 0 and (isinstance(candidate, int) or math.isfinite(candidate))):
                 requested_budget = max(requested_budget, candidate)
     budget = min(requested_budget, 600.0)
+    watchdog_module = _resolve_target_market_watchdog_module(repo_root)
     for service_name in (name for name in services if "opend" in name):
         endpoint = next((item for item in opend_entries
                          if isinstance(item, dict) and item.get("service_name") == service_name), {})
@@ -1637,6 +1676,19 @@ def _post_upgrade_service_health(
         if not host or not isinstance(port, int) or not 1 <= port <= 65535:
             public = {"service": service_name, "check": "opend-login-check", "ok": False,
                       "reason_code": "OPEND_ENDPOINT_MISSING"}
+        elif watchdog_module is None:
+            public = {"service": service_name, "check": "opend-login-check", "ok": False,
+                      "reason_code": "OPEND_WATCHDOG_ENTRY_MISSING"}
+            operations.append({
+                "operation": "post_upgrade_service_health",
+                "check": "opend-login-check",
+                "service": service_name,
+                "ok": False,
+                "reason_code": "OPEND_WATCHDOG_ENTRY_MISSING",
+                "attempts": 0,
+                "waited_seconds": 0.0,
+                "retry_budget_seconds": budget,
+            })
         else:
             started = monotonic_fn()
             deadline = started + budget
@@ -1644,11 +1696,18 @@ def _post_upgrade_service_health(
             max_attempts = math.ceil(budget / 5) + 1
             for attempt in range(max_attempts):
                 remaining = max(0.0, deadline - monotonic_fn())
-                # Flag reference: external_services.run_opend_watchdog; omit --ensure for this read-only gate.
-                command = [str(_release_python(repo_root)), "-m", "src.infrastructure.opend_watchdog",
-                           "--json", "--host", host, "--port", str(port),
-                           "--retry-interval-sec", "5", "--retry-timeout-sec", str(remaining),
-                           "--success-threshold", "2", "--required-capability", "both", "--retry-enabled"]
+                # Flag reference: provider_admission.run_market_watchdog; omit --ensure for this read-only gate.
+                command = build_market_watchdog_command(
+                    python_executable=_release_python(repo_root),
+                    host=host,
+                    port=port,
+                    required_capability="both",
+                    retry_enabled=True,
+                    retry_interval_sec=5,
+                    retry_timeout_sec=remaining,
+                    success_threshold=2,
+                    module=watchdog_module,
+                )
                 result = _run_command(command, cwd=repo_root, run_cmd=run_cmd,
                                       timeout=math.ceil(remaining) + 35, stdout_limit=None)
                 attempts += 1
@@ -1664,7 +1723,7 @@ def _post_upgrade_service_health(
                 remaining = deadline - monotonic_fn()
                 if (
                     public["ok"]
-                    or is_non_retryable_opend_watchdog_payload(payload)
+                    or is_non_retryable_market_watchdog_payload(payload)
                     or remaining <= 0
                     or attempt == max_attempts - 1
                 ):

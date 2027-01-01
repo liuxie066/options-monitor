@@ -23,7 +23,7 @@ NEW = "Futu_OpenD_10.12.7300_Ubuntu18.04"
 
 @pytest.fixture
 def instances(tmp_path, monkeypatch):
-    from src.application.plugins.market_opend import upgrade
+    from src.adapters.futu.market_opend import upgrade
 
     entries = []
     for unit, port in zip(UNITS, (32117, 32462), strict=True):
@@ -126,7 +126,7 @@ def transient_startup(monkeypatch, instances, startup_failure):
                 if startup_failure == "listener" and observations["new_listener"] == 1:
                     return ""
             return f'LISTEN 0 128 127.0.0.1:{entry.port} 0.0.0.0:* users:(("FutuOpenD",pid=42421,fd=7))'
-        if args[:3] == (upgrade.sys.executable, "-m", "src.infrastructure.opend_watchdog"):
+        if args[:3] == (upgrade.sys.executable, "-m", "src.adapters.futu.watchdog"):
             assert args[args.index("--required-capability") + 1] == "both"
             assert "--ensure" not in args
             if entry.current.readlink() == Path(NEW):

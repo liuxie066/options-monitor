@@ -20,11 +20,11 @@ MARKETS = {
 
 def _public_fetch(monkeypatch, base, expirations, *, market, conflict=False):
     symbol, underlier, currency, zone, now = MARKETS[market]
-    from src.application import opend_symbol_fetching as symbols
-    from src.application.opend_market_snapshot_fetching import MarketSnapshotFetchResult
+    from src.adapters.futu import symbol_fetching as symbols
+    from src.adapters.futu.market_snapshot_fetching import MarketSnapshotFetchResult
     from src.application.required_data_fetching import build_fetch_request_from_spec, execute_required_data_opend
     from src.application.required_data_planning import RequiredDataFetchSpec, OptionSideFetchPlan, StrikeWindowPlan
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import gateway as futu_gateway
 
     fixture = CalendarQuoteFixture(market)
     if conflict:

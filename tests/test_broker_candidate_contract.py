@@ -173,7 +173,7 @@ def test_unavailable_longbridge_authority_cannot_seal_accepted_candidates(tmp_pa
 
 def test_real_longbridge_adapter_without_binding_seals_unavailable(tmp_path):
     from test_longbridge_portfolio_context import Client, config
-    from src.application.longbridge_portfolio_context import fetch_longbridge_portfolio_context
+    from src.adapters.longbridge.portfolio_context import fetch_longbridge_portfolio_context
     from domain.domain.risk_capacity import broker_capacity_binding
 
     context = fetch_longbridge_portfolio_context(cfg=config(), account="demo", client=Client(), environ={})
@@ -208,7 +208,8 @@ def test_longbridge_cc_prefilter_scanner_and_sealer(tmp_path, monkeypatch):
     from datetime import datetime
     from test_longbridge_portfolio_context import Client, stock, bound_config, binding_env
     from test_cc_spot_distance_contract import NOW as clock, _quote, _write_calendar, CONVERTER
-    from src.application import longbridge_portfolio_context, scan_sell_call
+    from src.adapters.longbridge import portfolio_context as longbridge_portfolio_context
+    from src.application import scan_sell_call
     from src.application.prefilters import apply_prefilters
     from src.application.sell_call_steps import run_sell_call_scan_and_summarize
 

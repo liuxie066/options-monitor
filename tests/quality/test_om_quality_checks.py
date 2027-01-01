@@ -29,7 +29,7 @@ from src.application.quality.position_checks import (
     normalize_opend_positions,
 )
 from src.application.quality.runtime_checks import build_runtime_checks, runtime_verdict
-from src.application.quality.opend_position_adapter import OpenDOptionSnapshot
+from src.adapters.futu.position_adapter import OpenDOptionSnapshot
 
 import test_trades_resolver_close
 import test_ledger_current_decision_projection as current_projection_tests

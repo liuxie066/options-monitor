@@ -61,7 +61,7 @@ def _chain_rows(count: int) -> list[dict[str, object]]:
 
 
 def _setup_common(monkeypatch, tmp_path: Path, *, gateway) -> Callable[..., dict[str, object]]:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     monkeypatch.setattr(mod, "build_ready_futu_quote_gateway", lambda **kwargs: gateway)
     monkeypatch.setattr(mod, "get_trading_date", lambda market: date(2026, 4, 28))
@@ -207,7 +207,7 @@ def test_fallback_uses_same_rate_limiter(monkeypatch, tmp_path: Path) -> None:
 
     fetch_symbol = _setup_common(monkeypatch, tmp_path, gateway=_build_gateway(chain_rows=chain_rows, snapshot_handler=_snapshot_handler))
 
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     def _fake_rate_limited_opend_call(**kwargs):  # type: ignore[no-untyped-def]
         limiter_calls.append(str(kwargs["endpoint"]))

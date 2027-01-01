@@ -680,8 +680,8 @@ def test_listener_recovers_source_independently_of_gateway_and_seal_failures(tmp
             pass
         def close(self):
             pass
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     clock = iter(range(0, 100_000, 61))
     monkeypatch.setattr(auto_intake.time, "monotonic", lambda: next(clock))
     checkpoints = []
@@ -689,7 +689,7 @@ def test_listener_recovers_source_independently_of_gateway_and_seal_failures(tmp
                         lambda *args, **kwargs: checkpoints.append(kwargs["reason"]))
     def gateway(**kwargs):
         raise ConnectionError("OpenD unavailable")
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_futu_gateway", gateway)
     monkeypatch.setattr(auto_intake, "reconcile_due_lifecycle_cases_for_source", lambda *args, **kwargs: {})
     monkeypatch.setattr(auto_intake, "recover_order_fee_targets", lambda *args, **kwargs:
                         {"targets": [], "selection_cursor": {"after": None}, "candidate_count": 0, "issues": []})
@@ -836,8 +836,8 @@ def test_listener_local_recovery_retries_while_opend_unavailable(tmp_path, monke
             pass
         def close(self):
             pass
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", History)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", History)
     actual = auto_intake._reconcile_source_completion
     attempts = []
     def reconcile(**kwargs):

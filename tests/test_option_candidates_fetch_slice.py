@@ -9,17 +9,17 @@ import time
 import pandas as pd
 import pytest
 
-from src.application import opend_symbol_fetching as fetch
-from src.application import option_chain_fetching as chains
-from src.application import opend_market_snapshot_fetching as snapshots
+from src.adapters.futu import symbol_fetching as fetch
+from src.adapters.futu import option_chain_fetching as chains
+from src.adapters.futu import market_snapshot_fetching as snapshots
 from src.application import option_candidates as candidates
 from src.application.opend_fetch_config import OpenDFetchLimits
-from src.application.opend_market_snapshot_fetching import fetch_option_snapshots, get_underlier_observation_opend
-from src.application.opend_rate_gate import OpenDRateGate
+from src.adapters.futu.market_snapshot_fetching import fetch_option_snapshots, get_underlier_observation_opend
+from src.adapters.futu.rate_gate import OpenDRateGate
 from src.application.opening_quote_evidence import normalize_underlier_observation
 from src.application.sell_put_strategy_risk import resolve_sell_put_underwriting_config
 from src.application.short_vol_metrics import fetch_realized_volatility_snapshot
-from src.infrastructure import futu_gateway as retry
+from src.adapters.futu import gateway as retry
 
 
 DAY = date(2026, 6, 1)

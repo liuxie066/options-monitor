@@ -8,14 +8,14 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.infrastructure.futu_trade_push import OpenDTradePushListener
+from src.adapters.futu.trade_push import OpenDTradePushListener
 
 
 @pytest.fixture(autouse=True)
 def _open_port(monkeypatch):
     """Tests mock the futu SDK; keep the port pre-check passing."""
 
-    from src.infrastructure import futu_gateway as mod
+    from src.adapters.futu import gateway as mod
 
     monkeypatch.setattr(mod, "port_open", lambda host, port: True)
     monkeypatch.setattr(
@@ -171,7 +171,7 @@ def test_trade_push_listener_health_uses_existing_trade_context(monkeypatch) -> 
 
 
 def test_trade_push_listener_health_raises_terminal_phone_verification(monkeypatch) -> None:
-    from src.infrastructure.futu_trade_push import TradeIntakeAuthRequired
+    from src.adapters.futu.trade_push import TradeIntakeAuthRequired
 
     _install_fake_sdk(monkeypatch, _health_context(lambda: (-1, "需要手机验证码")))
     listener = OpenDTradePushListener(host="127.0.0.1", port=11111, on_deal=lambda _row: None)
@@ -194,7 +194,7 @@ def test_trade_push_listener_health_raises_terminal_phone_verification(monkeypat
     ("登录密码被修改,已退出登录", "OPEND_LOGIN_INVALID", True),
 ])
 def test_trade_push_health_classifies_actual_login_evidence(monkeypatch, message, code, auth_required):
-    from src.infrastructure.futu_trade_push import TradeIntakeAuthRequired
+    from src.adapters.futu.trade_push import TradeIntakeAuthRequired
 
     context = _health_context(lambda: (-1, message))
     closed = []
@@ -214,7 +214,7 @@ def test_trade_push_health_classifies_actual_login_evidence(monkeypatch, message
 
 
 def _track_listener_workers(monkeypatch):
-    from src.infrastructure import futu_trade_push
+    from src.adapters.futu import trade_push as futu_trade_push
 
     workers = []
 
@@ -231,7 +231,7 @@ def _track_listener_workers(monkeypatch):
 
 @pytest.mark.parametrize("message", ["not logged in", "trade not logged in"])
 def test_trade_push_generic_init_log_uses_real_async_handshake_timeout(monkeypatch, message):
-    from src.infrastructure import futu_gateway as gateway
+    from src.adapters.futu import gateway as gateway
 
     contexts = []
     clock = [0.0]
@@ -289,7 +289,7 @@ def test_trade_push_generic_init_log_uses_real_async_handshake_timeout(monkeypat
 
 @pytest.mark.parametrize("message,auth_required", [("not logged in", False), ("需要手机验证码", True)])
 def test_trade_push_init_log_cancellation_or_auth_closes_late_context(monkeypatch, message, auth_required):
-    from src.infrastructure.futu_trade_push import TradeIntakeAuthRequired, TradeIntakeStartCancelled
+    from src.adapters.futu.trade_push import TradeIntakeAuthRequired, TradeIntakeStartCancelled
 
     release = threading.Event()
     emitted = threading.Event()
@@ -375,7 +375,7 @@ def test_trade_push_health_requires_explicit_ready_and_login(monkeypatch, state)
 
 @pytest.mark.parametrize("reason", ["cancel", "auth", "wait_error"])
 def test_abandoned_initialization_closes_late_context(monkeypatch, reason):
-    from src.infrastructure.futu_trade_push import TradeIntakeAuthRequired, TradeIntakeStartCancelled
+    from src.adapters.futu.trade_push import TradeIntakeAuthRequired, TradeIntakeStartCancelled
 
     entered, release, closed, stop = (threading.Event() for _ in range(4))
 
@@ -427,7 +427,7 @@ def test_initialization_failure_closes_owned_context(monkeypatch, failure):
 
 
 def test_trade_push_listener_detects_auth_while_constructor_blocks(monkeypatch) -> None:
-    from src.infrastructure.futu_trade_push import TradeIntakeAuthRequired
+    from src.adapters.futu.trade_push import TradeIntakeAuthRequired
 
     workers = _track_listener_workers(monkeypatch)
     release_constructor = threading.Event()
@@ -453,7 +453,7 @@ def test_trade_push_listener_detects_auth_while_constructor_blocks(monkeypatch) 
 
 
 def test_trade_push_listener_cancels_blocked_constructor_and_removes_handler(monkeypatch) -> None:
-    from src.infrastructure.futu_trade_push import TradeIntakeStartCancelled
+    from src.adapters.futu.trade_push import TradeIntakeStartCancelled
 
     workers = _track_listener_workers(monkeypatch)
     release_constructor = threading.Event()
@@ -499,8 +499,8 @@ def test_trade_push_listener_constructor_error_removes_handler(monkeypatch) -> N
 
 
 def test_listener_raises_typed_unreachable_when_port_closed(monkeypatch) -> None:
-    from src.infrastructure import futu_gateway as mod
-    from src.infrastructure.futu_gateway import FutuGatewayUnreachableError
+    from src.adapters.futu import gateway as mod
+    from src.adapters.futu.gateway import FutuGatewayUnreachableError
 
     monkeypatch.setattr(mod, "port_open", lambda host, port: False)
     _install_fake_sdk(monkeypatch, object)
@@ -705,7 +705,7 @@ def test_real_sdk_order_push_keeps_header_account_for_refresh_hint(monkeypatch, 
 
 
 def test_start_wait_hook_runs_repeatedly_before_initialization_and_stops(monkeypatch):
-    from src.infrastructure.futu_trade_push import TradeIntakeStartCancelled
+    from src.adapters.futu.trade_push import TradeIntakeStartCancelled
 
     constructed = threading.Event()
     release_constructor = threading.Event()

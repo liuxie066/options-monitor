@@ -18,6 +18,7 @@ from typing import Any, Callable, Mapping
 
 from src.infrastructure.fetch_control import check_fetch_control
 
+from domain.domain.fetch_source import normalize_fetch_source
 from domain.domain.symbol_identity import symbol_market
 from src.application.provider_admission import resolve_market_quote_port
 from src.ports.market_quote import MarketQuoteRoute
@@ -118,6 +119,71 @@ def _market_state_receipt(
     return _market_state_receipt_from_rows(rows, code=code, received=received)
 
 
+def _unavailable_quote_rights_receipt(market: str) -> dict[str, Any]:
+    return {
+        "quote_rights_status": "unavailable",
+        "quote_rights_market": market,
+        "quote_rights_underlier": "UNKNOWN",
+        "quote_rights_option": "UNKNOWN",
+        "quote_rights_received_at_utc": None,
+    }
+
+
+def _unavailable_market_state_receipt() -> dict[str, Any]:
+    return {
+        "market_state_after_snapshot": None,
+        "market_state_received_at_utc": None,
+    }
+
+
+def _normalize_refresh_source(value: Any) -> str:
+    text = str(value or "").strip()
+    if not text:
+        return ""
+    return normalize_fetch_source(text)
+
+
+def _classify_refresh_payload_meta(
+    payload: Mapping[str, Any],
+    *,
+    target_source: str,
+    target_route_key: str | None,
+    target_host: str,
+    target_port: Any,
+) -> str:
+    """Validate route/source identity before payload status.
+
+    Returns ``"route_mismatch"`` on missing/conflicting identity (which must
+    invalidate stale frozen rights), ``"payload_error"`` when identity matches
+    but the provider returned an error status (keeping ordinary failure policy),
+    or ``"ok"`` when both identity and status are valid.
+    """
+    meta = payload.get("meta")
+    if not isinstance(meta, Mapping):
+        return "route_mismatch"
+    observed_source = str(meta.get("source") or "").strip()
+    if not observed_source or _normalize_refresh_source(observed_source) != _normalize_refresh_source(target_source):
+        return "route_mismatch"
+    if target_route_key is not None:
+        observed_route_key = str(meta.get("route_key") or "").strip()
+        if observed_route_key != target_route_key:
+            return "route_mismatch"
+    if target_host and target_port not in (None, ""):
+        observed_host = str(meta.get("host") or "").strip()
+        if observed_host and observed_host != target_host:
+            return "route_mismatch"
+        observed_port = meta.get("port")
+        if observed_port not in (None, ""):
+            if isinstance(observed_port, bool) or not isinstance(observed_port, int):
+                return "route_mismatch"
+            if observed_port != int(target_port):
+                return "route_mismatch"
+    status = str(meta.get("status") or "").strip().lower()
+    if status and status != "ok":
+        return "payload_error"
+    return "ok"
+
+
 def refresh_roll_quote_evidence(
     *,
     targets: list[Mapping[str, Any]],
@@ -128,25 +194,36 @@ def refresh_roll_quote_evidence(
 ) -> dict[str, Any]:
     """Re-fetch the requested put contracts and their post-snapshot receipts.
 
-    The quote rows keep the provider's own observation timestamps. Market
-    state and quote rights are observed after the quote receipt so the
-    evaluation's ``state_time >= snapshot`` coherence rule still holds.
+    Phase 1 fetches and validates every target payload against its planned route
+    and source binding. Phase 2 groups valid targets by ``(market, route)`` and
+    observes market state and quote rights after the last snapshot in each group
+    so ``rights_time >= snapshot_time`` holds without rewriting timestamps.
     """
     quote_port = resolve_market_quote_port(dict(config))
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     rows_by_symbol: dict[str, list[dict[str, Any]]] = {}
     market_state: dict[str, dict[str, Any]] = {}
-    quote_rights: dict[str, dict[str, Any]] = {}
+    quote_rights_by_symbol: dict[str, dict[str, Any]] = {}
     reason_codes: list[str] = []
+    reason_codes_by_symbol: dict[str, list[str]] = {}
     observations: list[datetime] = []
     refreshed_contracts = 0
+    phase2_groups: dict[tuple[str, Any], list[tuple[str, MarketQuoteRoute, list[dict[str, Any]]]]] = {}
+
+    def _add_reason(symbol_name: str | None, code: str) -> None:
+        reason_codes.append(code)
+        if symbol_name:
+            reason_codes_by_symbol.setdefault(symbol_name, []).append(code)
+
+    # Phase 1: fetch and strictly validate all requested symbols before observing group receipts.
     for target in targets:
         check_fetch_control(deadline, cancelled)
         symbol = str(target.get("symbol") or "").strip()
         expirations = [str(value) for value in target.get("expirations") or []]
         if not symbol or not expirations:
-            reason_codes.append("quote_refresh_target_invalid")
+            _add_reason(symbol or None, "quote_refresh_target_invalid")
             continue
+        market = str(symbol_market(symbol) or "").upper()
         target_route_key = str(target.get("route_key") or "").strip() or None
         target_host = str(target.get("host") or "").strip()
         target_port = target.get("port")
@@ -195,7 +272,25 @@ def refresh_roll_quote_evidence(
             )
         except Exception:
             check_fetch_control(deadline, cancelled)
-            reason_codes.append("quote_refresh_failed")
+            _add_reason(symbol, "quote_refresh_failed")
+            continue
+        meta_status = (
+            _classify_refresh_payload_meta(
+                payload,
+                target_source=target_source,
+                target_route_key=target_route_key,
+                target_host=target_host,
+                target_port=target_port,
+            )
+            if isinstance(payload, Mapping)
+            else "route_mismatch"
+        )
+        if meta_status == "route_mismatch":
+            _add_reason(symbol, "quote_refresh_route_mismatch")
+            quote_rights_by_symbol[symbol] = _unavailable_quote_rights_receipt(market)
+            continue
+        if meta_status == "payload_error":
+            _add_reason(symbol, "quote_refresh_failed")
             continue
         rows = [
             dict(row)
@@ -205,7 +300,7 @@ def refresh_roll_quote_evidence(
             and str(row.get("option_type") or "").strip().lower() == "put"
         ]
         if not rows:
-            reason_codes.append("quote_refresh_empty")
+            _add_reason(symbol, "quote_refresh_empty")
             continue
         rows_by_symbol[symbol] = rows
         refreshed_contracts += len(rows)
@@ -214,35 +309,53 @@ def refresh_roll_quote_evidence(
                 value = _timestamp(row.get(field))
                 if value is not None:
                     observations.append(value)
-        market = str(symbol_market(symbol) or "").upper()
-        received = _received_after(datetime.now(timezone.utc), rows)
+        phase2_groups.setdefault(
+            (market, refresh_route.isolation_key()), []
+        ).append((symbol, refresh_route, rows))
+
+    # Phase 2: observe market state per symbol and quote rights once per (market, route)
+    # after all snapshots in the group have completed.
+    for (market, _isolation_key), entries in phase2_groups.items():
         check_fetch_control(deadline, cancelled)
+        group_route = entries[0][1]
+        group_rows = [row for _sym, _route, sym_rows in entries for row in sym_rows]
         try:
-            gateway = quote_port.open_session(refresh_route, **controls)
+            gateway = quote_port.open_session(group_route, **controls)
         except Exception:
             check_fetch_control(deadline, cancelled)
             gateway = None
         if gateway is None:
-            reason_codes.append("quote_refresh_state_unavailable")
+            for sym, _route, _sym_rows in entries:
+                market_state[sym] = _unavailable_market_state_receipt()
+                _add_reason(sym, "quote_refresh_state_unavailable")
+                if market:
+                    quote_rights_by_symbol[sym] = _unavailable_quote_rights_receipt(market)
+                    _add_reason(sym, "quote_refresh_rights_unavailable")
             continue
         try:
-            state = _market_state_receipt(
-                quote_port, gateway, symbol=symbol, received=received,
-                deadline=deadline, cancelled=cancelled,
-            )
-            if state is not None:
-                market_state[symbol] = state
-            else:
-                reason_codes.append("quote_refresh_state_unavailable")
-            if market and market not in quote_rights:
-                rights = _quote_rights_receipt(
-                    quote_port, gateway, market=market, received=received,
+            for sym, _route, sym_rows in entries:
+                state_received = _received_after(datetime.now(timezone.utc), sym_rows)
+                state = _market_state_receipt(
+                    quote_port, gateway, symbol=sym, received=state_received,
                     deadline=deadline, cancelled=cancelled,
                 )
-                if rights is not None:
-                    quote_rights[market] = rights
+                if state is not None:
+                    market_state[sym] = state
                 else:
-                    reason_codes.append("quote_refresh_rights_unavailable")
+                    market_state[sym] = _unavailable_market_state_receipt()
+                    _add_reason(sym, "quote_refresh_state_unavailable")
+            if market:
+                rights_received = _received_after(datetime.now(timezone.utc), group_rows)
+                rights = _quote_rights_receipt(
+                    quote_port, gateway, market=market, received=rights_received,
+                    deadline=deadline, cancelled=cancelled,
+                )
+                for sym, _route, _sym_rows in entries:
+                    if rights is not None:
+                        quote_rights_by_symbol[sym] = dict(rights)
+                    else:
+                        quote_rights_by_symbol[sym] = _unavailable_quote_rights_receipt(market)
+                        _add_reason(sym, "quote_refresh_rights_unavailable")
         finally:
             try:
                 gateway.close()
@@ -259,9 +372,13 @@ def refresh_roll_quote_evidence(
         "schema_version": ROLL_QUOTE_REFRESH_SCHEMA,
         "status": status,
         "reason_codes": sorted(set(reason_codes)),
+        "reason_codes_by_symbol": {
+            sym: sorted(set(codes))
+            for sym, codes in reason_codes_by_symbol.items()
+        },
         "rows": rows_by_symbol,
         "market_state": market_state,
-        "quote_rights": quote_rights,
+        "quote_rights_by_symbol": quote_rights_by_symbol,
         "observed_at_utc": min(observations).isoformat() if observations else None,
         "refreshed_contracts": refreshed_contracts,
     }

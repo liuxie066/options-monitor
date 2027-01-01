@@ -11,11 +11,11 @@ FAKE_FUTU_ACC_ID_SY = "123456789012345680"
 
 @pytest.fixture(autouse=True)
 def _offline_market_fx(monkeypatch):
-    monkeypatch.setattr("src.application.futu_portfolio_context._fetch_market_exchange_rate_observation", lambda **_: None)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context._fetch_market_exchange_rate_observation", lambda **_: None)
 
 
 def _futu_context(*, balance_rows=None, position_rows=None, account: str = "lx", **overrides):
-    from src.application.futu_portfolio_context import build_futu_portfolio_context
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context
 
     return build_futu_portfolio_context(
         balance_rows=[] if balance_rows is None else balance_rows,
@@ -30,7 +30,7 @@ def _futu_portfolio_cfg(**extra) -> dict:
 
 
 def test_scenario_supplied_fx_skips_context_fx_fetch(monkeypatch) -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     monkeypatch.setattr(
         fc,
@@ -75,7 +75,7 @@ def test_resolve_trade_intake_futu_account_ids_uses_runtime_mapping() -> None:
 
 
 def test_infer_futu_portfolio_settings_prefers_account_settings() -> None:
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
 
     cfg = {
         "portfolio": {
@@ -112,7 +112,7 @@ def test_infer_futu_portfolio_settings_prefers_account_settings() -> None:
 
 
 def test_infer_futu_settings_merges_partial_account_override_per_key() -> None:
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
 
     cfg = {
         "portfolio": {
@@ -143,7 +143,7 @@ def test_infer_futu_settings_merges_partial_account_override_per_key() -> None:
 def test_infer_futu_settings_rejects_unknown_environment() -> None:
     import pytest
 
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
 
     with pytest.raises(ValueError, match="invalid futu trd_env"):
         infer_futu_portfolio_settings(
@@ -160,7 +160,7 @@ def test_infer_futu_settings_rejects_unknown_environment() -> None:
 
 
 def test_infer_futu_portfolio_settings_falls_back_to_symbol_fetch_config() -> None:
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.adapters.futu.portfolio_context import infer_futu_portfolio_settings
 
     cfg = {
         "portfolio": {"source": "auto"},
@@ -347,7 +347,7 @@ def test_mixed_ordinary_and_assigned_shares_remain_unallocated_for_wheel_return(
 
 
 def test_build_futu_portfolio_context_binds_capacity_to_physical_account() -> None:
-    from src.application.futu_portfolio_context import build_futu_portfolio_context
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context
 
     common = {
         "balance_rows": [{"currency": "USD", "us_cash": 10_000}],
@@ -377,7 +377,7 @@ def test_build_futu_portfolio_context_binds_capacity_to_physical_account() -> No
     assert primary["capacity_identity_hash"] != secondary["capacity_identity_hash"]
     assert primary["cash_capacity_by_currency"]["USD"]["pool_additive_across_candidates"] is False
 def test_fetch_futu_portfolio_context_filters_rows_by_mapped_account_ids() -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     class _FakeGateway:
         balance_calls: list[int] = []
@@ -444,7 +444,7 @@ def test_fetch_futu_portfolio_context_filters_rows_by_mapped_account_ids() -> No
 
 
 def test_fetch_futu_portfolio_context_rejects_multiple_physical_accounts() -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     with pytest.raises(ValueError, match="exactly one physical account_id"):
         fc.fetch_futu_portfolio_context(
@@ -464,7 +464,7 @@ def test_fetch_futu_portfolio_context_rejects_multiple_physical_accounts() -> No
 
 def test_option_capacity_snapshot_fetches_current_futu_contract_terms(monkeypatch) -> None:
     from types import SimpleNamespace
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     code = "HK.MET261127C80000"
     class Broker:
@@ -501,7 +501,7 @@ def test_option_capacity_snapshot_fetches_current_futu_contract_terms(monkeypatc
 
 
 def test_fetch_futu_portfolio_context_uses_account_settings_account_id_without_trade_mapping() -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     captured: dict[str, list] = {"balance": [], "positions": []}
 
@@ -570,7 +570,7 @@ def test_fetch_futu_portfolio_context_preserves_stock_snapshot_quality_for_prefi
     position_rows: list[dict],
     expected_reason: str,
 ) -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
     from src.application.prefilters import apply_prefilters
 
     class _FakeGateway:
@@ -637,7 +637,7 @@ def test_fetch_futu_portfolio_context_preserves_stock_snapshot_quality_for_prefi
 def test_fetch_futu_portfolio_context_rejects_non_numeric_mapped_account_id() -> None:
     import pytest
 
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     class _FakeGateway:
         def get_account_balance(self, **kwargs):
@@ -791,7 +791,7 @@ def test_build_futu_portfolio_context_dedups_balance_rows_by_acc_env_currency() 
 
 
 def test_filter_rows_for_account_ids_rejects_wrong_env_even_without_acc_id() -> None:
-    from src.application.futu_portfolio_context import _filter_rows_for_account_ids
+    from src.application.portfolio_context_qualification import _filter_rows_for_account_ids
 
     rows = [
         {"trd_env": "SIMULATE", "currency": "USD", "cash": 100},
@@ -810,7 +810,7 @@ def test_filter_rows_for_account_ids_rejects_wrong_env_even_without_acc_id() -> 
 def test_fetch_futu_portfolio_context_requires_explicit_environment() -> None:
     import pytest
 
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     with pytest.raises(ValueError, match="trd_env is required"):
         fc.fetch_futu_portfolio_context(
@@ -834,7 +834,7 @@ def test_fetch_futu_portfolio_context_requires_explicit_environment() -> None:
 
 
 def test_fetch_futu_portfolio_context_passes_trd_env_and_filters_simulate_rows() -> None:
-    import src.application.futu_portfolio_context as fc
+    import src.adapters.futu.portfolio_context as fc
 
     captured: dict[str, list] = {"balance_kwargs": [], "position_kwargs": []}
 

@@ -331,7 +331,7 @@ def _cross_market_put_scope(tmp_path, monkeypatch, *, ordinary_metadata=False):
 def _cross_market_cash_observation(repo, *, market, cash_hkd, unavailable=None):
     from datetime import datetime, timezone
     from cash_evidence_helpers import cash_portfolio
-    from src.application.futu_portfolio_context import build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_position_snapshot
     from src.application.ledger.api import read_trade_attribution_facts
 
     observed = datetime.fromtimestamp(_CASH_NOW / 1000, timezone.utc).isoformat()

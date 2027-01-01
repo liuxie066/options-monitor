@@ -7,7 +7,7 @@ import pytest
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.trade_execution import execution_identity_from_input
-from src.application.futu_portfolio_context import build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 from src.application.ledger.api import read_trade_attribution_facts, read_trade_attribution_snapshot
 from src.application.trades import attribution
 from src.application.trades.auto_intake import _process_payload

@@ -76,9 +76,9 @@ class ConsumerProvider(RecordingProvider):
 def legacy_market_reads_forbidden(no_live_io, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("alternate provider fell through to a legacy OpenD read")
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_spot_opend", forbidden)
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", forbidden)
-    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", forbidden)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_spot_opend", forbidden)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.get_underlier_observations_opend", forbidden)
+    monkeypatch.setattr("src.adapters.futu.quote_routing.resolve_futu_quote_route", forbidden)
 
 
 @pytest.mark.parametrize("entry", ["quote_reader", "prepared_risk"])

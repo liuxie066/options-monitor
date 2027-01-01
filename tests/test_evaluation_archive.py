@@ -11,7 +11,7 @@ from domain.domain.performance.evaluation_window import EvaluationWindow
 from src.application import query_cursor
 from src.application.agent_tools import positions
 from src.application.config_yaml import build_yaml_runtime_config_file
-from src.application.futu_portfolio_context import build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 from src.application.ledger.read_only_evidence import open_performance_query_repo
 from src.application.performance import query, query_http
 from src.infrastructure.option_performance_client import query_option_performance

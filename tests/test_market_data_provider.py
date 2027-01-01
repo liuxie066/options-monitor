@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.application import option_candidates as candidates
-from src.application import opend_symbol_fetching as opend
+from src.adapters.futu import symbol_fetching as opend
 from src.application import provider_admission as admission
 from src.application import required_data_fetching as fetching
 from src.application.multi_tick import required_data_prefetch as scheduled
@@ -28,7 +28,7 @@ def no_live_io(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("market provider test attempted live I/O")
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", forbidden)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", forbidden)
     monkeypatch.setattr("socket.create_connection", forbidden)
     monkeypatch.setattr("urllib.request.urlopen", forbidden)
 
@@ -242,7 +242,9 @@ class _FixtureOptionChainPort:
 
     def fetch_option_chains(self, query=None, *, session=None, **options):
         if query is not None:
-            return admission._OpenDOptionChainAdapter(self._provider).fetch_option_chains(
+            from src.adapters.futu.market_opend import OpenDOptionChainAdapter
+
+            return OpenDOptionChainAdapter(self._provider).fetch_option_chains(
                 query, session=session, **options
             )
         raw = self._provider.fetch_option_chains(**options)
@@ -338,7 +340,7 @@ def test_opend_delegates_exact_request_and_evidence(monkeypatch, tmp_path):
 
 
 def test_opend_auxiliary_capabilities_preserve_exact_contract(monkeypatch):
-    from src.application import opend_market_snapshot_fetching as snapshots
+    from src.adapters.futu import market_snapshot_fetching as snapshots
 
     seen = []
     errors = []

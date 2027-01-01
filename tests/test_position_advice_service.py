@@ -21,7 +21,7 @@ def no_live(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("attempted unexpected external I/O")
     monkeypatch.setattr("socket.create_connection", forbidden)
-    monkeypatch.setattr("src.application.plugins.market_opend.OpenDMarketDataProvider.open_quote_gateway", forbidden)
+    monkeypatch.setattr("src.adapters.futu.market_opend.OpenDMarketDataProvider.open_quote_gateway", forbidden)
 
 
 def evaluate(tmp_path, payload, **kwargs):

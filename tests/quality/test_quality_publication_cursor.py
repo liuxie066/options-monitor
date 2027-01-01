@@ -14,7 +14,7 @@ from src.application.ledger.api import project_trade_event_log
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.ledger.repository_schema import initialize_ledger_connection
 from src.application.quality import service as service_module
-from src.application.quality.opend_position_adapter import OpenDOptionSnapshot
+from src.adapters.futu.position_adapter import OpenDOptionSnapshot
 from src.application.quality.service import OMQualityService
 from src.infrastructure.quality.artifact_repository import QualityArtifactRepository
 from src.infrastructure.quality.control_state_repository import QualityControlStateRepository

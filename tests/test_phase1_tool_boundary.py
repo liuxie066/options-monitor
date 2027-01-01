@@ -16,11 +16,11 @@ def _keep_prefetch_planning_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("src.application.opend_utils.get_trading_date", lambda market: trading_day)
 
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observation",
         lambda *_args, **_kwargs: 100.0,
     )
     monkeypatch.setattr(
-        "src.application.opend_symbol_chain_fetching.list_option_expirations",
+        "src.adapters.futu.symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: [(trading_day + timedelta(days=14)).isoformat()],
     )
     monkeypatch.setattr(
@@ -35,7 +35,7 @@ def _keep_prefetch_planning_offline(monkeypatch: pytest.MonkeyPatch) -> None:
         lambda **_kwargs: {"quote_receipt_path": None},
     )
     monkeypatch.setattr(
-        "src.application.earnings_calendar.prefetch_market_earnings_calendars",
+        "src.adapters.futu.earnings_calendar.prefetch_market_earnings_calendars",
         lambda **kwargs: {
             "schema_version": "opend_earnings_calendar.v1",
             "source": "opend",
@@ -247,7 +247,7 @@ def test_prefetch_required_data_fails_closed_when_merged_put_plan_lacks_spot(
     from src.application.multi_tick import required_data_prefetch as mod
 
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observation",
         lambda *_args, **_kwargs: None,
     )
     with pytest.raises(

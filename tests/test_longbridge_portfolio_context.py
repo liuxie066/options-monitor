@@ -14,8 +14,8 @@ from types import SimpleNamespace
 import pytest
 
 from domain.domain.risk_capacity import evaluate_cash_snapshot
-from src.application.longbridge_portfolio_context import fetch_longbridge_portfolio_context
-from src.infrastructure.longbridge_gateway import LongbridgeGateway, credential_binding_fingerprint
+from src.adapters.longbridge.portfolio_context import fetch_longbridge_portfolio_context
+from src.adapters.longbridge.gateway import LongbridgeGateway, credential_binding_fingerprint
 
 
 def config():
@@ -155,7 +155,7 @@ def test_total_cash_valuation_is_separate_from_capacity_without_double_counting(
 
 def test_offline_fingerprint_preview_has_no_credentials_or_sdk_import():
     env = {**os.environ, **binding_env()}
-    code = "import sys; from src.infrastructure.longbridge_gateway import main; main(); assert 'longbridge.openapi' not in sys.modules"
+    code = "import sys; from src.adapters.longbridge.gateway import main; main(); assert 'longbridge.openapi' not in sys.modules"
     result = subprocess.run([sys.executable, "-c", code, "--account-id", "expected-123",
         "--credentials-env-prefix", "OM_LB_DEMO", "--region", "ap", "--trd-env", "REAL"],
         env=env, text=True, capture_output=True, check=True)
@@ -281,7 +281,7 @@ def test_optional_sdk_lazy_and_missing_credentials_precede_import(monkeypatch):
         assert not name.startswith("longbridge"), "must not import optional SDK"
         return original(name, *args, **kwargs)
     monkeypatch.setattr(builtins, "__import__", guarded)
-    importlib.reload(sys.modules["src.infrastructure.longbridge_gateway"])
+    importlib.reload(sys.modules["src.adapters.longbridge.gateway"])
     with pytest.raises(ValueError, match="environment variable missing"):
         LongbridgeGateway(config()["account_settings"]["demo"]["longbridge"], environ={})
 
@@ -337,7 +337,7 @@ def test_env_file_credentials_match_preview_and_gateway_without_global_secret_in
     assert calls == [{"app_key": "fixture-key", "app_secret": "fixture-secret",
                       "access_token": "fixture-token", "enable_papertrading": False}]
     gateway.close()
-    preview = subprocess.run([sys.executable, "-B", "-m", "src.infrastructure.longbridge_gateway",
+    preview = subprocess.run([sys.executable, "-B", "-m", "src.adapters.longbridge.gateway",
         "--account-id", settings["account_id"], "--credentials-env-prefix", settings["credentials_env_prefix"]],
         env=dict(os.environ), text=True, capture_output=True, check=True)
     assert json.loads(preview.stdout)["credential_binding_sha256"] == settings["credential_binding_sha256"]

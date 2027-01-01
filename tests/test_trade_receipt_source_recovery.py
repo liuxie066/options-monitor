@@ -7,7 +7,7 @@ import pytest
 
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
 from src.application.trades import auto_intake, receipt
-from src.infrastructure.futu_trade_push import OpenDTradePushListener
+from src.adapters.futu.trade_push import OpenDTradePushListener
 from tests.test_trade_receipt_recovery import _payload, _processor, _stored
 
 
@@ -30,7 +30,7 @@ def _callback(tmp_path, repo, monkeypatch, sender, *, receipt_config=None):
 
 
 def _run(tmp_path, monkeypatch, repo, source, callback, stop):
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", lambda **_: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", lambda **_: SimpleNamespace(close=lambda: None))
     return auto_intake._run_listener_source_loop(
         source=source, repo=repo, cfg={}, cfg_path=tmp_path / "config.json", runtime_root=tmp_path,
         runtime_root_source="test", intake_cfg={"mode": "apply", "enabled": True},
@@ -137,7 +137,7 @@ def test_source_isolates_recovery_error_and_retries_during_start(tmp_path, monke
         def close(self):
             pass
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
     monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", recover)
     assert _run(tmp_path, monkeypatch, repo, source, lambda _: {}, stop) == 0
     assert calls == [0, 61]
@@ -185,9 +185,9 @@ def test_source_runs_due_recovery_in_existing_normal_and_reconnect_loops(tmp_pat
         def close(self):
             pass
 
-    monkeypatch.setattr("src.infrastructure.futu_trade_push.OpenDTradePushListener", Listener)
+    monkeypatch.setattr("src.adapters.futu.trade_push.OpenDTradePushListener", Listener)
     monkeypatch.setattr(auto_intake, "recover_trade_intake_receipts", recover)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_futu_gateway", lambda **_: pytest.fail("recovery must not require broker availability"))
+    monkeypatch.setattr("src.adapters.futu.gateway.build_futu_gateway", lambda **_: pytest.fail("recovery must not require broker availability"))
     assert _run(tmp_path, monkeypatch, repo, source, lambda _: {}, stop) == 0
     assert recovered == [0, 61 if phase == "normal" else 60]
     assert Listener.starts == (1 if phase == "normal" else 2)

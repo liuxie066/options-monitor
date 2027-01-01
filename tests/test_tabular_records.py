@@ -11,7 +11,8 @@ import numpy as np
 import pandas as pd
 import pytest
 
-from src.infrastructure import fetch_control, futu_gateway
+from src.adapters.futu import gateway as futu_gateway
+from src.infrastructure import fetch_control
 from src.infrastructure.tabular_records import dataframe_records
 
 

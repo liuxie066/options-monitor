@@ -6,7 +6,7 @@ from typing import Any
 import pytest
 
 from src.application.multi_tick import required_data_prefetch as prefetch
-from src.infrastructure.futu_gateway_pool import (
+from src.adapters.futu.gateway_pool import (
     ThreadLocalFutuGatewayPool,
     is_gateway_connection_error,
 )
@@ -126,7 +126,7 @@ def test_pure_coverage_contract_and_artifact_failures_do_not_close_gateway(
 ) -> None:
     gateway = _Gateway()
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_gateway",
         lambda **kwargs: gateway,
     )
     pool = ThreadLocalFutuGatewayPool()
@@ -157,7 +157,7 @@ def test_inprocess_structured_connection_failures_close_and_rebuild_gateway(
         return _connection_failure_payload()
 
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_gateway",
         _build_gateway,
     )
     pool = ThreadLocalFutuGatewayPool()

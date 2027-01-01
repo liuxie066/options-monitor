@@ -4,7 +4,7 @@ from typing import Any
 
 from src.application.agent_tools.base import AgentTool, build_agent_tool
 from src.application.account_config import accounts_from_config
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+from src.application.broker_identity import infer_futu_broker_settings_offline
 from src.application.account_config import list_account_config_views
 from src.application.ledger.api import open_position_ledger as load_option_positions_repo
 from src.application.agent_tool_config import load_runtime_config
@@ -12,7 +12,6 @@ from src.application.agent_tools.runtime_helpers import mask_account_id
 from src.application.agent_tool_contracts import AgentToolError, mask_path
 from src.application.account_config import normalize_accounts
 from src.application.account_config import resolve_account_broker_binding_sets
-from src.application.futu_quote_routing import resolve_futu_quote_route
 from src.application.agent_tools.runtime_helpers import read_json_object_or_empty
 from src.application.agent_tool_config import repo_base
 from src.application.agent_tools.runtime_helpers import resolve_data_config_ref
@@ -20,8 +19,9 @@ from src.application.agent_tools.runtime_helpers import resolve_public_data_conf
 from src.application.agent_tools.runtime_helpers import run_futu_doctor
 from src.application.agent_tools.runtime_helpers import validate_runtime_config
 from src.application.agent_tool_config import write_tools_enabled
-from src.infrastructure.futu_gateway import (
-    build_ready_futu_broker_gateway,
+from src.application.provider_admission import (
+    inspect_market_quote_route_offline,
+    probe_broker_readiness,
 )
 
 
@@ -240,13 +240,17 @@ def _healthcheck_tool(
         mask_path=lambda value: _mask_path_str(value),
         list_account_config_views=list_account_config_views,
         mask_account_id=mask_account_id,
-        infer_futu_portfolio_settings=infer_futu_portfolio_settings,
+        infer_futu_portfolio_settings=lambda cfg, *, account=None: infer_futu_broker_settings_offline(
+            cfg,
+            account=account,
+            allow_shared_portfolio_in_multi_account=True,
+        ),
         load_option_positions_repo=load_option_positions_repo,
         run_futu_doctor=run_futu_doctor,
         write_tools_enabled=write_tools_enabled,
         resolve_account_broker_binding_sets=resolve_account_broker_binding_sets,
-        resolve_futu_quote_route=resolve_futu_quote_route,
-        build_ready_futu_broker_gateway=build_ready_futu_broker_gateway,
+        resolve_futu_quote_route=inspect_market_quote_route_offline,
+        build_ready_futu_broker_gateway=probe_broker_readiness,
     )
 
 

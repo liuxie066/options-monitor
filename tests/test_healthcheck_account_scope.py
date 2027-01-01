@@ -81,7 +81,7 @@ def test_unknown_account_stops_before_dependency_probes(
             "read_json_object_or_empty",
             "list_account_config_views",
             "run_futu_doctor",
-            "build_ready_futu_broker_gateway",
+            "probe_broker_readiness",
         )),
     ):
         for name in names:
@@ -195,9 +195,9 @@ def test_valid_account_quote_readiness_failure_remains_diagnostic(
 
 def test_healthcheck_timeout_reaches_real_doctor_and_stops_late_quote_probe(healthcheck_payload, monkeypatch):
     import time
-    from src.application import futu_doctor
+    from src.adapters.futu import doctor as futu_doctor
     from src.application.agent_tools import runtime_helpers
-    from src.infrastructure import futu_gateway, opend_watchdog
+    from src.adapters.futu import gateway as futu_gateway, watchdog as opend_watchdog
     clock, contexts, later = [100.0], [], []
     monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(diagnostics, "run_futu_doctor", runtime_helpers.run_futu_doctor)

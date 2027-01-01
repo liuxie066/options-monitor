@@ -313,7 +313,7 @@ def _cfg(**overrides) -> dict:
 
 
 def test_watchdog_error_code_mapping() -> None:
-    import src.infrastructure.opend_watchdog as w
+    import src.adapters.futu.watchdog as w
 
     c, _ = w.classify_watchdog_result(None, 'OpenD port not open: 127.0.0.1:11111')
     assert c == 'OPEND_PORT_CLOSED'
@@ -335,7 +335,7 @@ def test_watchdog_error_code_mapping() -> None:
 
 
 def _watchdog_quote_responses(monkeypatch, responses):
-    from src.infrastructure import futu_gateway, opend_watchdog
+    from src.adapters.futu import gateway as futu_gateway, watchdog as opend_watchdog
 
     pending = list(responses)
     contexts = []
@@ -373,7 +373,7 @@ def _watchdog_quote_responses(monkeypatch, responses):
     ("both", True, True, None),
 ])
 def test_watchdog_classifies_real_unlogged_state_text(monkeypatch, capability, qot, trd, expected):
-    from src.infrastructure import opend_watchdog as w
+    from src.adapters.futu import watchdog as w
 
     state = {"program_status_type": "READY", "qot_logined": qot, "trd_logined": trd}
     contexts, pending = _watchdog_quote_responses(monkeypatch, [(0, state)])
@@ -398,7 +398,7 @@ def test_watchdog_classifies_real_unlogged_state_text(monkeypatch, capability, q
 ])
 @pytest.mark.parametrize("raised", [False, True])
 def test_watchdog_provider_login_evidence(monkeypatch, message, expected, action, raised):
-    from src.infrastructure import opend_watchdog as w
+    from src.adapters.futu import watchdog as w
 
     response = RuntimeError(message) if raised else (-1, message)
     contexts, pending = _watchdog_quote_responses(monkeypatch, [response])
@@ -417,7 +417,7 @@ def test_watchdog_provider_login_evidence(monkeypatch, message, expected, action
 ])
 @pytest.mark.parametrize("suffix", ["", ": socket timeout", ": disconnected"])
 def test_watchdog_login_absence_does_not_add_probe_retry(monkeypatch, message, expected, suffix):
-    from src.infrastructure import opend_watchdog as w
+    from src.adapters.futu import watchdog as w
 
     contexts, pending = _watchdog_quote_responses(monkeypatch, [(-1, message + suffix)])
     state, error, action = w.get_global_state("synthetic.invalid", 1, retry_once=True, ensure=True)
@@ -428,7 +428,7 @@ def test_watchdog_login_absence_does_not_add_probe_retry(monkeypatch, message, e
 
 @pytest.mark.parametrize("recovered", [False, True])
 def test_watchdog_transport_still_retries_once_and_closes(monkeypatch, recovered):
-    from src.infrastructure import opend_watchdog as w
+    from src.adapters.futu import watchdog as w
 
     ready = {"program_status_type": "READY", "qot_logined": True, "trd_logined": True}
     contexts, pending = _watchdog_quote_responses(monkeypatch, [
@@ -747,7 +747,7 @@ def test_late_delivery_confirmation_does_not_mark_new_incident(monkeypatch, tmp_
 
 def test_port_retry_loop_recovers_within_window(monkeypatch) -> None:
     """Port recovers after 2 closed checks → retry loop returns True."""
-    import src.infrastructure.opend_watchdog as w
+    import src.adapters.futu.watchdog as w
 
     call_count = {"n": 0}
 
@@ -781,7 +781,7 @@ def test_port_retry_loop_recovers_within_window(monkeypatch) -> None:
 
 def test_port_retry_loop_exhausts_window(monkeypatch) -> None:
     """Port never opens → retry loop returns False after timeout."""
-    import src.infrastructure.opend_watchdog as w
+    import src.adapters.futu.watchdog as w
 
     monkeypatch.setattr(w, "port_open", lambda *_a, **_k: False)
     monkeypatch.setattr(w, "try_start_opend", lambda: (False, "failed"))
@@ -824,7 +824,7 @@ def test_port_retry_loop_exhausts_window(monkeypatch) -> None:
 
 def test_port_retry_loop_no_start_when_ensure_false(monkeypatch) -> None:
     """With ensure=False, try_start_opend must not be called."""
-    import src.infrastructure.opend_watchdog as w
+    import src.adapters.futu.watchdog as w
 
     start_called = {"n": 0}
 

@@ -58,7 +58,7 @@ def _bind_reconcile_due_routes(monkeypatch, cli_mod) -> None:
         },
     )
     monkeypatch.setattr(
-        "src.application.futu_quote_routing.resolve_futu_quote_route",
+        "src.adapters.futu.quote_routing.resolve_futu_quote_route",
         lambda _cfg, **_kw: SimpleNamespace(
             ok=True,
             host="127.0.0.1",
@@ -1360,8 +1360,8 @@ def test_option_positions_cli_reconcile_due_preview_does_not_build_gateways(
     def fail_gateway(**kwargs):
         raise AssertionError(f"gateway built during preview: {kwargs}")
 
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_broker_gateway", fail_gateway)
-    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", fail_gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_broker_gateway", fail_gateway)
+    monkeypatch.setattr("src.adapters.futu.gateway.build_ready_futu_quote_gateway", fail_gateway)
     original_reconcile = cli_mod.reconcile_due_lifecycle_cases_for_source
 
     def reconcile(_repo, **kwargs):
@@ -1571,11 +1571,11 @@ def test_option_positions_cli_reconcile_due_apply_checkpoints_before_gateways(
         checkpoint,
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_broker_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_broker_gateway",
         gateway("broker"),
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_quote_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_quote_gateway",
         gateway("quote"),
     )
 
@@ -1669,11 +1669,11 @@ def test_option_positions_cli_checkpoint_failure_blocks_gateways(
         raise AssertionError("gateway must remain unopened")
 
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_broker_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_broker_gateway",
         fail_gateway,
     )
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_quote_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_quote_gateway",
         fail_gateway,
     )
 

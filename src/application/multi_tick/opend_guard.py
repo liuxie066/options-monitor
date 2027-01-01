@@ -113,14 +113,15 @@ def opend_probe_scope_id(
     account_ids: tuple[str, ...] | list[str] = (),
     trd_env: str = 'REAL',
 ) -> str:
-    cap = str(capability or '').strip().lower() or 'both'
-    host_key = str(host or '127.0.0.1').strip()
-    port_num = int(port)
-    if cap == 'broker':
-        env_key = str(trd_env or 'REAL').strip().upper() or 'REAL'
-        ids_key = ','.join(sorted({str(v).strip() for v in (account_ids or ()) if str(v).strip()}))
-        return f'broker:{host_key}:{port_num}:{env_key}:{ids_key}'
-    return f'{cap}:{host_key}:{port_num}'
+    from src.application.provider_admission import market_probe_scope_id
+
+    return market_probe_scope_id(
+        capability=capability,
+        host=host,
+        port=port,
+        account_ids=account_ids,
+        trd_env=trd_env,
+    )
 
 
 def read_opend_phone_verify_pending_state(base: Path) -> dict[str, Any]:
@@ -421,14 +422,9 @@ def _record_opend_recovery_unlocked(base: Path, scope: str) -> int:
 
 
 def _opend_alert_family(error_code: str) -> str:
-    code = str(error_code or '').strip().upper()
-    if code in {'OPEND_NEEDS_PHONE_VERIFY', 'OPEND_NEEDS_PIC_VERIFY', 'OPEND_LOGIN_INVALID'}:
-        return 'OPEND_LOGIN_ACTION_REQUIRED'
-    if code in {'OPEND_PORT_CLOSED', 'OPEND_NOT_READY', 'OPEND_QOT_NOT_LOGINED', 'OPEND_API_ERROR'}:
-        return 'OPEND_UNHEALTHY'
-    if code.startswith('OPEND_'):
-        return code
-    return (code or 'OPEND_UNKNOWN')
+    from src.application.provider_admission import classify_market_alert_family
+
+    return classify_market_alert_family(error_code)
 
 
 def should_send_opend_alert(
@@ -529,21 +525,13 @@ def send_opend_alert(
     if no_send:
         return False
 
+    from src.application.provider_admission import market_error_remediation_hint
+
     now_utc = utc_now()
     fields: list[tuple[str, object]] = [
         ("时间", format_iso_time_beijing(now_utc) or now_utc),
         ("影响", "本轮行情与交易数据可能不完整"),
-        ("处理", {
-            "OPEND_NEEDS_PHONE_VERIFY": "请在 OpenD 完成手机验证",
-            "OPEND_NEEDS_PIC_VERIFY": "请在 OpenD 完成图片验证",
-            "OPEND_LOGIN_INVALID": "登录已失效，请重新登录 OpenD",
-            "OPEND_RATE_LIMIT": "数据请求受限，请稍后重试",
-            "OPEND_QOT_NOT_LOGINED": "OpenD 行情未登录，请登录后重试",
-            "OPEND_TRD_NOT_LOGINED": "OpenD 交易未登录，请登录后重试",
-            "OPEND_PORT_CLOSED": "无法连接 OpenD，请检查服务是否运行",
-            "OPEND_NOT_READY": "OpenD 尚未就绪，请检查连接状态",
-            "OPEND_API_ERROR": "OpenD 数据接口异常，请检查连接状态",
-        }.get(str(error_code), "请检查 OpenD 连接状态")),
+        ("处理", market_error_remediation_hint(str(error_code))),
     ]
     msg = render_system_notice(
         component="OpenD",

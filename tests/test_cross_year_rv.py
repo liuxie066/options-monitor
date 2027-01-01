@@ -210,7 +210,7 @@ def test_real_quote_adapter_uses_only_mocked_calendar_and_qfq_operations(tmp_pat
     import sys
     from types import SimpleNamespace
 
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import gateway as futu_gateway
 
     # Bind SDK presence explicitly: installed Futu enums differ from canonical owner inputs.
     fake_futu = SimpleNamespace()

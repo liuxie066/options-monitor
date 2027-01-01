@@ -187,7 +187,8 @@ def test_refresh_cli_skipped_cache_never_overwrites_independent_writer(
     from copy import deepcopy
     import subprocess
     from domain.domain.decision_state_fingerprint import canonical_sha256
-    from src.application import multiplier_cache as cache_owner, opend_symbol_fetching
+    from src.adapters.futu import symbol_fetching as opend_symbol_fetching
+    from src.application import multiplier_cache as cache_owner
 
     cache_path = resolve_cache_path(repo_base=tmp_path)
     initial = cache_owner.store_multiplier({}, "0700.HK", 100, source_receipt_sha256="a" * 64)
@@ -262,7 +263,8 @@ print(json.dumps(load_cache(path)["0700.HK"]))
 @pytest.mark.parametrize("repeat_cached_alias", [False, True], ids=["distinct", "repeated-alias"])
 def test_refresh_cli_force_fetches_every_requested_item(monkeypatch, tmp_path, capsys, repeat_cached_alias):
     from domain.domain.decision_state_fingerprint import canonical_sha256
-    from src.application import multiplier_cache as cache_owner, opend_symbol_fetching
+    from src.adapters.futu import symbol_fetching as opend_symbol_fetching
+    from src.application import multiplier_cache as cache_owner
 
     cache_path = resolve_cache_path(repo_base=tmp_path)
     save_cache(cache_path, cache_owner.store_multiplier({}, "0700.HK", 100, source_receipt_sha256="a" * 64))
@@ -288,7 +290,8 @@ def test_refresh_cli_force_fetches_every_requested_item(monkeypatch, tmp_path, c
 
 
 def test_refresh_cli_only_cached_items_preserve_file_bytes(monkeypatch, tmp_path, capsys):
-    from src.application import multiplier_cache as cache_owner, opend_symbol_fetching
+    from src.adapters.futu import symbol_fetching as opend_symbol_fetching
+    from src.application import multiplier_cache as cache_owner
 
     cache_path = resolve_cache_path(repo_base=tmp_path)
     save_cache(cache_path, cache_owner.store_multiplier({}, "0700.HK", 100, source_receipt_sha256="a" * 64))
@@ -339,7 +342,7 @@ def test_seed_multiplier_cache_is_dry_run_until_confirmed(tmp_path: Path) -> Non
 
 def test_refresh_via_opend_forwards_opend_fetch_config(monkeypatch, tmp_path: Path) -> None:
     captured: dict[str, object] = {}
-    fake_module = ModuleType("src.application.opend_symbol_fetching")
+    fake_module = ModuleType("src.adapters.futu.symbol_fetching")
 
     class _FetchSymbolRequest:
         def __init__(self, **kwargs):  # type: ignore[no-untyped-def]
@@ -352,7 +355,7 @@ def test_refresh_via_opend_forwards_opend_fetch_config(monkeypatch, tmp_path: Pa
 
     fake_module.FetchSymbolRequest = _FetchSymbolRequest  # type: ignore[attr-defined]
     fake_module.fetch_symbol_request = _fake_fetch_symbol_request  # type: ignore[attr-defined]
-    monkeypatch.setitem(sys.modules, "src.application.opend_symbol_fetching", fake_module)
+    monkeypatch.setitem(sys.modules, "src.adapters.futu.symbol_fetching", fake_module)
 
     result = refresh_via_opend(
         repo_base=tmp_path,
@@ -480,10 +483,10 @@ def test_explicit_invalid_multiplier_never_uses_valid_cache(tmp_path, monkeypatc
 def test_opend_rows_validate_original_value(tmp_path, monkeypatch, raw):
     from types import SimpleNamespace
 
-    fake = ModuleType("src.application.opend_symbol_fetching")
+    fake = ModuleType("src.adapters.futu.symbol_fetching")
     fake.FetchSymbolRequest = SimpleNamespace
     fake.fetch_symbol_request = lambda _: {"rows": [{"multiplier": raw}]}
-    monkeypatch.setitem(sys.modules, "src.application.opend_symbol_fetching", fake)
+    monkeypatch.setitem(sys.modules, "src.adapters.futu.symbol_fetching", fake)
     assert not refresh_via_opend(repo_base=tmp_path, symbol="NVDA").ok
 
 

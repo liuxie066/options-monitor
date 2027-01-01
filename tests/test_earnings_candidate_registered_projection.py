@@ -13,6 +13,7 @@ import pandas as pd
 import pytest
 
 from conftest import phase2_opening_row
+from src.adapters.futu import earnings_calendar as futu_calendar
 from src.application import earnings_calendar as calendar
 from src.application import scan_sell_put
 from src.application.multi_tick.required_data_prefetch import _earnings_calendar_market_requests
@@ -43,7 +44,7 @@ def _expiry(days, now=NOW):
 
 
 def _snapshot(*, dates=None, responses=(), market="US", code="US.NVDA", now=NOW):
-    return calendar.fetch_market_earnings_calendar(
+    return futu_calendar.fetch_market_earnings_calendar(
         gateway=_Gateway(responses), market=market,
         scan_date=calendar.earnings_calendar_scan_date(market, now), scan_at_utc=now,
         expirations_by_underlier={code: dates or [_expiry(6, now)]}, now_fn=lambda: now,

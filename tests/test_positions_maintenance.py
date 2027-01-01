@@ -22,8 +22,8 @@ _SKIPPED_ASSIGNMENT_QUOTE_REFRESH = {
 
 
 def _forbid_assignment_quote_fetch(monkeypatch, maintenance_module) -> list[str]:
-    from src.application import opend_market_snapshot_fetching
-    from src.infrastructure import futu_gateway
+    from src.adapters.futu import market_snapshot_fetching as opend_market_snapshot_fetching
+    from src.adapters.futu import gateway as futu_gateway
 
     calls: list[str] = []
 

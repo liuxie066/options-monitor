@@ -24,7 +24,7 @@ from domain.domain.wheel import (
     project_wheel_linkage_candidates,
 )
 from notification_format_assertions import assert_mobile_flat_markdown
-from src.application.futu_portfolio_context import build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 from src.application.ledger import trade_attribution as ledger_attribution
 from src.application.ledger.api import read_trade_attribution_facts, read_trade_attribution_snapshot
 from src.application.ledger.repository import SQLiteOptionPositionsRepository

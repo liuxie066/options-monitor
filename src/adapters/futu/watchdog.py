@@ -10,9 +10,11 @@ import re
 import subprocess
 import time
 from dataclasses import asdict, dataclass
+from pathlib import Path
 from typing import Any
 
 from src.infrastructure.net_port import port_open
+from src.infrastructure.external_services import run_command
 from src.infrastructure.fetch_control import (
     _FetchControlTimeout,
     check_fetch_control,
@@ -329,7 +331,7 @@ def get_global_state_once(
     deadline: float | None = None,
     _cleanup_errors: list[str] | None = None,
 ) -> dict:
-    from src.infrastructure.futu_gateway import build_futu_quote_context
+    from src.adapters.futu.gateway import build_futu_quote_context
 
     check_fetch_control(deadline)
     ctx = build_futu_quote_context(host=host, port=int(port), **({"deadline": deadline} if deadline is not None else {}))
@@ -503,7 +505,7 @@ def _probe_broker_once(
     exc_cleanup_err: str | None = None
     cleanup_err: str | None = None
     try:
-        from src.infrastructure.futu_gateway import (
+        from src.adapters.futu.gateway import (
             build_ready_futu_broker_gateway,
         )
 
@@ -892,6 +894,67 @@ __all__ = [
     "try_start_opend",
     "_port_retry_loop",
 ]
+
+
+
+
+def run_opend_watchdog(
+    *,
+    vpy: Path,
+    base: Path,
+    host: str,
+    port: int,
+    ensure: bool = True,
+    timeout_sec: int = 35,
+    retry_enabled: bool = False,
+    retry_interval_sec: float = 3.0,
+    retry_timeout_sec: float = 25.0,
+    success_threshold: int = 2,
+    required_capability: str = "both",
+    expected_account_ids: list[str] | None = None,
+    trd_env: str = "REAL",
+    deadline: float | None = None,
+    cancelled: Any | None = None,
+) -> subprocess.CompletedProcess[Any] | dict[str, Any]:
+    command = [
+        str(vpy), "-m", "src.adapters.futu.watchdog", "--json",
+        "--host", str(host), "--port", str(port),
+        "--retry-interval-sec", str(retry_interval_sec),
+        "--retry-timeout-sec", str(retry_timeout_sec),
+        "--success-threshold", str(success_threshold),
+        "--required-capability", required_capability,
+    ]
+    if ensure:
+        command.append("--ensure")
+    if retry_enabled:
+        command.append("--retry-enabled")
+    if required_capability == "broker":
+        command.extend(["--trd-env", trd_env])
+        for account_id in expected_account_ids or []:
+            command.extend(["--expected-account-id", str(account_id)])
+    try:
+        controls = (
+            {"deadline": deadline, "cancelled": cancelled}
+            if deadline is not None or cancelled is not None
+            else {}
+        )
+        return run_command(
+            command,
+            cwd=base,
+            capture_output=True,
+            text=True,
+            timeout_sec=timeout_sec,
+            **controls,
+        )
+    except subprocess.TimeoutExpired as exc:
+        output = "\n".join(
+            part.decode("utf-8", errors="replace") if isinstance(part, bytes) else str(part)
+            for part in (exc.stdout, exc.stderr) if part
+        )
+        code, message = classify_watchdog_result(None, output)
+        if code == "OPEND_LOGIN_INVALID":
+            return {"ok": False, "error_code": code, "message": message}
+        raise
 
 
 if __name__ == "__main__":

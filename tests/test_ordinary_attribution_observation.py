@@ -4,8 +4,8 @@ from types import SimpleNamespace
 import pytest
 
 from src.application.wheel import capacity
-from src.infrastructure.futu_history_deals import OpenDHistoryDealClient, _query_history_deals
-from src.infrastructure.futu_gateway import _FutuAPIClient, build_futu_gateway
+from src.adapters.futu.history_deals import OpenDHistoryDealClient, _query_history_deals
+from src.adapters.futu.gateway import _FutuAPIClient, build_futu_gateway
 from test_ordinary_trade_attribution import _scope, FILL, NOW, REF
 
 
@@ -78,7 +78,7 @@ def test_application_observer_binds_configured_account_and_closes_client(tmp_pat
             assert kwargs=={"futu_account_id":"1001", "start_ms":original["window_start_ms"]}
             return result
         def close(self): closed.append(1)
-    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", Client)
+    monkeypatch.setattr("src.adapters.futu.history_deals.OpenDHistoryDealClient", Client)
     before = list(tmp_path.rglob("*"))
     observed = capacity._read_ordinary_attribution_broker_evidence(config=context["config"], account="lx",
         runtime_root=tmp_path, start_ms=original["window_start_ms"])

@@ -235,7 +235,7 @@ def test_plan_uses_market_local_date_and_seals_independent_calendar(tmp_path: Pa
 
 
 def test_calendar_rejects_missing_session_type() -> None:
-    from src.application.opend_market_snapshot_fetching import trading_calendar_dates
+    from src.adapters.futu.market_snapshot_fetching import trading_calendar_dates
 
     with pytest.raises(ValueError, match="calendar row invalid"):
         trading_calendar_dates(
@@ -250,7 +250,7 @@ def test_malformed_opend_calendar_seals_unavailable_plan(tmp_path: Path) -> None
         enrich_close_advice_required_data_plan,
         publish_close_advice_required_data_plan,
     )
-    from src.infrastructure.futu_gateway import _FutuAPIClient, build_futu_gateway
+    from src.adapters.futu.gateway import _FutuAPIClient, build_futu_gateway
 
     config = _config(account="lx")
     plan_path = tmp_path / "plan.json"
@@ -486,7 +486,7 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
     )
     symbol_cfg = merged["symbols"][0]
     monkeypatch.setattr(
-        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
+        "src.adapters.futu.market_snapshot_fetching.get_underlier_observation",
         lambda *_args, **_kwargs: 110.0,
     )
     monkeypatch.setattr(
@@ -494,7 +494,7 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
         lambda _market: date(2026, 7, 29),
     )
     monkeypatch.setattr(
-        "src.application.opend_symbol_chain_fetching.list_option_expirations",
+        "src.adapters.futu.symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: [],
     )
     bundle = planning.build_required_data_fetch_plan(

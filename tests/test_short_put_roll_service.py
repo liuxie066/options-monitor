@@ -473,9 +473,9 @@ def test_cancel_mid_scan_is_explicit_and_closes_gateway(tmp_path, setup_service)
 @pytest.mark.parametrize("missing_candidate", [False, True])
 def test_real_provider_query_and_normalization_keep_scope_and_snapshot_gaps(tmp_path, setup_service, monkeypatch, missing_candidate):
     import pandas as pd
-    from src.application import opend_symbol_fetching as fetching
-    from src.application.opend_market_snapshot_fetching import MarketSnapshotFetchResult
-    from src.application.option_chain_fetching import OptionChainFetchResult
+    from src.adapters.futu import symbol_fetching as fetching
+    from src.adapters.futu.market_snapshot_fetching import MarketSnapshotFetchResult
+    from src.adapters.futu.option_chain_fetching import OptionChainFetchResult
 
     provider, _, _ = setup_service
     source_rows = [quote(100, OLD_EXPIRY, bid=0, ask=5), quote(95, NEW_EXPIRY)]

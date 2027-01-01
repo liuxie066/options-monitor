@@ -124,9 +124,9 @@ def test_private_production_attribute_guard_tracks_module_aliases(tmp_path: Path
 
 def test_futu_sdk_imports_stay_in_canonical_infrastructure_adapters() -> None:
     allowed = {
-        Path("src/infrastructure/futu_gateway.py"),
-        Path("src/infrastructure/futu_trade_push.py"),
-        Path("src/infrastructure/opend_watchdog.py"),
+        Path("src/adapters/futu/gateway.py"),
+        Path("src/adapters/futu/trade_push.py"),
+        Path("src/adapters/futu/watchdog.py"),
     }
     offenders: list[str] = []
     for path in sorted((ROOT / "src").rglob("*.py")):

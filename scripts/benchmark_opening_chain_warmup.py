@@ -34,8 +34,8 @@ from src.application import opend_utils
 from src.application.multi_tick import opening_chain_warmup
 from src.application.opend_fetch_config import opend_fetch_kwargs, resolve_opend_fetch_config
 from src.application.required_data_prefetch_planning import build_cross_account_prefetch_config
-from src.infrastructure.futu_gateway import FutuGateway
-from src.application.futu_portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
+from src.adapters.futu.gateway import FutuGateway
+from src.application.portfolio_context_qualification import build_futu_portfolio_context, build_futu_position_snapshot
 
 
 @contextmanager
@@ -256,17 +256,17 @@ class FakeProvider:
         return pool.get_gateway(**kwargs)
 
     def get_underlier_observations(self, *args: Any, **kwargs: Any) -> Any:
-        from src.application import opend_market_snapshot_fetching as snapshots
+        from src.adapters.futu import market_snapshot_fetching as snapshots
 
         return snapshots.get_underlier_observations_opend(*args, **kwargs)
 
     def discover_option_expirations(self, *args: Any, **kwargs: Any) -> Any:
-        from src.application import opend_symbol_chain_fetching as chains
+        from src.adapters.futu import symbol_chain_fetching as chains
 
         return chains.discover_option_expirations(*args, **kwargs)
 
     def fetch_option_chains(self, **kwargs: Any) -> Any:
-        from src.application import opend_symbol_chain_fetching as chains
+        from src.adapters.futu import symbol_chain_fetching as chains
 
         request = kwargs["request"]
         self.record("chain_request", symbol=request.symbol, expirations=request.expirations,
@@ -274,15 +274,15 @@ class FakeProvider:
         return chains.fetch_option_chains(**kwargs)
 
     def build_fetch_symbol_request(self, **kwargs: Any) -> Any:
-        from src.application.opend_symbol_fetching import FetchSymbolRequest
+        from src.adapters.futu.symbol_fetching import FetchSymbolRequest
 
         return FetchSymbolRequest(**kwargs)
 
     def fetch_symbol_request(self, request: Any) -> dict[str, Any]:
         import pandas as pd
-        from src.application import opend_market_snapshot_fetching as snapshots
-        from src.application import opend_symbol_chain_fetching as chains
-        from src.application.opend_symbol_fetching import _filter_option_chain_for_request
+        from src.adapters.futu import market_snapshot_fetching as snapshots
+        from src.adapters.futu import symbol_chain_fetching as chains
+        from src.adapters.futu.symbol_fetching import _filter_option_chain_for_request
 
         # Exercise the same snapshot batching and completeness checks as the worker.
         self.record("formal_request", symbol=request.symbol,
@@ -456,8 +456,8 @@ def offline_runtime(
 
 @contextmanager
 def _offline_transport(provider: FakeProvider) -> Iterator[None]:
-    from src.application.opend_rate_gate import OpenDRateGate
-    from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool
+    from src.adapters.futu.rate_gate import OpenDRateGate
+    from src.adapters.futu.gateway_pool import ThreadLocalFutuGatewayPool
 
     clock = provider.clock
     real_gate_init = OpenDRateGate.__init__
@@ -471,30 +471,28 @@ def _offline_transport(provider: FakeProvider) -> Iterator[None]:
         self._cv.wait = lambda timeout=None: clock.advance(timeout or 0.0)
 
     with ExitStack() as stack:
-        from src.application.provider_admission import (
-            _OpenDMarketQuoteAdapter,
-            _OpenDOptionChainAdapter,
-            override_market_provider_for_test,
-        )
+        from src.adapters.futu.market_opend import OpenDOptionChainAdapter
+        from src.adapters.futu.market_quote_port import OpenDMarketQuoteAdapter
+        from src.application.provider_admission import override_market_provider_for_test
 
         stack.enter_context(_network_trap(provider))
         stack.enter_context(
             override_market_provider_for_test(
                 getattr(provider, "name", "opend"),
-                quote_port=_OpenDMarketQuoteAdapter(provider),
-                option_chain_port=_OpenDOptionChainAdapter(provider),
+                quote_port=OpenDMarketQuoteAdapter(provider),
+                option_chain_port=OpenDOptionChainAdapter(provider),
             )
         )
         # A reused temporary path must not retain a gate bound to another
         # fixture's virtual clock. Restore the real registry on context exit.
-        stack.enter_context(_patch_target("src.application.option_chain_fetching._RATE_GATE_CACHE", {}))
+        stack.enter_context(_patch_target("src.adapters.futu.option_chain_fetching._RATE_GATE_CACHE", {}))
         for target, replacement in (
             ("src.application.provider_admission.resolve_market_data_provider_name", lambda _cfg=None: getattr(provider, "name", "opend")),
-            ("src.application.opend_symbol_chain_fetching.build_ready_futu_quote_gateway", provider.open_quote_gateway),
-            ("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", provider.open_quote_gateway),
+            ("src.adapters.futu.symbol_chain_fetching.build_ready_futu_quote_gateway", provider.open_quote_gateway),
+            ("src.adapters.futu.gateway.build_ready_futu_quote_gateway", provider.open_quote_gateway),
             ("src.application.opend_utils.get_trading_date", lambda _market: provider.trading_date),
             ("src.application.multi_tick.required_data_prefetch._gateway_pool", ThreadLocalFutuGatewayPool()),
-            ("src.application.opend_rate_gate.OpenDRateGate.__init__", gate_init),
+            ("src.adapters.futu.rate_gate.OpenDRateGate.__init__", gate_init),
         ):
             stack.enter_context(_patch_target(target, replacement))
         yield
@@ -558,7 +556,7 @@ def run_comparison(
         local_started = perf_counter()
         from src.application.multi_tick import required_data_prefetch as prefetch
         from src.application.required_data_fetching import build_fetch_request_from_spec
-        from src.infrastructure.futu_gateway_pool import ThreadLocalFutuGatewayPool
+        from src.adapters.futu.gateway_pool import ThreadLocalFutuGatewayPool
 
         with ExitStack() as formal_stack:
             if defer_transport:

@@ -2,8 +2,9 @@ from datetime import date
 
 import pytest
 
+from src.adapters.futu import earnings_calendar as futu_earnings
 from src.application import earnings_calendar as earnings
-from src.infrastructure.futu_gateway import FutuGatewayCapabilityUnavailableError
+from src.adapters.futu.gateway import FutuGatewayCapabilityUnavailableError
 from test_earnings_calendar import _Gateway, _SCAN_AT_UTC, _event
 
 
@@ -15,7 +16,7 @@ def _request():
 
 
 def _fetch(gateway, **kwargs):
-    return earnings.fetch_market_earnings_calendar(
+    return futu_earnings.fetch_market_earnings_calendar(
         gateway=gateway, **_request(), now_fn=lambda: _SCAN_AT_UTC, **kwargs,
     )
 
@@ -73,7 +74,7 @@ def test_unsupported_capability_hands_off_failures_without_more_calls():
 @pytest.mark.parametrize("fail_late", [False, True])
 def test_late_second_interval_preserves_first_and_short_expiry(monkeypatch, fail_late):
     clock = [1.0]
-    monkeypatch.setattr(earnings, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(futu_earnings, "monotonic", lambda: clock[0])
     handoffs = []
 
     class Gateway(_Gateway):
@@ -160,7 +161,7 @@ def test_cancel_after_provider_return_and_normalization_never_hands_off(monkeypa
         stopped[0] = True
         return result
 
-    monkeypatch.setattr(earnings, "_normalize_provider_rows", normalize)
+    monkeypatch.setattr(futu_earnings, "_normalize_provider_rows", normalize)
     gateway = _Gateway([[_event("NVDA", "2026-08-10")], [], []])
     with pytest.raises(TimeoutError, match="cancelled"):
         _fetch(gateway, cancelled=lambda: stopped[0], on_interval=handoffs.append)

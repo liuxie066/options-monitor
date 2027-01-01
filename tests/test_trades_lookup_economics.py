@@ -7,7 +7,8 @@ import pytest
 
 from domain.domain.trade_execution import canonical_trade_execution_content
 from src.application.ledger.repository import SQLiteOptionPositionsRepository
-from src.application.trades import auto_intake, futu_detail_lookup
+from src.adapters.futu import detail_lookup as futu_detail_lookup
+from src.application.trades import auto_intake
 from src.application.trades.deal_identity import broker_deal_key_from_payload
 from src.application.trades.inbox import (
     TRADE_INTAKE_ADAPTER_VERSIONS,

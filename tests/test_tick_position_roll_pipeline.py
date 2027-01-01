@@ -35,7 +35,7 @@ from test_short_put_roll_service import quote
 
 
 def _stock_context(now, *, shares=100):
-    from src.application.futu_portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
+    from src.adapters.futu.portfolio_context import build_futu_portfolio_context, build_futu_position_snapshot
 
     rows = [] if not shares else [{"code": "US.NVDA", "stock_type": "STOCK", "qty": shares,
         "can_sell_qty": 0, "currency": "USD", "position_side": "long"}]

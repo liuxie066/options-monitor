@@ -306,7 +306,7 @@ macOS 与 Linux 使用相同任务、术语和结果判定，底层分别复用�
 |---|---|---|
 | 安装器要求系统 Git、Python，在用户机器创建 venv 并安装依赖 | `scripts/install.sh`、`scripts/python_runtime.sh` | 提供预构建的完整运行包；源码安装保留为高级路径 |
 | 安装后默认推荐 setup check，与 README 的 setup init 不一致 | `scripts/install.sh` 的 print_next_steps | 首次安装只突出进入向导；已配置实例突出打开日常入口 |
-| 用户必须手工寻找数字账户 ID；网关已有单账户元数据校验 | `src/interfaces/cli/setup_ops.py`、`src/infrastructure/futu_gateway.py` 的 FutuGateway.get_account_metadata | 扩展现有网关读取账户候选，人工选择后使用同一校验 |
+| 用户必须手工寻找数字账户 ID；网关已有单账户元数据校验 | `src/interfaces/cli/setup_ops.py`、`src/adapters/futu/gateway.py` 的 FutuGateway.get_account_metadata | 扩展现有网关读取账户候选，人工选择后使用同一校验 |
 | 首次输入出错抛出错误，没有字段级重试 | `src/interfaces/cli/setup_ops.py` 的 run_setup_init | 交互层保留会话草稿并重输错误字段；底层验证不放宽 |
 | 日常菜单查看简报不传市场，查询默认尝试加载 US、HK 两份配置 | `src/interfaces/cli/journeys.py`、`src/application/agent_tools/daily_brief.py` | 在共享查询 owner 按有效配置选范围，菜单复用 |
 | 首次扫描后没有展示本次简报；子步骤失败后仍可返回向导退出码 0 | `src/interfaces/cli/journeys.py` 的 first_install | 返回明确完成摘要，并绑定本次 run 读取结果 |
@@ -488,7 +488,7 @@ OM · <用户账户> · <已配置市场>
 | 运行包安装与解释器选择 | `scripts/install.sh`、`scripts/python_runtime.sh`、`om`、`om-agent` | 安装资产分支、包内 Python、原子发布和失败恢复；两入口、子进程及 service 共用 |
 | 运行包构建、发布资格与升级 | `.github/workflows/_release-reusable.yml`、`scripts/release_check.py`、`src/application/service_upgrade.py` | 增加平台资产构建/校验与 bundle 升级分支；保留现有发布和生产边界 |
 | 首页与交互编排 | `src/interfaces/cli/home.py`、`src/interfaces/cli/journeys.py`、`src/interfaces/cli/setup_ops.py` | 状态入口、字段重试、逐项可选、终态及修复选择；保留直接命令兼容 |
-| 账户候选与校验 | `src/infrastructure/futu_gateway.py`、`src/application/futu_doctor.py` | 复用同一网关查询/错误/规范化，在现有应用接入边界增加有界候选选择；最终配置复验 |
+| 账户候选与校验 | `src/adapters/futu/gateway.py`、`src/adapters/futu/doctor.py` | 复用同一网关查询/错误/规范化，在现有应用接入边界增加有界候选选择；最终配置复验 |
 | 配置发布 | `src/application/config_yaml_init.py`、`src/application/config_yaml_symbols.py` | 继续负责完整校验、发布及回读；向导不直接修改生成 JSON |
 | 离线诊断 | `src/application/setup/check.py`、`src/interfaces/cli/home.py` | 关闭可选功能不产生无关提醒；保留明确启用但缺凭据/配置的错误 |
 | 本次执行引用 | `src/application/multi_account_tick.py`、`src/interfaces/cli/run_ops.py` | 同一执行入口返回绑定 run 的内部引用，旧 int facade 和调度调用保留 |

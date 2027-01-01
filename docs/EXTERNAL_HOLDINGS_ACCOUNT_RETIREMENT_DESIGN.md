@@ -104,7 +104,7 @@ F2 修订依据（2026-09-30）：对 `liuxie-incus:/var/lib/options-monitor` �
 
 | 责任 | owner |
 | --- | --- |
-| 原始资金严格归一化、独立现金时间、分项失败 | `src/application/futu_portfolio_context.py` |
+| 原始资金严格归一化、独立现金时间、分项失败 | `src/adapters/futu/portfolio_context.py` |
 | 配置 TTL | `src/application/config_defaults.py::cash_snapshot_ttl_sec` |
 | 身份、缓存/刷新、FX 注入及消费结论 | `src/application/portfolio_context_service.py` |
 | 纯现金判定 | `domain/domain/risk_capacity.py::evaluate_cash_snapshot` |

@@ -24,7 +24,7 @@ from scripts.benchmark_opening_chain_warmup import (
     warmup_kwargs,
 )
 from src.application.multi_tick import required_data_prefetch as mod
-from src.application.option_chain_fetching import (
+from src.adapters.futu.option_chain_fetching import (
     OptionChainFetchRequest,
     fetch_option_chains,
     option_chain_shard_cache_path,

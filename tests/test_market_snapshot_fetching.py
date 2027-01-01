@@ -5,9 +5,9 @@ from pathlib import Path
 import pandas as pd
 
 from src.application.opend_fetch_config import OpenDEndpointRateLimit
-from src.application.opend_market_snapshot_fetching import fetch_option_snapshots
-from src.application.opend_market_snapshot_fetching import get_underlier_observation_opend
-from src.application.opend_market_snapshot_fetching import get_underlier_observations_opend
+from src.adapters.futu.market_snapshot_fetching import fetch_option_snapshots
+from src.adapters.futu.market_snapshot_fetching import get_underlier_observation_opend
+from src.adapters.futu.market_snapshot_fetching import get_underlier_observations_opend
 
 
 SNAPSHOT_LIMIT = OpenDEndpointRateLimit(
@@ -184,7 +184,7 @@ def test_underlier_observations_stop_before_next_endpoint_or_chunk(
     calls: list[tuple[str, list[str]]] = []
     max_waits: list[float] = []
     now = [0.0]
-    monkeypatch.setattr("src.infrastructure.futu_gateway.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("src.adapters.futu.gateway.time.monotonic", lambda: now[0])
 
     class Gateway:
         def get_snapshot(self, codes, **controls):  # type: ignore[no-untyped-def]
@@ -222,7 +222,7 @@ def test_underlier_observations_do_not_call_provider_after_rate_limit_deadline(
 ) -> None:
     now = [0.0]
     calls: list[str] = []
-    monkeypatch.setattr("src.infrastructure.futu_gateway.time.monotonic", lambda: now[0])
+    monkeypatch.setattr("src.adapters.futu.gateway.time.monotonic", lambda: now[0])
 
     class Gateway:
         def get_snapshot(self, _codes):  # type: ignore[no-untyped-def]

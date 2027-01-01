@@ -124,7 +124,7 @@ def test_withdrawals_correct_preview_guards_stale_hash_idempotency_and_binding(
     pm_rows = [dict(SOURCE_RECORD)]
 
     from src.application import withdrawal_correction as corr_mod
-    from src.infrastructure import futu_gateway as futu_gw_mod
+    from src.adapters.futu import gateway as futu_gw_mod
 
     monkeypatch.setattr(futu_gw_mod, "build_ready_futu_broker_gateway", lambda **kwargs: _FakeGateway([ACTUAL_FLOW]))
     monkeypatch.setattr(corr_mod, "resolve_portfolio_management_client", lambda *args, **kwargs: _fake_pm(pm_rows))

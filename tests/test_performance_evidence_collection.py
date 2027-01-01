@@ -18,7 +18,7 @@ from src.application.performance.evidence_collection import (
     capture_current_performance_evidence,
     collect_current_performance_evidence,
 )
-from src.application.opend_market_snapshot_fetching import SNAPSHOT_KEEP_COLUMNS, keep_snapshot_record_columns
+from src.adapters.futu.market_snapshot_fetching import SNAPSHOT_KEEP_COLUMNS, keep_snapshot_record_columns
 from src.infrastructure.performance_evidence_sqlite import PerformanceEvidenceSQLiteRepository
 
 
@@ -303,11 +303,11 @@ def test_default_option_collection_is_one_nonblocking_exact_code_batch(monkeypat
         )
 
     monkeypatch.setattr(
-        "src.infrastructure.futu_gateway.build_ready_futu_gateway",
+        "src.adapters.futu.gateway.build_ready_futu_gateway",
         lambda **_kwargs: gateway,
     )
-    monkeypatch.setattr("src.application.option_chain_fetching.fetch_option_chains", fake_chain)
-    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.fetch_option_snapshots", fake_snapshots)
+    monkeypatch.setattr("src.adapters.futu.option_chain_fetching.fetch_option_chains", fake_chain)
+    monkeypatch.setattr("src.adapters.futu.market_snapshot_fetching.fetch_option_snapshots", fake_snapshots)
     monkeypatch.setattr("src.application.opend_utils.load_runtime_symbol_aliases", lambda *_: {})
 
     rows = _default_option_snapshot_rows([stored, unresolved], cfg={}, base_dir=tmp_path)
@@ -388,7 +388,7 @@ def test_external_snapshot_raw_is_json_safe_and_report_provenance_is_compact() -
 
 
 def test_spot_quote_adapter_preserves_selected_field_and_received_time() -> None:
-    from src.application.opend_market_snapshot_fetching import get_spot_opend, get_spot_opend_quote
+    from src.adapters.futu.market_snapshot_fetching import get_spot_opend, get_spot_opend_quote
 
     gateway = SimpleNamespace(
         get_snapshot=lambda codes: pd.DataFrame(

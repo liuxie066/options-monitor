@@ -6,8 +6,8 @@ from pathlib import Path
 
 import pytest
 
-from src.application.opend_call_coordinator import rate_limited_opend_call
-from src.application.option_chain_fetching import OptionChainRateLimitExceeded
+from src.adapters.futu.call_coordinator import rate_limited_opend_call
+from src.adapters.futu.option_chain_fetching import OptionChainRateLimitExceeded
 
 
 def test_running_provider_does_not_hold_the_shared_gate(

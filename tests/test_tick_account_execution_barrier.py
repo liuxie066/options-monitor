@@ -375,7 +375,7 @@ def test_real_option_preparation_replays_fx_and_reports_tick_audit(monkeypatch, 
     monkeypatch.setattr(mod, "_account_pipeline_is_required", lambda **_kwargs: True)
     monkeypatch.setattr(current_fx_run, "current_exchange_rate_snapshot", fetch_fx)
     monkeypatch.setattr(prepared, "get_exchange_rates_or_fetch_latest", forbidden)
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", forbidden)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", forbidden)
     monkeypatch.setattr(portfolio, "load_account_portfolio_context", forbidden)
     monkeypatch.setattr(subprocess, "Popen", forbidden)
     monkeypatch.setattr(mod, "prepare_portfolio_contexts", _fake_prepare)
@@ -1738,7 +1738,7 @@ def test_real_preparation_deadline_excludes_accounts_from_tick(
     monkeypatch.setattr("src.infrastructure.fetch_control.time", preparation_clock)
     monkeypatch.setattr(prepared, "_read_worker_result", _read_result)
     monkeypatch.setattr(prepared, "run_worker", _forbidden)
-    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", _forbidden)
+    monkeypatch.setattr("src.adapters.futu.portfolio_context.fetch_futu_portfolio_context", _forbidden)
     monkeypatch.setattr(prepared, "load_account_portfolio_context", _forbidden)
     monkeypatch.setattr(subprocess, "Popen", _forbidden)
     monkeypatch.setattr(prepared.state_repo, "append_source_snapshot_event",

@@ -31,8 +31,8 @@ from src.application.multi_tick_watchdog import (
     run_multi_tick_watchdog,
 )
 from src.application.plugin_runtime import PluginUnavailableError
+from src.application.provider_admission import run_market_watchdog as run_opend_watchdog
 from src.application.tick_account_execution import resolve_default_account
-from src.infrastructure.external_services import run_opend_watchdog
 from src.infrastructure.io_utils import parse_last_json_obj, utc_now
 
 

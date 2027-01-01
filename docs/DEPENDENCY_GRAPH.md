@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1730 (`src`: 707, `domain`: 133, `scripts`: 37, `tests`: 853)
-- Internal import edges: 16704 total, 5392 production/script edges excluding tests
+- Python files scanned: 1736 (`src`: 713, `domain`: 133, `scripts`: 37, `tests`: 853)
+- Internal import edges: 16821 total, 5435 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -28,35 +28,43 @@ flowchart LR
   interfaces["src.interfaces"]
   application["src.application"]
   ports["src.ports"]
+  adapters["src.adapters"]
   infrastructure["src.infrastructure"]
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|951| domain
+  adapters -->|96| application
+  adapters -->|26| domain
+  adapters -->|31| infrastructure
+  adapters -->|11| ports
+  application -->|27| adapters
+  application -->|932| domain
   application -->|3| domain_services
-  application -->|270| infrastructure
-  application -->|35| ports
+  application -->|203| infrastructure
+  application -->|34| ports
   application -->|68| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
-  infrastructure -->|48| application
-  infrastructure -->|11| domain
+  infrastructure -->|14| application
+  infrastructure -->|6| domain
   interfaces -->|296| application
   interfaces -->|16| domain
   interfaces -->|4| infrastructure
-  scripts -->|114| application
+  scripts -->|30| adapters
+  scripts -->|94| application
   scripts -->|4| domain
-  scripts -->|15| infrastructure
+  scripts -->|7| infrastructure
   scripts -->|4| interfaces
   scripts -->|2| storage
   scripts -->|2| tests
   storage -->|1| domain
-  tests -->|8319| application
-  tests -->|1095| domain
+  tests -->|577| adapters
+  tests -->|8027| application
+  tests -->|1096| domain
   tests -->|2| domain_services
-  tests -->|620| infrastructure
+  tests -->|404| infrastructure
   tests -->|716| interfaces
-  tests -->|10| ports
+  tests -->|13| ports
   tests -->|97| scripts
   tests -->|81| storage
 ```
@@ -65,16 +73,22 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 951 |
+| application | domain | 932 |
 | interfaces | application | 296 |
-| application | infrastructure | 270 |
-| scripts | application | 114 |
+| application | infrastructure | 203 |
+| adapters | application | 96 |
+| scripts | application | 94 |
 | application | storage | 68 |
-| infrastructure | application | 48 |
-| application | ports | 35 |
+| application | ports | 34 |
+| adapters | infrastructure | 31 |
+| scripts | adapters | 30 |
+| application | adapters | 27 |
+| adapters | domain | 26 |
 | interfaces | domain | 16 |
-| scripts | infrastructure | 15 |
-| infrastructure | domain | 11 |
+| infrastructure | application | 14 |
+| adapters | ports | 11 |
+| scripts | infrastructure | 7 |
+| infrastructure | domain | 6 |
 | domain_services | domain | 6 |
 | interfaces | infrastructure | 4 |
 | scripts | interfaces | 4 |
@@ -89,13 +103,14 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8319 |
-| tests | domain | 1095 |
+| tests | application | 8027 |
+| tests | domain | 1096 |
 | tests | interfaces | 716 |
-| tests | infrastructure | 620 |
+| tests | adapters | 577 |
+| tests | infrastructure | 404 |
 | tests | scripts | 97 |
 | tests | storage | 81 |
-| tests | ports | 10 |
+| tests | ports | 13 |
 | tests | domain_services | 2 |
 
 ## Compressed Production Package Graph
@@ -104,43 +119,47 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 499 |
+| src.application | domain.domain | 484 |
 | src.interfaces | src.application | 249 |
-| src.application | src.infrastructure | 217 |
 | src.application.ledger | domain.domain | 193 |
-| scripts | src.application | 88 |
+| src.application | src.infrastructure | 154 |
+| src.adapters.futu | src.application | 90 |
 | src.application.ledger | domain.domain.ledger | 81 |
-| src.application.trades | domain.domain | 78 |
-| src.application.trades | src.application | 64 |
+| src.application.trades | domain.domain | 75 |
+| scripts | src.application | 68 |
+| src.application.trades | src.application | 63 |
 | src.application | src.application.ledger | 60 |
 | src.application | domain.storage | 53 |
-| src.infrastructure | src.application | 47 |
-| src.application | domain.domain.ledger | 41 |
 | domain.domain | domain.domain.ledger | 41 |
+| src.application | domain.domain.ledger | 40 |
 | src.application.ledger | src.application | 38 |
 | src.application.research | src.application | 38 |
 | src.application.inbound | src.application | 36 |
 | src.application.positions | src.application | 34 |
 | src.application.trades | src.application.ledger | 33 |
-| src.application.multi_tick | src.application | 28 |
-| src.application | src.ports | 27 |
+| src.application.multi_tick | src.application | 32 |
+| src.adapters.futu | src.infrastructure | 30 |
+| scripts | src.adapters.futu | 30 |
+| src.application | src.adapters.futu | 27 |
 | domain.domain.ledger | domain.domain | 27 |
+| src.application | src.ports | 26 |
 | src.application | domain.domain.engine | 24 |
 | src.application | src.application.settings | 24 |
-| src.application | src.application.trades | 23 |
+| src.application | src.application.trades | 21 |
+| src.adapters.futu | domain.domain | 20 |
 | src.application | src.application.multi_tick | 18 |
 | src.application.ledger | src.infrastructure | 18 |
-| src.application.setup | src.application | 17 |
+| src.application.setup | src.application | 18 |
 | src.interfaces | src.application.trades | 17 |
-| scripts | src.infrastructure | 15 |
-| src.application.trades | src.infrastructure | 14 |
+| src.infrastructure | src.application | 14 |
 | src.interfaces | domain.domain | 14 |
 | src.application | src.application.positions | 13 |
 | src.application.positions | domain.domain | 12 |
+| src.application.trades | src.infrastructure | 12 |
 | src.interfaces | src.application.research | 12 |
-| src.infrastructure | domain.domain | 11 |
 | src.application.positions | domain.storage | 10 |
 | scripts | src.application.trades | 10 |
+| src.adapters.futu | src.ports | 9 |
 | scripts | src.application.ledger | 9 |
 | src.application.positions | domain.domain.ledger | 8 |
 | src.application.trades | domain.domain.ledger | 8 |
@@ -149,27 +168,23 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application.positions | src.application.ledger | 7 |
 | src.application.positions | src.infrastructure | 7 |
 | domain.domain | domain.domain.engine | 7 |
+| scripts | src.infrastructure | 7 |
 | src.application.multi_tick | src.infrastructure | 6 |
 | src.application.multi_tick | domain.domain | 6 |
+| src.infrastructure | domain.domain | 6 |
 | src.interfaces | src.application.settings | 6 |
 | domain.services | domain.domain | 6 |
 | scripts | src.application.multi_tick | 6 |
+| src.adapters.longbridge | domain.domain | 5 |
 | src.application | src.application.research | 5 |
 | src.application.inbound | src.infrastructure | 5 |
 | src.application.ledger | src.application.trades | 5 |
-| src.application.settings | src.application | 4 |
-| src.application.trades | src.ports | 4 |
-| src.interfaces | src.infrastructure | 4 |
-| scripts | src.interfaces | 4 |
-| src.application.multi_tick | src.ports | 3 |
-| src.application | domain.services | 3 |
-| src.application.research | src.application.ledger | 3 |
 
 ## Boundary Checks
 
-No forbidden imports found for `domain.domain -> src/scripts`, `src.application -> scripts`, or `src.ports -> internal`.
+No forbidden imports found for `domain.domain -> src/scripts`, `src.application -> scripts`, `src.ports -> internal`, `src.adapters.longbridge <-> src.adapters.futu`, or core `-> src.adapters` outside `src.application.provider_admission`.
 
-This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, `src/application/` must not import `scripts/`, and `src/ports/` must remain a pure leaf with zero internal dependencies.
+This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, `src/application/` must not import `scripts/`, `src/ports/` must remain a pure leaf with zero internal dependencies, `src/adapters/longbridge/` and `src/adapters/futu/` must never cross-import, and core modules must access `src/adapters/` exclusively through `src/application/provider_admission.py`.
 
 ## Cycles
 
@@ -179,7 +194,7 @@ This matches the current architecture rule that `domain/domain/` must not import
 
 ### Package-Level Cycles
 
-- 9 packages: `src.application`, `src.application.ledger`, `src.application.multi_tick`, `src.application.positions`, `src.application.research`, `src.application.settings`, `src.application.setup`, `src.application.trades`, `src.infrastructure`
+- 10 packages: `src.adapters.futu`, `src.application`, `src.application.ledger`, `src.application.multi_tick`, `src.application.positions`, `src.application.research`, `src.application.settings`, `src.application.setup`, `src.application.trades`, `src.infrastructure`
 - 3 packages: `domain.domain`, `domain.domain.engine`, `domain.domain.ledger`
 
 Package-level cycles are expected to be noisier because many flat `src.application.*` modules are compressed into broad buckets. Module-level SCCs are usually the more actionable cleanup targets.
@@ -191,10 +206,10 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | module | incoming imports |
 |---|---|
 | src.application.agent_tool_contracts | 166 |
-| domain.domain.symbol_identity | 119 |
+| domain.domain.symbol_identity | 120 |
 | src.application.ledger.api | 114 |
 | src.application.payload_helpers | 99 |
-| src.application.account_config | 93 |
+| src.application.account_config | 95 |
 | domain.domain.trade_contract_identity | 90 |
 | domain.domain.option_position_identity | 84 |
 | src.application.agent_tool_config | 73 |
@@ -203,28 +218,28 @@ Package-level cycles are expected to be noisier because many flat `src.applicati
 | src.infrastructure.io_utils | 59 |
 | domain.domain.ledger.position_fields | 57 |
 | src.interfaces.cli.command_spec | 57 |
+| src.application.plugin_runtime | 52 |
 | domain.domain.trade_execution | 52 |
-| src.application.plugin_runtime | 49 |
 
 ### Highest Fan-Out Production Modules
 
 | module | outgoing imports |
 |---|---|
 | src.application.ledger.api | 56 |
-| src.application.provider_admission | 46 |
 | src.application.trades.auto_intake | 46 |
 | src.application.daily_decision_brief_service | 44 |
 | src.application.ledger.trade_attribution | 43 |
+| scripts.benchmark_opening_chain_warmup | 39 |
+| src.adapters.futu.gateway | 37 |
 | src.application.agent_tools.runtime_status_impl | 37 |
-| src.infrastructure.futu_gateway | 37 |
-| scripts.benchmark_opening_chain_warmup | 37 |
 | src.application.ledger.queries | 36 |
-| src.application.multi_tick.required_data_prefetch | 35 |
+| src.application.multi_tick.required_data_prefetch | 36 |
+| src.application.provider_admission | 36 |
 | src.application.channels.wechat_clawbot.inbound | 34 |
 | src.application.performance.evaluation_service | 32 |
 | src.application.agent_tools.positions | 31 |
 | src.application.tick_notification_flow | 31 |
-| src.application.futu_portfolio_context | 30 |
+| src.application.multi_account_tick | 30 |
 
 ## Reading
 

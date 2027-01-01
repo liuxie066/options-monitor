@@ -9,7 +9,7 @@ import pytest
 from cash_evidence_helpers import cash_config, cash_portfolio
 from domain.domain.ledger import ContractKey, TradeEvent
 from domain.domain.trade_execution import normalize_execution_input, execution_identity_from_input
-from src.application.futu_portfolio_context import build_futu_position_snapshot
+from src.adapters.futu.portfolio_context import build_futu_position_snapshot
 from src.application.ledger.api import (apply_trade_attribution, build_trade_attribution_view,
     read_trade_attribution_snapshot, read_trade_attribution_facts, assert_trade_attribution_unclaimed,
     ordinary_attribution_window)

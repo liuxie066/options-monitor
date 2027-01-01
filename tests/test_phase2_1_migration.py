@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from src.application import option_chain_fetching as ocf_mod
+from src.adapters.futu import option_chain_fetching as ocf_mod
 from src.application.multi_tick import prefetch_coordinator as prefetch_coord_mod
 
 

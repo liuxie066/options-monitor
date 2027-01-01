@@ -16,7 +16,7 @@ from domain.domain.source_evidence import build_source_evidence
 from domain.domain.symbol_identity import canonical_symbol, looks_like_option_contract_label
 from src.application.account_config import normalize_account_label, resolve_account_longbridge_settings
 from src.infrastructure.exchange_rates import exchange_rate_observation_status
-from src.infrastructure.longbridge_gateway import LongbridgeGateway
+from src.adapters.longbridge.gateway import LongbridgeGateway
 
 
 def _field(row: Any, name: str, default: Any = None) -> Any:

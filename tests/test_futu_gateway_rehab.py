@@ -8,7 +8,7 @@ from types import SimpleNamespace
 import pandas as pd
 import pytest
 
-from src.infrastructure import futu_gateway
+from src.adapters.futu import gateway as futu_gateway
 
 
 @pytest.fixture

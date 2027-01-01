@@ -16,7 +16,7 @@ def test_pm_bridge_script_is_removed() -> None:
 
 
 def test_fetch_symbol_keeps_us_spot_missing_without_fallback(monkeypatch, tmp_path) -> None:
-    import src.application.opend_symbol_fetching as mod
+    import src.adapters.futu.symbol_fetching as mod
 
     class _Gateway:
         @staticmethod

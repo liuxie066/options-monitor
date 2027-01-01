@@ -36,7 +36,7 @@ from src.application.scheduled_market_calendar import (
     load_reviewed_scheduled_calendar,
 )
 from src.infrastructure.fetch_control import _FetchControlTimeout
-from src.infrastructure.futu_gateway import _FutuAPIClient, build_futu_gateway
+from src.adapters.futu.gateway import _FutuAPIClient, build_futu_gateway
 
 
 MARKET_SPECS: dict[str, dict[str, Any]] = {

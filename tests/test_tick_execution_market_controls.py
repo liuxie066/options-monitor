@@ -10,7 +10,7 @@ import time
 import pandas as pd
 import pytest
 
-from src.application import opend_market_snapshot_fetching as snapshots
+from src.adapters.futu import market_snapshot_fetching as snapshots
 from src.application.opend_fetch_config import OpenDEndpointRateLimit
 
 
@@ -24,7 +24,7 @@ def _no_network(monkeypatch):
 
 
 def _source_provider():
-    path = Path(__file__).resolve().parents[1] / "src/application/plugins/market_opend/__init__.py"
+    path = Path(__file__).resolve().parents[1] / "src/adapters/futu/market_opend/__init__.py"
     spec = importlib.util.spec_from_file_location("_tick_market_opend_source", path)
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)

@@ -128,7 +128,7 @@ class FrozenMarketProvider:
         return self.open_quote_gateway(**kwargs)
 
     def resolve_quote_route(self, config, **kwargs):
-        from src.application.plugins.market_opend import OpenDMarketDataProvider
+        from src.adapters.futu.market_opend import OpenDMarketDataProvider
         return OpenDMarketDataProvider().resolve_quote_route(config, **kwargs)
 
     def get_underlier_observation(self, symbol, **kwargs):
@@ -147,7 +147,7 @@ class FrozenMarketProvider:
         return {code: self.get_underlier_observation(code.removeprefix("HK.")) for code in codes}
 
     def discover_option_expirations(self, symbol, **kwargs):
-        from src.application.opend_symbol_chain_fetching import OptionExpirationDiscoveryResult
+        from src.adapters.futu.symbol_chain_fetching import OptionExpirationDiscoveryResult
         from domain.domain.symbol_identity import resolve_symbol_identity
         if symbol not in SYMBOLS:
             raise AssertionError(f"unfrozen discovery scope: {symbol}")
@@ -163,7 +163,7 @@ class FrozenMarketProvider:
             error="offline injected discovery timeout" if failed else None)
 
     def prefetch_earnings_calendars(self, **kwargs):
-        from src.application.earnings_calendar import prefetch_market_earnings_calendars
+        from src.adapters.futu.earnings_calendar import prefetch_market_earnings_calendars
         self.trace.append({"boundary": "earnings_sdk_fixture", "raw_events": 0})
         return prefetch_market_earnings_calendars(**kwargs, gateway_builder=lambda **kw: FrozenGateway())
 
@@ -259,7 +259,7 @@ def offline_tick_boundaries(base, *, scenario, trace):
     from src.application import multi_account_tick as tick, prepared_portfolio_context as prepared
     from src.application import tick_account_execution as execution
     from src.application import provider_admission as admission
-    from src.application import futu_portfolio_context as futu_pc
+    from src.adapters.futu import portfolio_context as futu_pc
     from src.infrastructure import external_services
     from src.application import tick_guard_flow
     from src.application import multi_tick_watchdog
@@ -269,7 +269,7 @@ def offline_tick_boundaries(base, *, scenario, trace):
     # Load the real owners before freezing their imported clocks. Future imports
     # of datetime are handled by a second clock sweep before account work starts.
     for name in ("src.application.required_data_planning", "src.application.multi_tick.required_data_prefetch",
-                 "src.application.opend_utils", "src.application.opend_symbol_chain_fetching",
+                 "src.application.opend_utils", "src.adapters.futu.symbol_chain_fetching",
                  "src.application.trades.attribution", "src.application.ledger.trade_attribution",
                  "src.application.positions.context_builder", "src.application.prepared_option_positions_context",
                  "src.interfaces.cli.main", "src.application.config_yaml"):

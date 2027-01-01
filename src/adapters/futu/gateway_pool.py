@@ -5,7 +5,7 @@ import threading
 from typing import Any, Callable
 
 from src.infrastructure.fetch_control import check_fetch_control
-from src.infrastructure.opend_retcodes import OpenDRetCode, classify_opend_error
+from src.adapters.futu.retcodes import OpenDRetCode, classify_opend_error
 
 
 _CONNECTION_ERROR_CODES = frozenset(
@@ -116,7 +116,7 @@ class ThreadLocalFutuGatewayPool:
         self, *, host: str, port: int, chain_cache: bool,
         deadline: float | None = None, cancelled: Callable[[], bool] | None = None,
     ) -> Any:
-        from src.infrastructure import futu_gateway
+        from src.adapters.futu import gateway as futu_gateway
 
         check_fetch_control(deadline, cancelled)
         controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
