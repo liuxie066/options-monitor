@@ -317,8 +317,7 @@ def _run_e2e_tick_cron(
     monkeypatch.setattr(chain_mod, "get_trading_date", lambda _m: TRADING_DAY)
     monkeypatch.setattr("src.application.opend_utils.get_trading_date", lambda _m: TRADING_DAY)
     monkeypatch.setattr(
-        prefetch_mod,
-        "prefetch_market_earnings_calendars",
+        "src.application.earnings_calendar.prefetch_market_earnings_calendars",
         lambda **kw: {"schema_version": "opend_earnings_calendar.v1", "source": "opend", "market_count": 1, "markets": {}},
     )
     monkeypatch.setattr(exec_mod, "seal_run_fx_snapshot", lambda **_kw: (None, "f" * 64))

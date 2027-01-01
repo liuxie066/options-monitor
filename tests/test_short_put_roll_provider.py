@@ -108,7 +108,9 @@ def real_provider(monkeypatch):
 
         monkeypatch.setattr(snapshots, "datetime", FrozenDateTime)
         monkeypatch.setattr(quote_evidence, "datetime", FrozenDateTime)
-        monkeypatch.setattr(service, "resolve_market_data_provider", lambda _: real)
+        from test_market_data_provider import _FixtureOptionChainPort, _FixtureQuotePort
+        monkeypatch.setattr(service, "resolve_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(real))
+        monkeypatch.setattr(service, "resolve_option_chain_port", lambda *_a, **_kw: _FixtureOptionChainPort(real))
         return transport
 
     return setup, install

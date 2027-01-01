@@ -2,6 +2,26 @@
 
 ## Unreleased
 
+### Breaking Changes
+- 退役定时自动升级能力（`options-monitor-upgrade.timer/.service`、`com.options-monitor.upgrade.plist`、`om service auto-upgrade` 命令及 `service.profile.json` 中 `auto_upgrade` 配置字段），改由受控显式升级路径完成；升级与回滚前自动一次性清理历史自动升级单元与残留配置。
+
+### Bug Fixes
+- 加固受控升级与回滚的原子性、状态追踪、共享互斥锁与健康验证：将 `last_successful_transition` 与检查/尝试状态解耦并校验活动版本目录及服务健康度，切链和写配置前持久化未决 manifest 并在恢复完成前阻断重入，按 `paused_units` 显式意图与切后双轴状态（`UnitFileState` + `ActiveState`）严格校验定时器保活，并在全部顶层运维写入口统一复用受活锁保护的 `upgrade.lock.guard`。
+
+## 4.6.127 - 2027-01-01
+
+### Breaking Changes
+- 七项官方能力统一内置，插件目录升级至 schema 3，保留按需加载、配置开关和 `om plugins list`，移除插件安装、卸载命令和独立 wheel 分发。从旧版跨界升级须使用目标版本控制器，发现遗留群查询部署或插件需先人工复核（#1661）。
+
+### Improvements
+- Position Sizing 按账户及持仓范围复核同轮可信行情，隔离已确认未持有的自选股缺价，细化不可用原因，直连拒价的持仓不能借用旧价（#1659）。
+- Wheel 简报在本轮预计净权利金旁展示折算年化，年化不可用时保留原金额，年化不同的 Call 批次分别展示（#1660）。
+
+### Bug Fixes
+- 修复跨年休市正股估值和候选参考缺少下一开盘时间的问题。OpenD 分年查询成功且次年完整返回空列表时，可用经审核的港美股 2027 年计划确定失效时间，实际收盘仍须由原生日历证明（#1662、#1664）。
+- 修复紧凑通知日期测试在新年误报失败的问题，同时核验同年简写和跨年完整日期，通知显示规则不变（#1665、#1666）。
+- 修复 Position Sizing 测试在外汇市场休市时误用观测时间作为报价时间的问题，覆盖工作日、周末及跨年假期，生产汇率规则不变（#1672、#1674）。
+
 ## 4.6.126 - 2026-12-31
 
 ### Improvements

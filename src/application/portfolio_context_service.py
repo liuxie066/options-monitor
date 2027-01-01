@@ -14,16 +14,16 @@ from domain.domain.position_snapshot import (
 )
 from src.application.runtime_paths import resolve_runtime_root
 from src.application.account_config import (
-    build_account_portfolio_source_plan, resolve_futu_account_ids,
-    resolve_account_type, resolve_account_longbridge_settings, resolve_account_broker,
+    build_account_portfolio_source_plan,
+    resolve_account_broker,
 )
-from src.application.broker_provider import resolve_broker_portfolio_provider
+from src.application.broker_identity import expected_broker_capacity_authority
+from src.application.provider_admission import require_broker_portfolio_port
 from src.application.plugin_runtime import PluginUnavailableError
 from src.application.config_defaults import cash_snapshot_ttl_sec
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings, _runtime_market
 from src.infrastructure.exchange_rates import exchange_rate_observation_status, project_exchange_rate_snapshot, shared_exchange_rate_cache_path
 from src.infrastructure.io_utils import atomic_write_json
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 
 _FX_NOT_PROVIDED = object()
 
@@ -137,34 +137,7 @@ def assignment_cash_reserve_is_usable(context: Mapping[str, Any]) -> bool:
 
 
 def _expected_capacity_authority(config: Mapping[str, Any], *, account: str | None) -> dict[str, Any]:
-    if resolve_account_type(dict(config), account=account) == "longbridge":
-        settings = resolve_account_longbridge_settings(config, account=account)
-        from src.infrastructure.longbridge_gateway import credential_binding_fingerprint
-
-        fingerprint = None
-        try:
-            current = credential_binding_fingerprint(settings)
-            if current == settings.get("credential_binding_sha256"):
-                fingerprint = current
-        except ValueError:
-            pass
-        return {"logical_account": str(account or "").strip().lower(),
-                "broker_id": "longbridge", "broker_account_id": settings["account_id"],
-                "credential_binding_sha256": fingerprint,
-                "trd_env": settings["trd_env"], "market": _runtime_market(config, fallback="CNY")}
-    try:
-        ids = resolve_futu_account_ids(config, account=account)
-        settings = infer_futu_portfolio_settings(config, account=account)
-    except ValueError:
-        ids, settings = [], {}
-    portfolio_cfg = config.get("portfolio") or {}
-    base_currency = str(portfolio_cfg.get("base_currency") or "CNY")
-    return {
-        "logical_account": str(account or "").strip().lower(),
-        "futu_account_id": str(ids[0]) if len(ids) == 1 else None,
-        "trd_env": settings.get("trd_env"),
-        "market": _runtime_market(config, fallback=base_currency),
-    }
+    return expected_broker_capacity_authority(config, account=account)
 
 
 def evaluate_account_cash_snapshot(
@@ -251,7 +224,7 @@ def load_account_portfolio_context(
     log: Logger,
     runtime_config: dict[str, Any] | None,
     portfolio_source: str | None,
-    fetch_futu_portfolio_context_fn: Callable[..., dict[str, Any]],
+    fetch_futu_portfolio_context_fn: Callable[..., dict[str, Any]] | None = None,
     load_json_fn: JsonLoader = _read_json_from_path,
     write_cache: bool = True,
     persist_withdrawals: bool | None = None,
@@ -300,7 +273,12 @@ def load_account_portfolio_context(
         return result
 
     try:
-        provider = resolve_broker_portfolio_provider(config, account=account, futu_provider=fetch_futu_portfolio_context_fn)
+        portfolio_port = require_broker_portfolio_port(
+            config,
+            account=account,
+            futu_provider=fetch_futu_portfolio_context_fn,
+            broker_id=source_plan.primary_source,
+        )
     except PluginUnavailableError as exc:
         log(f"[CTX] broker portfolio unavailable: {exc}")
         return evaluate({"cash_provider_error": type(exc).__name__, "errors": [str(exc)]}, "unavailable")
@@ -354,7 +332,7 @@ def load_account_portfolio_context(
         kwargs.update(deadline=deadline, cancelled=cancelled)
     try:
         check_fetch_control(deadline, cancelled)
-        context = provider(**kwargs)
+        context = portfolio_port.fetch_portfolio_context(**kwargs)
         check_fetch_control(deadline, cancelled)
         if not isinstance(context, dict):
             raise ValueError("portfolio response is not an object")

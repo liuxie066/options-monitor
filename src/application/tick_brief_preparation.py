@@ -17,7 +17,7 @@ from src.application.daily_decision_brief_service import (
     daily_brief_scan_is_reliable,
 )
 from src.application.multi_tick_audit import daily_brief_timing_scope
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.io_utils import utc_now
 
 

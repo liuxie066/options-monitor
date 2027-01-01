@@ -19,6 +19,32 @@ class OpenDMarketDataProvider:
         from src.application.opend_symbol_fetching import fetch_symbol_request
         return fetch_symbol_request(request, **kwargs)
 
+    def build_fetch_symbol_request(self, **payload):
+        from src.application.opend_symbol_fetching import FetchSymbolRequest
+        return FetchSymbolRequest(**payload)
+
+    def fetch_symbol(self, *args, **kwargs):
+        from src.application.opend_symbol_fetching import fetch_symbol
+        return fetch_symbol(*args, **kwargs)
+
+    def new_prefetch_rv_facts(self):
+        from src.application.opend_symbol_fetching import _PrefetchRVFacts
+        return _PrefetchRVFacts()
+
+    def bind_prefetch_rv_facts(self, rv_facts=None):
+        from contextlib import contextmanager
+        from src.application.opend_symbol_fetching import _PREFETCH_RV_FACTS, _PrefetchRVFacts
+
+        @contextmanager
+        def _ctx():
+            token = _PREFETCH_RV_FACTS.set(rv_facts if rv_facts is not None else _PrefetchRVFacts())
+            try:
+                yield
+            finally:
+                _PREFETCH_RV_FACTS.reset(token)
+
+        return _ctx()
+
     def get_underlier_observations(self, *args, **kwargs):
         from src.application.opend_market_snapshot_fetching import get_underlier_observations_opend
         return get_underlier_observations_opend(*args, **kwargs)

@@ -49,7 +49,7 @@ from src.application.wheel.candidate_snapshot import (
 )
 from src.application.config_primitives import file_sha256
 from src.application.source_receipts import sha256_bytes
-from src.application.futu_quote_routing import runtime_config_market
+from src.application.config_primitives import runtime_config_market
 from src.application.strategy_scan_status import (
     candidate_scope_reason,
     STRATEGY_SCAN_STATUS_INDEX_V2_FILE,

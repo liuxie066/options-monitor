@@ -23,8 +23,11 @@ from domain.domain.risk_capacity import (
     allocate_wheel_put_cash_capacity,
     withdraw_opening_share_capacity_grants,
 )
-from src.application.futu_portfolio_context import (
-    fetch_futu_portfolio_context, infer_futu_portfolio_settings, resolve_futu_account_ids,
+from src.application.account_config import resolve_futu_account_ids
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
+from src.application.provider_admission import (
+    open_broker_trade_history_port,
+    own_provider_worker_scope,
 )
 from src.application.portfolio_context_service import (
     portfolio_position_snapshot_errors,
@@ -49,19 +52,44 @@ from src.application.ledger.api import (
 
 def _read_ordinary_attribution_broker_evidence(*, config: Mapping[str, Any], account: str,
                                                runtime_root: Path, start_ms: int) -> dict[str, Any]:
-    from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
+    from src.application.broker_identity import (
+        _global_market_data_provider_offline,
+        infer_futu_broker_settings_offline,
+    )
     from src.application.trades.normalizer import normalize_trade_deal
 
     ids = resolve_futu_account_ids(config, account=account)
-    settings = infer_futu_portfolio_settings(config, account=account)
+    settings = infer_futu_broker_settings_offline(config, account=account)
     if len(ids) != 1 or str(settings.get("trd_env") or "").upper() != "REAL":
         raise ValueError("ordinary attribution requires one REAL physical account")
+    host = str(settings.get("host") or "").strip()
+    port = settings.get("port")
+    if not host or port in (None, ""):
+        from src.application.account_config import ACCOUNT_TYPE_FUTU, accounts_from_config, resolve_account_type
+
+        futu_accounts = [
+            v for v in accounts_from_config(dict(config))
+            if resolve_account_type(dict(config), account=v) == ACCOUNT_TYPE_FUTU
+        ]
+        if (
+            _global_market_data_provider_offline(config) == "opend"
+            and len(futu_accounts) <= 1
+            and not (config.get("symbols") or config.get("watchlist"))
+        ):
+            host = host or "127.0.0.1"
+            port = 11111 if port in (None, "") else port
+        else:
+            raise ValueError("ordinary attribution requires valid futu broker host/port")
     physical = next(iter(ids))
     scope = {"broker_id": "futu", "external_account_id": physical, "environment": "REAL", "account": account}
-    client = OpenDHistoryDealClient(host=str(settings.get("host") or "127.0.0.1"),
-                                   port=int(settings.get("port") or 11111))
+    history_port = open_broker_trade_history_port(
+        config,
+        account=account,
+        broker_id="futu",
+        route_binding={"host": host, "port": int(port)},
+    )
     try:
-        evidence = client.fetch_attribution_evidence(futu_account_id=physical, start_ms=start_ms)
+        evidence = history_port.fetch_attribution_evidence(physical_account_id=physical, start_ms=start_ms)
         evidence["executions"] = [normalize_trade_deal(payload,
             futu_account_mapping={physical: account}, repo_base=runtime_root, runtime_root=runtime_root,
             config=dict(config), allow_opend_refresh=False).execution_input for payload in evidence.pop("deals")]
@@ -70,7 +98,7 @@ def _read_ordinary_attribution_broker_evidence(*, config: Mapping[str, Any], acc
             evidence[name]["scope"] = scope
         return evidence
     finally:
-        client.close()
+        history_port.close()
 
 
 def _attribution_capacity_worker(connection: Any, config: dict[str, Any], account: str, runtime_root: Path,
@@ -78,8 +106,8 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
                                  deadline: float | None = None) -> None:
     try:
         if deadline is not None:
-            from src.infrastructure.futu_gateway import own_futu_sdk_in_current_worker
-            own_futu_sdk_in_current_worker(deadline=deadline)
+            with own_provider_worker_scope(provider="futu", deadline=deadline):
+                pass
         cache_path = runtime_root / "output_shared" / "state" / "rate_cache.json"
         try:
             fx_kwargs: dict[str, Any] = {
@@ -97,7 +125,6 @@ def _attribution_capacity_worker(connection: Any, config: dict[str, Any], accoun
         portfolio_args = dict(
             runtime_config=config, account=account, market="富途", portfolio_source="futu",
             state_dir=runtime_root / "output_accounts" / account / "state", log=lambda _: None,
-            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             include_options=True, write_cache=False, exchange_rate_observation=fx,
             exchange_rate_cache_path=cache_path,
         )
@@ -340,7 +367,7 @@ def _load_frozen_wheel_capacity_context(
     portfolio = load_account_portfolio_context(
         runtime_config=config, account=account, market=broker, portfolio_source="futu",
         state_dir=runtime_root / "output_accounts" / account / "state", log=lambda _: None,
-        fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context, write_cache=False,
+        write_cache=False,
         exchange_rate_cache_path=runtime_root / "output_shared" / "state" / "rate_cache.json",
         **({"exchange_rate_observation": fx_snapshot} if fx_snapshot is not None else {}),
         required_position_asset_types=("stock",),

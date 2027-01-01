@@ -410,12 +410,49 @@ def resolve_futu_account_ids(config: Mapping[str, Any] | Any, *, account: str | 
     return mapped_ids
 
 
+def _offline_sole_futu_endpoint(cfg: Mapping[str, Any]) -> tuple[str | None, int | None]:
+    """Pure offline endpoint lookup for legacy sole-Futu projection only.
+
+    Never invokes provider admission, plugin_runtime, or MarketQuotePort, and
+    never borrows endpoints from non-OpenD market-data providers.
+    """
+    market_data = cfg.get("market_data")
+    if isinstance(market_data, Mapping):
+        provider = str(market_data.get("provider") or "opend").strip()
+        if provider and provider != "opend":
+            return None, None
+    from domain.domain.fetch_source import is_futu_fetch_source, resolve_symbol_fetch_source
+    from src.application.config_profiles import apply_profiles
+    from src.application.config_sections import resolve_templates_config
+
+    profiles = resolve_templates_config(dict(cfg))
+    endpoints: set[tuple[str, int]] = set()
+    for raw in resolve_watchlist_config(dict(cfg)):
+        try:
+            item = apply_profiles(raw, profiles)
+        except Exception:
+            return None, None
+        fetch = item.get("fetch") if isinstance(item.get("fetch"), Mapping) else {}
+        source, _decision = resolve_symbol_fetch_source(fetch)
+        if not is_futu_fetch_source(source):
+            continue
+        host = str(fetch.get("host") or "127.0.0.1").strip().lower()
+        raw_port = fetch.get("port") if fetch.get("port") not in (None, "") else 11111
+        parsed_port = parse_lossless_integer(raw_port)
+        if not host or parsed_port is None or not 1 <= parsed_port <= 65535:
+            return None, None
+        endpoints.add((host, parsed_port))
+    if len(endpoints) != 1:
+        return None, None
+    return next(iter(endpoints))
+
+
 def resolve_account_broker_binding_sets(
     configs: list[tuple[str | None, Mapping[str, Any]]],
 ) -> dict[str, ResolvedAccountBrokerBindingSet]:
     """Resolve fail-closed broker authority across selected runtime configs."""
 
-    from src.application.futu_quote_routing import resolve_futu_quote_route, runtime_config_market
+    from src.application.config_primitives import runtime_config_market
 
     contributions: dict[str, list[dict[str, Any]]] = {}
     for config_key, raw_config in configs:
@@ -425,7 +462,6 @@ def resolve_account_broker_binding_sets(
             for account in accounts_from_config(cfg)
             if resolve_account_type(cfg, account=account) == ACCOUNT_TYPE_FUTU
         ]
-        quote_route = resolve_futu_quote_route(cfg, config_key=config_key)
         market = runtime_config_market(cfg)
         for account in futu_accounts:
             explicit = resolve_account_futu_settings(cfg, account=account)
@@ -448,10 +484,12 @@ def resolve_account_broker_binding_sets(
                         for key, value in legacy.items():
                             if settings.get(key) in (None, "") and value not in (None, ""):
                                 settings[str(key)] = value
-                    if settings.get("host") in (None, "") and quote_route.ok:
-                        settings["host"] = quote_route.host
-                    if settings.get("port") in (None, "") and quote_route.ok:
-                        settings["port"] = quote_route.port
+                    if settings.get("host") in (None, "") or settings.get("port") in (None, ""):
+                        offline_host, offline_port = _offline_sole_futu_endpoint(cfg)
+                        if settings.get("host") in (None, "") and offline_host is not None:
+                            settings["host"] = offline_host
+                        if settings.get("port") in (None, "") and offline_port is not None:
+                            settings["port"] = offline_port
                     if settings.get("trd_env") in (None, ""):
                         settings["trd_env"] = "REAL"
                     warnings.append(

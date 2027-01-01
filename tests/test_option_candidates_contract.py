@@ -35,8 +35,10 @@ def offline(monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail("contract test attempted configuration/provider I/O")
 
-    for name in ("load_runtime_config", "fetch_symbol_request", "build_ready_futu_quote_gateway", "current_exchange_rate_snapshot"):
+    for name in ("load_runtime_config", "current_exchange_rate_snapshot"):
         monkeypatch.setattr(app, name, forbidden)
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", forbidden)
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", forbidden)
 
     def rates(snapshot, *, purpose, now):
         assert snapshot is FX and purpose == "capacity" and now.tzinfo is not None

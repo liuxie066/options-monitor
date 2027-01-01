@@ -549,12 +549,20 @@ def collect_readonly_assignment_evidence(
     expected_env = str(environment or "").strip().upper()
     for day in sorted(set(str(d or "").strip() for d in clearing_dates if str(d or "").strip())):
         try:
-            rows = gateway.get_cash_flows(
-                acc_id=expected_acc,
-                trd_env=expected_env,
-                clearing_date=day,
-                **dict(controls or {}),
-            )
+            if hasattr(gateway, "fetch_daily_cash_flows"):
+                rows = gateway.fetch_daily_cash_flows(
+                    physical_account_id=expected_acc,
+                    environment=expected_env,
+                    clearing_date=day,
+                    **dict(controls or {}),
+                )
+            else:
+                rows = gateway.get_cash_flows(
+                    acc_id=expected_acc,
+                    trd_env=expected_env,
+                    clearing_date=day,
+                    **dict(controls or {}),
+                )
             if hasattr(rows, "to_dict"):
                 rows = rows.to_dict("records")
             if not isinstance(rows, list):

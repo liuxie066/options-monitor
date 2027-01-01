@@ -1339,6 +1339,1320 @@ def check_public_surface(base_revision: str, *, staged: bool = False) -> list[Vi
     return issues
 
 
+# ---------------------------------------------------------------------------
+# Provider / Ports Layer AST Boundary Guardrails (single-source scanner)
+# ---------------------------------------------------------------------------
+
+EdgeTuple = tuple[str, str, str, str]  # (file_rel, target_module, form, symbol)
+
+PROVIDER_INFRA_MODULES = frozenset({
+    "src.infrastructure.futu_gateway",
+    "src.infrastructure.futu_gateway_pool",
+    "src.infrastructure.futu_history_deals",
+    "src.infrastructure.futu_trade_push",
+    "src.infrastructure.futu_dataframe",
+    "src.infrastructure.opend_retcodes",
+    "src.infrastructure.opend_watchdog",
+    "src.infrastructure.longbridge_gateway",
+})
+
+IN_PLACE_VENDOR_APP_MODULES = frozenset({
+    "src.application.earnings_calendar",
+    "src.application.futu_doctor",
+    "src.application.futu_mmf_funding",
+    "src.application.futu_mmf_shared",
+    "src.application.futu_option_terms",
+    "src.application.futu_portfolio_context",
+    "src.application.futu_quote_routing",
+    "src.application.futu_routing_audit",
+    "src.application.longbridge_portfolio_context",
+    "src.application.multi_tick.opend_guard",
+    "src.application.opend_call_coordinator",
+    "src.application.opend_expiration_cache",
+    "src.application.opend_market_snapshot_fetching",
+    "src.application.opend_rate_gate",
+    "src.application.opend_symbol_chain_fetching",
+    "src.application.opend_symbol_fetching",
+    "src.application.opend_symbol_fetching_cli",
+    "src.application.option_chain_fetching",
+    "src.application.quality.opend_position_adapter",
+    "src.application.trades.futu_detail_lookup",
+})
+
+RETIRED_PROVIDER_MODULES = frozenset({
+    "src.infrastructure.futu_dataframe",
+    "src.application.market_data_provider",
+    "src.application.broker_provider",
+})
+
+ALL_TRACKED_PROVIDER_TARGET_MODULES = (
+    PROVIDER_INFRA_MODULES | IN_PLACE_VENDOR_APP_MODULES | RETIRED_PROVIDER_MODULES
+)
+
+FETCH_CONTROL_PRIMITIVES = frozenset({
+    "check_fetch_control",
+    "wait_fetch_control",
+    "_FetchControlTimeout",
+    "FetchControlTimeout",
+    "SUPERVISED_SUBPROCESS_PARENT_ENV",
+})
+
+DOMAIN_FORBIDDEN_ROOT_SEGMENTS = frozenset({
+    "src",
+    "scripts",
+    "plugins",
+    "futu",
+    "opend",
+    "longbridge",
+    "om_market_opend",
+    "om_broker_futu",
+    "om_broker_longbridge",
+})
+
+PROVIDER_PLUGIN_IDS = frozenset({
+    "market-opend",
+    "broker-futu",
+    "broker-longbridge",
+})
+
+PROVIDER_PLUGIN_MODULE_PREFIXES = frozenset({
+    "om_market_opend",
+    "om_broker_futu",
+    "om_broker_longbridge",
+    "src.application.plugins.market_opend",
+    "src.application.plugins.broker_futu",
+    "src.application.plugins.broker_longbridge",
+})
+
+CORE_PROVIDER_ADMISSION_ALLOWLIST = frozenset({
+    "src/application/provider_admission.py",
+    "src/application/opend_upgrade_receipt.py",
+})
+
+PORTS_FORBIDDEN_VENDOR_IDENTIFIERS = frozenset({
+    "futu_account_id",
+    "trd_env",
+    "host",
+    "port",
+    "OpenDOptionSnapshot",
+    "FutuGateway",
+    "LongbridgeGateway",
+    "OpenDHistoryDealClient",
+    "OpenDTradePushListener",
+})
+
+WU2_CORE_TO_PROVIDER_INFRA_WHITELIST: frozenset[EdgeTuple] = frozenset({
+    ("src/application/agent_tools/diagnostics.py", "src.infrastructure.futu_gateway", "from_import", "build_ready_futu_broker_gateway"),
+    ("src/application/experience_mode.py", "src.infrastructure.futu_gateway", "from_import", "build_futu_gateway"),
+    ("src/application/research/facade.py", "src.infrastructure.futu_gateway", "from_import", "build_ready_futu_broker_gateway"),
+    ("src/application/service_upgrade.py", "src.infrastructure.opend_watchdog", "from_import", "is_non_retryable_opend_watchdog_payload"),
+    ("src/application/setup/check.py", "src.infrastructure.futu_gateway", "from_import", "inspect_futu_sdk_earnings_calendar_capability"),
+})
+
+WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST: frozenset[EdgeTuple] = frozenset({
+    ("src/application/agent_tools/diagnostics.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
+    ("src/application/agent_tools/diagnostics.py", "src.application.futu_quote_routing", "from_import", "resolve_futu_quote_route"),
+    ("src/application/agent_tools/runtime_helpers.py", "src.application.futu_doctor", "from_import", "run_futu_doctor_checks"),
+    ("src/application/candidate_scanning.py", "src.application.earnings_calendar", "from_import", "annotate_candidates_with_earnings_evidence"),
+    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "clear_opend_phone_verify_pending"),
+    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "is_opend_phone_verify_pending"),
+    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "mark_opend_phone_verify_pending"),
+    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "send_opend_alert"),
+    ("src/application/multi_account_tick.py", "src.application.multi_tick.opend_guard", "_LAZY_IMPORTS", "send_opend_recovery_notice"),
+    ("src/application/multi_tick/required_data_prefetch.py", "src.application.earnings_calendar", "_LAZY_IMPORTS", "earnings_calendar_scan_date"),
+    ("src/application/multi_tick/required_data_prefetch.py", "src.application.option_chain_fetching", "from_import", "classify_option_chain_error"),
+    ("src/application/multi_tick/required_data_prefetch.py", "src.application.option_chain_fetching", "from_import", "within_option_chain_window"),
+    ("src/application/multi_tick_watchdog.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
+    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "mark_opend_phone_verify_pending"),
+    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "opend_probe_scope_id"),
+    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_alert"),
+    ("src/application/multi_tick_watchdog.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_recovery_notice"),
+    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "earnings_calendar_scan_date"),
+    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "earnings_calendar_snapshot_from_intervals"),
+    ("src/application/option_candidates.py", "src.application.earnings_calendar", "from_import", "project_earnings_for_expiry"),
+    ("src/application/research/facade.py", "src.application.futu_portfolio_context", "from_import", "infer_futu_portfolio_settings"),
+    ("src/application/research/facade.py", "src.application.futu_quote_routing", "from_import", "resolve_futu_quote_route"),
+    ("src/application/tick_cron.py", "src.application.multi_tick.opend_guard", "from_import", "read_opend_phone_verify_pending_state"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "clear_opend_phone_verify_pending"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "is_opend_phone_verify_pending"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "mark_opend_phone_verify_pending"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "opend_probe_scope_id"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "read_opend_phone_verify_pending_state"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_alert"),
+    ("src/application/tick_guard_flow.py", "src.application.multi_tick.opend_guard", "from_import", "send_opend_recovery_notice"),
+    ("src/interfaces/cli/account_selection.py", "src.application.futu_doctor", "from_import", "discover_account_candidates"),
+    ("src/interfaces/cli/config_ops.py", "src.application.futu_routing_audit", "from_import", "build_futu_routing_audit"),
+})
+
+
+def _module_name_for_path(path: Path, root: Path) -> str:
+    rel = path.relative_to(root).with_suffix("")
+    parts = list(rel.parts)
+    if parts and parts[-1] == "__init__":
+        parts = parts[:-1]
+    return ".".join(parts)
+
+
+def _resolve_relative_module_name(cur_mod: str, *, is_pkg: bool, level: int, module: str | None) -> str:
+    parts = cur_mod.split(".")
+    base = parts if is_pkg else parts[:-1]
+    if level > 1:
+        base = base[: max(0, len(base) - (level - 1))]
+    if module:
+        return ".".join(base + module.split("."))
+    return ".".join(base)
+
+
+def _matches_provider_plugin_module(target: str) -> bool:
+    return any(
+        target == prefix or target.startswith(prefix + ".")
+        for prefix in PROVIDER_PLUGIN_MODULE_PREFIXES
+    )
+
+
+def _call_target_string(node: ast.Call, *, keyword_names: tuple[str, ...]) -> str | None:
+    if node.args:
+        val = _string_constant(node.args[0])
+        if val is not None:
+            return val
+    for kw in node.keywords:
+        if kw.arg in keyword_names:
+            val = _string_constant(kw.value)
+            if val is not None:
+                return val
+    return None
+
+
+def _unwind_attribute_chain(node: ast.Attribute) -> tuple[str, list[str]] | None:
+    attrs: list[str] = []
+    cur: ast.expr = node
+    while isinstance(cur, ast.Attribute):
+        attrs.append(cur.attr)
+        cur = cur.value
+    if not isinstance(cur, ast.Name):
+        return None
+    attrs.reverse()
+    return cur.id, attrs
+
+
+def _is_tracked_alias_target_module(mod: str) -> bool:
+    return (
+        mod in ALL_TRACKED_PROVIDER_TARGET_MODULES
+        or mod == "src.application.plugin_runtime"
+        or mod == "src.providers"
+        or mod.startswith("src.providers.")
+        or mod == "src.ports"
+        or mod.startswith("src.ports.")
+        or _matches_provider_plugin_module(mod)
+    )
+
+
+class _LexicalProviderBoundaryVisitor(ast.NodeVisitor):
+    """Lexically-scoped AST walker matching Python class-scope & function-closure rules."""
+
+    def __init__(self, *, rel: str, cur_mod: str, is_pkg: bool) -> None:
+        self.rel = rel
+        self.cur_mod = cur_mod
+        self.is_pkg = is_pkg
+        self.edges: list[tuple[EdgeTuple, int]] = []
+        # Each frame is (kind, current_bindings, closure_bindings):
+        # - kind in {"module", "function", "class", "comp"}
+        # - Python class bodies are NEVER enclosing lexical scopes for nested defs/lambdas.
+        # - Enclosing function bodies expose their full-body closure_bindings to nested defs.
+        self.scopes: list[tuple[str, dict[str, str | None], dict[str, str | None]]] = [
+            ("module", {}, {})
+        ]
+
+    def _bind_import_node(self, node: ast.Import | ast.ImportFrom, scope: dict[str, str | None], *, record: bool) -> None:
+        lineno = getattr(node, "lineno", 1)
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if record:
+                    self.edges.append(((self.rel, alias.name, "import", "<module>"), lineno))
+                if alias.asname:
+                    scope[alias.asname] = alias.name
+                else:
+                    top = alias.name.split(".", 1)[0]
+                    scope[top] = top
+        elif isinstance(node, ast.ImportFrom):
+            base = (
+                _resolve_relative_module_name(
+                    self.cur_mod, is_pkg=self.is_pkg, level=node.level, module=node.module
+                )
+                if node.level
+                else (node.module or "")
+            )
+            for alias in node.names:
+                if alias.name == "*":
+                    if record:
+                        self.edges.append(((self.rel, base, "from_import", "*"), lineno))
+                    continue
+                full = f"{base}.{alias.name}" if base else alias.name
+                local_name = alias.asname or alias.name
+                scope[local_name] = full
+                if record:
+                    if (
+                        full in ALL_TRACKED_PROVIDER_TARGET_MODULES
+                        or full == "src.providers"
+                        or full.startswith("src.providers.")
+                        or _matches_provider_plugin_module(full)
+                    ):
+                        self.edges.append(((self.rel, full, "from_module", "<module>"), lineno))
+                    else:
+                        self.edges.append(((self.rel, base, "from_import", alias.name), lineno))
+
+    def _lookup(self, name: str) -> str | None:
+        last_idx = len(self.scopes) - 1
+        for idx in range(last_idx, -1, -1):
+            kind, current, closure = self.scopes[idx]
+            if idx == last_idx:
+                if name in current:
+                    return current[name]
+            else:
+                if kind == "class":
+                    # Python class bodies do not participate in lexical closure lookup.
+                    continue
+                if name in closure:
+                    return closure[name]
+                if name in current:
+                    return current[name]
+        return None
+
+    def _is_shadowed(self, name: str) -> bool:
+        last_idx = len(self.scopes) - 1
+        for idx in range(last_idx, -1, -1):
+            kind, current, closure = self.scopes[idx]
+            if idx == last_idx:
+                if name in current:
+                    return True
+            else:
+                if kind == "class":
+                    continue
+                if name in closure or name in current:
+                    return True
+        return False
+
+    def _shadow_target_in(self, target: ast.expr, scope: dict[str, str | None]) -> None:
+        if isinstance(target, ast.Name):
+            scope[target.id] = None
+        elif isinstance(target, (ast.Tuple, ast.List)):
+            for elt in target.elts:
+                self._shadow_target_in(elt, scope)
+        elif isinstance(target, ast.Starred):
+            self._shadow_target_in(target.value, scope)
+
+    def _shadow_target(self, target: ast.expr) -> None:
+        self._shadow_target_in(target, self.scopes[-1][1])
+
+    def _lookup_in_enclosing_scopes(self, name: str) -> str | None:
+        for idx in range(len(self.scopes) - 1, -1, -1):
+            kind, current, closure = self.scopes[idx]
+            if kind == "class":
+                # Python class bodies do not participate in lexical closure lookup.
+                continue
+            if name in closure:
+                return closure[name]
+            if name in current:
+                return current[name]
+        return None
+
+    def _collect_local_bindings_pass1(
+        self, stmts: list[ast.stmt], scope: dict[str, str | None], *, include_shadows: bool
+    ) -> None:
+        for stmt in stmts:
+            if isinstance(stmt, (ast.Import, ast.ImportFrom)):
+                self._bind_import_node(stmt, scope, record=False)
+            elif include_shadows and isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    self._shadow_target_in(target, scope)
+            elif include_shadows and isinstance(stmt, ast.AnnAssign):
+                self._shadow_target_in(stmt.target, scope)
+            elif include_shadows and isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                scope[stmt.name] = None
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                if include_shadows and isinstance(stmt, (ast.For, ast.AsyncFor)):
+                    self._shadow_target_in(stmt.target, scope)
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                if include_shadows:
+                    for item in stmt.items:
+                        if item.optional_vars is not None:
+                            self._shadow_target_in(item.optional_vars, scope)
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+            elif isinstance(stmt, ast.Try):
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+                for handler in stmt.handlers:
+                    if include_shadows and handler.name:
+                        scope[handler.name] = None
+                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=include_shadows)
+            elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+                self._collect_local_bindings_pass1(stmt.body, scope, include_shadows=include_shadows)
+                for handler in stmt.handlers:
+                    if include_shadows and handler.name:
+                        scope[handler.name] = None
+                    self._collect_local_bindings_pass1(handler.body, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.orelse, scope, include_shadows=include_shadows)
+                self._collect_local_bindings_pass1(stmt.finalbody, scope, include_shadows=include_shadows)
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    self._collect_local_bindings_pass1(case.body, scope, include_shadows=include_shadows)
+
+    def _resolve_prebind_expr(
+        self,
+        expr: ast.expr,
+        scope: dict[str, str | None],
+        *,
+        use_enclosing: bool,
+    ) -> str | None:
+        def _resolve_name(name: str) -> str | None:
+            if name in scope:
+                return scope[name]
+            if use_enclosing:
+                return self._lookup_in_enclosing_scopes(name)
+            return None
+
+        if isinstance(expr, ast.Name):
+            return _resolve_name(expr.id)
+        if isinstance(expr, ast.Attribute):
+            unwound = _unwind_attribute_chain(expr)
+            if unwound is not None:
+                root_name, attrs = unwound
+                base = _resolve_name(root_name)
+                if base:
+                    return f"{base}.{'.'.join(attrs)}"
+        return None
+
+    def _resolve_alias_assignments_pass2(
+        self,
+        stmts: list[ast.stmt],
+        scope: dict[str, str | None],
+        *,
+        include_shadows: bool,
+        use_enclosing: bool,
+    ) -> bool:
+        changed = False
+        for stmt in stmts:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and isinstance(stmt.value, (ast.Name, ast.Attribute)):
+                        mapped = self._resolve_prebind_expr(
+                            stmt.value, scope, use_enclosing=use_enclosing
+                        )
+                        if mapped is not None and scope.get(target.id) != mapped:
+                            scope[target.id] = mapped
+                            changed = True
+            elif isinstance(stmt, ast.AnnAssign) and stmt.value is not None:
+                if isinstance(stmt.target, ast.Name) and isinstance(stmt.value, (ast.Name, ast.Attribute)):
+                    mapped = self._resolve_prebind_expr(
+                        stmt.value, scope, use_enclosing=use_enclosing
+                    )
+                    if mapped is not None and scope.get(stmt.target.id) != mapped:
+                        scope[stmt.target.id] = mapped
+                        changed = True
+            elif isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+                continue
+            elif isinstance(stmt, (ast.If, ast.For, ast.AsyncFor, ast.While)):
+                if self._resolve_alias_assignments_pass2(
+                    stmt.body, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                ):
+                    changed = True
+                if self._resolve_alias_assignments_pass2(
+                    stmt.orelse, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                ):
+                    changed = True
+            elif isinstance(stmt, (ast.With, ast.AsyncWith)):
+                if self._resolve_alias_assignments_pass2(
+                    stmt.body, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                ):
+                    changed = True
+            elif isinstance(stmt, ast.Try):
+                for branch in (stmt.body, stmt.orelse, stmt.finalbody):
+                    if self._resolve_alias_assignments_pass2(
+                        branch, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                    ):
+                        changed = True
+                for handler in stmt.handlers:
+                    if self._resolve_alias_assignments_pass2(
+                        handler.body, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                    ):
+                        changed = True
+            elif hasattr(ast, "TryStar") and isinstance(stmt, ast.TryStar):
+                for branch in (stmt.body, stmt.orelse, stmt.finalbody):
+                    if self._resolve_alias_assignments_pass2(
+                        branch, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                    ):
+                        changed = True
+                for handler in stmt.handlers:
+                    if self._resolve_alias_assignments_pass2(
+                        handler.body, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                    ):
+                        changed = True
+            elif hasattr(ast, "Match") and isinstance(stmt, ast.Match):
+                for case in stmt.cases:
+                    if self._resolve_alias_assignments_pass2(
+                        case.body, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+                    ):
+                        changed = True
+        return changed
+
+    def _prebind_statements_non_descending(
+        self,
+        stmts: list[ast.stmt],
+        scope: dict[str, str | None],
+        *,
+        include_shadows: bool,
+        use_enclosing: bool = False,
+    ) -> None:
+        self._collect_local_bindings_pass1(stmts, scope, include_shadows=include_shadows)
+        for _ in range(max(2, len(stmts) + 1)):
+            if not self._resolve_alias_assignments_pass2(
+                stmts, scope, include_shadows=include_shadows, use_enclosing=use_enclosing
+            ):
+                break
+
+    def _bind_arg_names(self, args: ast.arguments, scope: dict[str, str | None]) -> None:
+        for arg in (
+            list(args.posonlyargs)
+            + list(args.args)
+            + list(args.kwonlyargs)
+            + ([args.vararg] if args.vararg else [])
+            + ([args.kwarg] if args.kwarg else [])
+        ):
+            scope[arg.arg] = None
+
+    def visit_Module(self, node: ast.Module) -> None:
+        # Pre-bind direct module-level imports so functions defined above an import
+        # still resolve module globals without pulling in function-local imports.
+        _, mod_current, mod_closure = self.scopes[0]
+        self._prebind_statements_non_descending(node.body, mod_closure, include_shadows=False)
+        mod_current.update(mod_closure)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_Import(self, node: ast.Import) -> None:
+        self._bind_import_node(node, self.scopes[-1][1], record=True)
+
+    def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+        self._bind_import_node(node, self.scopes[-1][1], record=True)
+
+    def _visit_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+            self.visit(default)
+        for arg in (
+            list(node.args.posonlyargs)
+            + list(node.args.args)
+            + list(node.args.kwonlyargs)
+            + ([node.args.vararg] if node.args.vararg else [])
+            + ([node.args.kwarg] if node.args.kwarg else [])
+        ):
+            if arg.annotation is not None:
+                self.visit(arg.annotation)
+        if node.returns is not None:
+            self.visit(node.returns)
+        current_scope: dict[str, str | None] = {}
+        closure_scope: dict[str, str | None] = {}
+        self._bind_arg_names(node.args, current_scope)
+        self._bind_arg_names(node.args, closure_scope)
+        self._prebind_statements_non_descending(
+            node.body, closure_scope, include_shadows=True, use_enclosing=True
+        )
+        self.scopes.append(("function", current_scope, closure_scope))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+        self._visit_func(node)
+
+    def visit_Lambda(self, node: ast.Lambda) -> None:
+        for default in list(node.args.defaults) + [d for d in node.args.kw_defaults if d is not None]:
+            self.visit(default)
+        child_scope: dict[str, str | None] = {}
+        self._bind_arg_names(node.args, child_scope)
+        self.scopes.append(("function", child_scope, dict(child_scope)))
+        try:
+            self.visit(node.body)
+        finally:
+            self.scopes.pop()
+
+    def visit_ClassDef(self, node: ast.ClassDef) -> None:
+        for dec in node.decorator_list:
+            self.visit(dec)
+        for base in node.bases:
+            self.visit(base)
+        for kw in node.keywords:
+            self.visit(kw.value)
+        self.scopes.append(("class", {}, {}))
+        try:
+            for stmt in node.body:
+                self.visit(stmt)
+        finally:
+            self.scopes.pop()
+
+    def _visit_comprehension(self, generators: list[ast.comprehension], exprs: list[ast.expr]) -> None:
+        if generators:
+            self.visit(generators[0].iter)
+        self.scopes.append(("comp", {}, {}))
+        try:
+            for idx, gen in enumerate(generators):
+                if idx > 0:
+                    self.visit(gen.iter)
+                self._shadow_target(gen.target)
+                for cond in gen.ifs:
+                    self.visit(cond)
+            for expr in exprs:
+                self.visit(expr)
+        finally:
+            self.scopes.pop()
+
+    def visit_ListComp(self, node: ast.ListComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_SetComp(self, node: ast.SetComp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_GeneratorExp(self, node: ast.GeneratorExp) -> None:
+        self._visit_comprehension(node.generators, [node.elt])
+
+    def visit_DictComp(self, node: ast.DictComp) -> None:
+        self._visit_comprehension(node.generators, [node.key, node.value])
+
+    def visit_For(self, node: ast.For) -> None:
+        self.visit(node.iter)
+        self._shadow_target(node.target)
+        for stmt in node.body:
+            self.visit(stmt)
+        for stmt in node.orelse:
+            self.visit(stmt)
+
+    def visit_AsyncFor(self, node: ast.AsyncFor) -> None:
+        self.visit_For(node)  # type: ignore[arg-type]
+
+    def visit_With(self, node: ast.With) -> None:
+        for item in node.items:
+            self.visit(item.context_expr)
+            if item.optional_vars is not None:
+                self._shadow_target(item.optional_vars)
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def visit_AsyncWith(self, node: ast.AsyncWith) -> None:
+        self.visit_With(node)  # type: ignore[arg-type]
+
+    def visit_ExceptHandler(self, node: ast.ExceptHandler) -> None:
+        if node.type is not None:
+            self.visit(node.type)
+        if node.name:
+            self.scopes[-1][1][node.name] = None
+        for stmt in node.body:
+            self.visit(stmt)
+
+    def _record_lazy_dict(self, target_name: str, value: ast.Dict, lineno: int) -> None:
+        for item in value.values:
+            item_lineno = getattr(item, "lineno", lineno)
+            if (
+                isinstance(item, ast.Tuple)
+                and len(item.elts) >= 2
+                and isinstance(item.elts[0], ast.Constant)
+                and isinstance(item.elts[0].value, str)
+            ):
+                sym = (
+                    str(item.elts[1].value)
+                    if isinstance(item.elts[1], ast.Constant)
+                    else "<lazy>"
+                )
+                self.edges.append(((self.rel, item.elts[0].value, target_name, sym), item_lineno))
+            elif isinstance(item, ast.Constant) and isinstance(item.value, str):
+                self.edges.append(((self.rel, item.value, target_name, "<lazy>"), item_lineno))
+
+    def visit_Assign(self, node: ast.Assign) -> None:
+        self.visit(node.value)
+        lineno = getattr(node, "lineno", 1)
+        for target in node.targets:
+            if (
+                isinstance(target, ast.Name)
+                and target.id in {"_LAZY_EXPORTS", "_LAZY_IMPORTS"}
+                and isinstance(node.value, ast.Dict)
+            ):
+                self._record_lazy_dict(target.id, node.value, lineno)
+            elif isinstance(target, ast.Name) and isinstance(node.value, ast.Name):
+                mapped = self._lookup(node.value.id)
+                self.scopes[-1][1][target.id] = mapped
+            elif isinstance(target, ast.Name) and isinstance(node.value, ast.Attribute):
+                unwound = _unwind_attribute_chain(node.value)
+                mapped_val = None
+                if unwound is not None:
+                    root_name, attrs = unwound
+                    base = self._lookup(root_name)
+                    if base:
+                        mapped_val = f"{base}.{'.'.join(attrs)}"
+                self.scopes[-1][1][target.id] = mapped_val
+            else:
+                self._shadow_target(target)
+
+    def visit_AnnAssign(self, node: ast.AnnAssign) -> None:
+        if node.annotation is not None:
+            self.visit(node.annotation)
+        if node.value is not None:
+            self.visit(node.value)
+            if (
+                isinstance(node.target, ast.Name)
+                and node.target.id in {"_LAZY_EXPORTS", "_LAZY_IMPORTS"}
+                and isinstance(node.value, ast.Dict)
+            ):
+                self._record_lazy_dict(node.target.id, node.value, getattr(node, "lineno", 1))
+                return
+            if isinstance(node.target, ast.Name) and isinstance(node.value, ast.Name):
+                self.scopes[-1][1][node.target.id] = self._lookup(node.value.id)
+                return
+            if isinstance(node.target, ast.Name) and isinstance(node.value, ast.Attribute):
+                unwound = _unwind_attribute_chain(node.value)
+                mapped_val = None
+                if unwound is not None:
+                    root_name, attrs = unwound
+                    base = self._lookup(root_name)
+                    if base:
+                        mapped_val = f"{base}.{'.'.join(attrs)}"
+                self.scopes[-1][1][node.target.id] = mapped_val
+                return
+            self._shadow_target(node.target)
+
+    def visit_Attribute(self, node: ast.Attribute) -> None:
+        unwound = _unwind_attribute_chain(node)
+        if unwound is not None:
+            root_name, attrs = unwound
+            mapped = self._lookup(root_name)
+            if mapped:
+                full_dotted = f"{mapped}.{'.'.join(attrs)}"
+                mod_part, attr_name = full_dotted.rsplit(".", 1)
+                if _is_tracked_alias_target_module(mod_part):
+                    self.edges.append(
+                        ((self.rel, mod_part, "alias_attr", attr_name), getattr(node, "lineno", 1))
+                    )
+        self.generic_visit(node)
+
+    def visit_Call(self, node: ast.Call) -> None:
+        fn = node.func
+        fn_name: str | None = None
+        kw_names: tuple[str, ...] = ()
+        if isinstance(fn, ast.Attribute):
+            if fn.attr == "require_plugin":
+                unwound = _unwind_attribute_chain(fn)
+                root_mapped = self._lookup(unwound[0]) if unwound is not None else None
+                # Treat any `.require_plugin(...)` call as plugin admission unless explicitly
+                # shadowed to an unrelated stdlib module (e.g. `import os as rt`).
+                if unwound is None or root_mapped is None or root_mapped not in sys.stdlib_module_names:
+                    fn_name = "require_plugin"
+                    kw_names = ("plugin_id", "name")
+            elif fn.attr == "import_module":
+                fn_name = "import_module"
+                kw_names = ("name",)
+        elif isinstance(fn, ast.Name):
+            mapped = self._lookup(fn.id)
+            if mapped is not None:
+                root_mod = mapped.split(".", 1)[0]
+                if mapped == "src.application.plugin_runtime.require_plugin" or (
+                    mapped.endswith(".require_plugin") and root_mod not in sys.stdlib_module_names
+                ):
+                    fn_name = "require_plugin"
+                    kw_names = ("plugin_id", "name")
+                elif mapped == "importlib.import_module" or mapped.endswith(".import_module"):
+                    fn_name = "import_module"
+                    kw_names = ("name",)
+                elif mapped == "builtins.__import__":
+                    fn_name = "__import__"
+                    kw_names = ("name",)
+            else:
+                # Only treat bare name when not locally shadowed by an unrelated import/binding
+                if not self._is_shadowed(fn.id):
+                    if fn.id == "require_plugin":
+                        fn_name = "require_plugin"
+                        kw_names = ("plugin_id", "name")
+                    elif fn.id == "import_module":
+                        fn_name = "import_module"
+                        kw_names = ("name",)
+                    elif fn.id == "__import__":
+                        fn_name = "__import__"
+                        kw_names = ("name",)
+        if fn_name is not None:
+            target_str = _call_target_string(node, keyword_names=kw_names)
+            if target_str is not None:
+                self.edges.append(
+                    ((self.rel, target_str, fn_name, "<dynamic>"), getattr(node, "lineno", 1))
+                )
+        self.generic_visit(node)
+
+
+def extract_provider_boundary_edges_with_lines(path: Path, root: Path) -> list[tuple[EdgeTuple, int]]:
+    """Extract lexically-scoped provider boundary edges with exact AST line numbers."""
+    rel = path.relative_to(root).as_posix()
+    tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+    cur_mod = _module_name_for_path(path, root)
+    is_pkg = path.name == "__init__.py"
+    visitor = _LexicalProviderBoundaryVisitor(rel=rel, cur_mod=cur_mod, is_pkg=is_pkg)
+    visitor.visit(tree)
+    return visitor.edges
+
+
+def extract_provider_boundary_edges(path: Path, root: Path) -> list[EdgeTuple]:
+    """Extract static, alias-attribute, qualified-call, keyword-arg, and lazy edges."""
+    return [edge for edge, _lineno in extract_provider_boundary_edges_with_lines(path, root)]
+
+
+def _collect_provider_edges_with_lines(paths: list[Path], root: Path) -> list[tuple[EdgeTuple, int]]:
+    edges: list[tuple[EdgeTuple, int]] = []
+    for path in sorted(paths):
+        if path.is_file():
+            edges.extend(extract_provider_boundary_edges_with_lines(path, root))
+    return edges
+
+
+def _collect_provider_edges(paths: list[Path], root: Path) -> list[EdgeTuple]:
+    return [edge for edge, _lineno in _collect_provider_edges_with_lines(paths, root)]
+
+
+def _core_application_interface_files(root: Path) -> list[Path]:
+    files: list[Path] = []
+    for subdir in ("src/application", "src/interfaces"):
+        base = root / subdir
+        if base.is_dir():
+            files.extend(base.rglob("*.py"))
+    return sorted(files)
+
+
+def _is_in_place_vendor_or_admission(rel: str, cur_mod: str) -> bool:
+    return (
+        rel == "src/application/provider_admission.py"
+        or rel.startswith("src/application/plugins/")
+        or cur_mod in IN_PLACE_VENDOR_APP_MODULES
+    )
+
+
+def ports_boundary_violations(root: Path) -> list[Violation]:
+    """Ensure src/ports/ is stdlib-only and free of vendor-specific identifiers."""
+    ports_dir = root / "src" / "ports"
+    if not ports_dir.is_dir():
+        return []
+    issues: list[Violation] = []
+    stdlib = sys.stdlib_module_names
+    for path in sorted(ports_dir.rglob("*.py")):
+        rel = path.relative_to(root)
+        rel_posix = rel.as_posix()
+        cur_mod = _module_name_for_path(path, root)
+        is_pkg = path.name == "__init__.py"
+        tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel_posix)
+
+        # Lexically-scoped import / dynamic-import check inside src/ports/
+        for edge, lineno in extract_provider_boundary_edges_with_lines(path, root):
+            _e_rel, target, form, _sym = edge
+            if form in {"import_module", "__import__", "require_plugin"}:
+                issues.append(
+                    Violation(
+                        rel,
+                        lineno,
+                        "src/ports must not perform dynamic imports or plugin admission",
+                        f"{form}({target!r})",
+                    )
+                )
+
+        # Also catch dynamic import calls with non-literal args via lexical scope
+        class _PortsDynamicImportVisitor(ast.NodeVisitor):
+            def __init__(self) -> None:
+                self.scopes: list[dict[str, str | None]] = [{}]
+
+            def _lookup(self, name: str) -> str | None:
+                for sc in reversed(self.scopes):
+                    if name in sc:
+                        return sc[name]
+                return None
+
+            def _bind_import(self, node: ast.Import | ast.ImportFrom, sc: dict[str, str | None]) -> None:
+                if isinstance(node, ast.Import):
+                    for a in node.names:
+                        sc[a.asname or a.name.split(".", 1)[0]] = a.name if a.asname else a.name.split(".", 1)[0]
+                else:
+                    base = (
+                        _resolve_relative_module_name(cur_mod, is_pkg=is_pkg, level=node.level, module=node.module)
+                        if node.level
+                        else (node.module or "")
+                    )
+                    for a in node.names:
+                        if a.name != "*":
+                            sc[a.asname or a.name] = f"{base}.{a.name}" if base else a.name
+
+            def visit_Module(self, node: ast.Module) -> None:
+                for st in node.body:
+                    if isinstance(st, (ast.Import, ast.ImportFrom)):
+                        self._bind_import(st, self.scopes[0])
+                for st in node.body:
+                    self.visit(st)
+
+            def visit_Import(self, node: ast.Import) -> None:
+                self._bind_import(node, self.scopes[-1])
+
+            def visit_ImportFrom(self, node: ast.ImportFrom) -> None:
+                self._bind_import(node, self.scopes[-1])
+
+            def _enter_func(self, node: ast.FunctionDef | ast.AsyncFunctionDef) -> None:
+                child: dict[str, str | None] = {}
+                for arg in (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                ):
+                    child[arg.arg] = None
+                self.scopes.append(child)
+                try:
+                    for st in node.body:
+                        self.visit(st)
+                finally:
+                    self.scopes.pop()
+
+            def visit_FunctionDef(self, node: ast.FunctionDef) -> None:
+                self._enter_func(node)
+
+            def visit_AsyncFunctionDef(self, node: ast.AsyncFunctionDef) -> None:
+                self._enter_func(node)
+
+            def visit_ClassDef(self, node: ast.ClassDef) -> None:
+                self.scopes.append({})
+                try:
+                    for st in node.body:
+                        self.visit(st)
+                finally:
+                    self.scopes.pop()
+
+            def visit_Call(self, node: ast.Call) -> None:
+                fn = node.func
+                flagged = False
+                if isinstance(fn, ast.Attribute) and fn.attr in {"import_module", "require_plugin"}:
+                    flagged = True
+                elif isinstance(fn, ast.Name):
+                    mapped = self._lookup(fn.id)
+                    if mapped is not None:
+                        if mapped in {"importlib.import_module", "builtins.__import__"} or mapped.endswith(
+                            (".import_module", ".require_plugin")
+                        ):
+                            flagged = True
+                    elif not any(fn.id in sc for sc in self.scopes) and fn.id in {
+                        "import_module",
+                        "__import__",
+                        "require_plugin",
+                    }:
+                        flagged = True
+                if flagged:
+                    issues.append(
+                        Violation(
+                            rel,
+                            getattr(node, "lineno", 1),
+                            "src/ports must not perform dynamic imports or plugin admission",
+                            ast.unparse(node),
+                        )
+                    )
+                self.generic_visit(node)
+
+        _PortsDynamicImportVisitor().visit(tree)
+
+        for node in ast.walk(tree):
+            if isinstance(node, ast.Import):
+                for alias in node.names:
+                    top = alias.name.split(".", 1)[0]
+                    if top not in stdlib and top != "__future__":
+                        issues.append(
+                            Violation(
+                                rel,
+                                getattr(node, "lineno", 1),
+                                "src/ports must be stdlib-only; forbidden import",
+                                f"import {alias.name}",
+                            )
+                        )
+            elif isinstance(node, ast.ImportFrom):
+                mod = (
+                    _resolve_relative_module_name(cur_mod, is_pkg=is_pkg, level=node.level, module=node.module)
+                    if node.level
+                    else (node.module or "")
+                )
+                top = mod.split(".", 1)[0] if mod else ""
+                if mod != "src.ports" and not mod.startswith("src.ports.") and top not in stdlib and top != "__future__":
+                    issues.append(
+                        Violation(
+                            rel,
+                            getattr(node, "lineno", 1),
+                            "src/ports must be stdlib-only; forbidden from-import",
+                            f"from {'.' * node.level}{node.module or ''} import ... (resolves to {mod or '<empty>'})",
+                        )
+                    )
+            elif isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                if node.name in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                    issues.append(
+                        Violation(
+                            rel,
+                            node.lineno,
+                            "src/ports public symbol leaks vendor-specific identifier",
+                            f"def {node.name}(...)",
+                        )
+                    )
+                all_args = (
+                    list(node.args.posonlyargs)
+                    + list(node.args.args)
+                    + list(node.args.kwonlyargs)
+                    + ([node.args.vararg] if node.args.vararg else [])
+                    + ([node.args.kwarg] if node.args.kwarg else [])
+                )
+                for arg in all_args:
+                    if arg.arg in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                        issues.append(
+                            Violation(
+                                rel,
+                                getattr(arg, "lineno", node.lineno),
+                                "src/ports parameter name leaks vendor-specific identifier",
+                                f"{node.name}(..., {arg.arg}=...)",
+                            )
+                        )
+            elif isinstance(node, ast.ClassDef):
+                if node.name in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                    issues.append(
+                        Violation(
+                            rel,
+                            node.lineno,
+                            "src/ports class name leaks vendor-specific identifier",
+                            f"class {node.name}",
+                        )
+                    )
+                for stmt in node.body:
+                    if isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                        if stmt.target.id in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                            issues.append(
+                                Violation(
+                                    rel,
+                                    stmt.lineno,
+                                    "src/ports class field leaks vendor-specific identifier",
+                                    f"{node.name}.{stmt.target.id}",
+                                )
+                            )
+                    elif isinstance(stmt, ast.Assign):
+                        for target in stmt.targets:
+                            if isinstance(target, ast.Name) and target.id in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                                issues.append(
+                                    Violation(
+                                        rel,
+                                        stmt.lineno,
+                                        "src/ports class attribute leaks vendor-specific identifier",
+                                        f"{node.name}.{target.id}",
+                                    )
+                                )
+        for stmt in tree.body:
+            if isinstance(stmt, ast.Assign):
+                for target in stmt.targets:
+                    if isinstance(target, ast.Name) and target.id in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                        issues.append(
+                            Violation(
+                                rel,
+                                stmt.lineno,
+                                "src/ports module symbol leaks vendor-specific identifier",
+                                target.id,
+                            )
+                        )
+            elif isinstance(stmt, ast.AnnAssign) and isinstance(stmt.target, ast.Name):
+                if stmt.target.id in PORTS_FORBIDDEN_VENDOR_IDENTIFIERS:
+                    issues.append(
+                        Violation(
+                            rel,
+                            stmt.lineno,
+                            "src/ports module symbol leaks vendor-specific identifier",
+                            stmt.target.id,
+                        )
+                    )
+    return issues
+
+
+def domain_boundary_violations(root: Path) -> list[EdgeTuple]:
+    domain_dir = root / "domain"
+    if not domain_dir.is_dir():
+        return []
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(list(domain_dir.rglob("*.py")), root):
+        _rel, target, form, _sym = edge
+        if form == "require_plugin":
+            violations.append(edge)
+            continue
+        if target in {"__future__", "concurrent.futures"}:
+            continue
+        first = target.split(".", 1)[0]
+        if first in DOMAIN_FORBIDDEN_ROOT_SEGMENTS or first.startswith(("futu_", "opend_", "longbridge_")):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def fetch_control_via_futu_gateway_violations(root: Path) -> list[EdgeTuple]:
+    files: list[Path] = []
+    if (root / "src").is_dir():
+        files.extend((root / "src").rglob("*.py"))
+    if (root / "domain").is_dir():
+        files.extend((root / "domain").rglob("*.py"))
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(files, root):
+        rel, target, form, sym = edge
+        if rel == "src/infrastructure/futu_gateway.py":
+            continue
+        if (
+            target == "src.infrastructure.futu_gateway"
+            and form in {"from_import", "alias_attr", "_LAZY_EXPORTS", "_LAZY_IMPORTS"}
+            and sym in FETCH_CONTROL_PRIMITIVES
+        ):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def retired_provider_module_violations(root: Path) -> list[EdgeTuple]:
+    files: list[Path] = []
+    if (root / "src").is_dir():
+        files.extend((root / "src").rglob("*.py"))
+    if (root / "domain").is_dir():
+        files.extend((root / "domain").rglob("*.py"))
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(files, root):
+        _rel, target, _form, _sym = edge
+        if target in RETIRED_PROVIDER_MODULES:
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def core_vendor_plugin_admission_violations(root: Path) -> list[EdgeTuple]:
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(_core_application_interface_files(root), root):
+        rel, target, form, sym = edge
+        if rel in CORE_PROVIDER_ADMISSION_ALLOWLIST:
+            continue
+        if rel.startswith(("src/application/plugins/market_opend/", "src/application/plugins/broker_futu/", "src/application/plugins/broker_longbridge/")):
+            continue
+        if form == "require_plugin" and target in PROVIDER_PLUGIN_IDS:
+            violations.append(edge)
+        elif _matches_provider_plugin_module(target):
+            violations.append(edge)
+        elif target == "src.application.plugin_runtime" and form == "alias_attr" and sym == "require_plugin":
+            # Caught alongside call-level require_plugin; check if the file only uses non-provider plugins
+            continue
+    return sorted(set(violations))
+
+
+def core_direct_providers_violations(root: Path) -> list[EdgeTuple]:
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(_core_application_interface_files(root), root):
+        _rel, target, _form, _sym = edge
+        if target == "src.providers" or target.startswith("src.providers."):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def longbridge_cross_vendor_violations(root: Path) -> list[EdgeTuple]:
+    candidates: list[Path] = [
+        root / "src/infrastructure/longbridge_gateway.py",
+        root / "src/application/longbridge_portfolio_context.py",
+    ]
+    for subdir in (
+        "src/application/plugins/broker_longbridge",
+        "plugins/broker-longbridge/src",
+        "src/providers/longbridge",
+    ):
+        base = root / subdir
+        if base.is_dir():
+            candidates.extend(base.rglob("*.py"))
+    violations: list[EdgeTuple] = []
+    for edge in _collect_provider_edges(candidates, root):
+        _rel, target, _form, _sym = edge
+        if target in {"__future__", "concurrent.futures"}:
+            continue
+        segs = target.split(".")
+        if any(
+            seg in {"futu", "opend", "om_market_opend", "om_broker_futu", "market_opend", "broker_futu"}
+            or seg.startswith(("futu_", "opend_"))
+            for seg in segs
+        ):
+            violations.append(edge)
+    return sorted(set(violations))
+
+
+def core_to_provider_infra_edges(root: Path) -> set[EdgeTuple]:
+    out: set[EdgeTuple] = set()
+    for path in _core_application_interface_files(root):
+        rel = path.relative_to(root).as_posix()
+        cur_mod = _module_name_for_path(path, root)
+        if _is_in_place_vendor_or_admission(rel, cur_mod):
+            continue
+        for edge in extract_provider_boundary_edges(path, root):
+            if edge[1] in PROVIDER_INFRA_MODULES:
+                out.add(edge)
+    return out
+
+
+def business_core_to_vendor_app_edges(root: Path) -> set[EdgeTuple]:
+    out: set[EdgeTuple] = set()
+    for path in _core_application_interface_files(root):
+        rel = path.relative_to(root).as_posix()
+        cur_mod = _module_name_for_path(path, root)
+        if _is_in_place_vendor_or_admission(rel, cur_mod):
+            continue
+        for edge in extract_provider_boundary_edges(path, root):
+            if edge[1] in IN_PLACE_VENDOR_APP_MODULES:
+                out.add(edge)
+    return out
+
+
+def _edge_line_map(root: Path) -> dict[EdgeTuple, int]:
+    line_map: dict[EdgeTuple, int] = {}
+    for subdir in ("src", "domain"):
+        base = root / subdir
+        if not base.is_dir():
+            continue
+        for path in sorted(base.rglob("*.py")):
+            for edge, lineno in extract_provider_boundary_edges_with_lines(path, root):
+                line_map.setdefault(edge, lineno)
+    return line_map
+
+
+def check_provider_layer_boundaries(
+    root: Path = ROOT,
+    *,
+    check_stale_whitelists: bool | None = None,
+) -> list[Violation]:
+    """Run all WU-2 provider & ports architectural boundary guards."""
+    issues: list[Violation] = []
+    if check_stale_whitelists is None:
+        check_stale_whitelists = root.resolve() == ROOT.resolve()
+
+    issues.extend(ports_boundary_violations(root))
+    line_map = _edge_line_map(root)
+
+    for edge in domain_boundary_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "domain must not import src, scripts, plugins, or vendor SDKs",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    for edge in fetch_control_via_futu_gateway_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "fetch_control primitives must be imported from src.infrastructure.fetch_control, not futu_gateway",
+                f"{form}: {target}.{sym}",
+            )
+        )
+
+    for edge in retired_provider_module_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "retired provider facade/shell module must not be imported",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    for edge in core_vendor_plugin_admission_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "provider plugin admission is restricted to src/application/provider_admission.py (and opend_upgrade_receipt.py)",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    for edge in core_direct_providers_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "core must not import src.providers directly",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    for edge in longbridge_cross_vendor_violations(root):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "longbridge modules must not cross-import futu/opend modules",
+                f"{form}: {target} ({sym})",
+            )
+        )
+
+    actual_infra = core_to_provider_infra_edges(root)
+    for edge in sorted(actual_infra - WU2_CORE_TO_PROVIDER_INFRA_WHITELIST):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "unexpected business-core import of provider infrastructure module",
+                f"{form}: {target} ({sym})",
+            )
+        )
+    if check_stale_whitelists:
+        for edge in sorted(WU2_CORE_TO_PROVIDER_INFRA_WHITELIST - actual_infra):
+            rel, target, form, sym = edge
+            issues.append(
+                Violation(
+                    Path(rel),
+                    1,
+                    "stale WU2_CORE_TO_PROVIDER_INFRA_WHITELIST entry (remove it)",
+                    f"{form}: {target} ({sym})",
+                )
+            )
+
+    actual_app = business_core_to_vendor_app_edges(root)
+    for edge in sorted(actual_app - WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST):
+        rel, target, form, sym = edge
+        issues.append(
+            Violation(
+                Path(rel),
+                line_map.get(edge, 1),
+                "unexpected business-core import of in-place vendor application module",
+                f"{form}: {target} ({sym})",
+            )
+        )
+    if check_stale_whitelists:
+        for edge in sorted(WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST - actual_app):
+            rel, target, form, sym = edge
+            issues.append(
+                Violation(
+                    Path(rel),
+                    1,
+                    "stale WU2_BUSINESS_CORE_TO_VENDOR_APP_WHITELIST entry (remove it)",
+                    f"{form}: {target} ({sym})",
+                )
+            )
+
+    return issues
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Guardrails checks for docs and runtime config tracking")
     parser.add_argument("--check-doc-wording", action="store_true", help="check docs wording for runtime entry")
@@ -1367,6 +2681,17 @@ def main() -> None:
         ),
     )
     parser.add_argument(
+        "--check-provider-boundaries",
+        action="store_true",
+        help="check pure-leaf src/ports, domain isolation, and provider layer AST boundaries",
+    )
+    parser.add_argument(
+        "--provider-boundaries-root",
+        metavar="DIR",
+        default=None,
+        help="optional repository root override for --check-provider-boundaries",
+    )
+    parser.add_argument(
         "--staged",
         action="store_true",
         help="check the staged index content of changed files instead of the working tree",
@@ -1382,14 +2707,26 @@ def main() -> None:
         raise SystemExit(
             "[guardrails] --public-surface-base is only meaningful together with --check-public-surface"
         )
+    if args.provider_boundaries_root and not args.check_provider_boundaries:
+        raise SystemExit(
+            "[guardrails] --provider-boundaries-root is only meaningful together with --check-provider-boundaries"
+        )
 
     run_doc = args.check_doc_wording
     run_tracking = args.check_runtime_config_tracking
     run_sensitive = args.check_sensitive_artifacts
-    if not run_doc and not run_tracking and not run_sensitive and not args.check_public_surface:
+    run_provider_boundaries = args.check_provider_boundaries
+    if (
+        not run_doc
+        and not run_tracking
+        and not run_sensitive
+        and not args.check_public_surface
+        and not run_provider_boundaries
+    ):
         run_doc = True
         run_tracking = True
         run_sensitive = True
+        run_provider_boundaries = True
 
     if args.staged:
         tracked_paths = staged_file_paths()
@@ -1426,6 +2763,13 @@ def main() -> None:
         issues.extend(check_git_identity_privacy())
     if args.check_public_surface:
         issues.extend(check_public_surface(args.public_surface_base, staged=args.staged))
+    if run_provider_boundaries:
+        boundaries_root = (
+            Path(args.provider_boundaries_root).resolve()
+            if args.provider_boundaries_root
+            else ROOT
+        )
+        issues.extend(check_provider_layer_boundaries(boundaries_root))
 
     if issues:
         print(f"[guardrails] FAILED ({len(issues)} issue(s))")

@@ -46,7 +46,7 @@ from src.infrastructure.fetch_control import (
 )
 from src.infrastructure.opend_retcodes import OpenDRetCode, classify_opend_error
 from src.infrastructure.net_port import port_open
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.tabular_records import dataframe_records
 
 
 LOG = logging.getLogger(__name__)
@@ -1011,7 +1011,7 @@ class _FutuAPIClient:
     @staticmethod
     def _rows(value: Any, *, strict: bool = False) -> list[dict[str, Any]]:
         if strict:
-            records = futu_dataframe_records(value) if callable(getattr(value, "to_dict", None)) else value
+            records = dataframe_records(value) if callable(getattr(value, "to_dict", None)) else value
             if (not isinstance(records, (list, tuple))
                     or any(not isinstance(item, dict) for item in records)):
                 raise ValueError("Futu complete query rows are incomplete or malformed")
@@ -1021,7 +1021,7 @@ class _FutuAPIClient:
         to_dict = getattr(value, "to_dict", None)
         if callable(to_dict):
             try:
-                rows = futu_dataframe_records(value)
+                rows = dataframe_records(value)
             except TypeError:
                 rows = to_dict()
             if isinstance(rows, list):

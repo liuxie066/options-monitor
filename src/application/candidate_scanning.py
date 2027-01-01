@@ -28,7 +28,7 @@ from domain.domain.strategy_core import (
     validate_strategy_identity,
 )
 from domain.domain.symbol_identity import symbol_market
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.tabular_records import dataframe_records
 from src.application.candidate_models import CandidateBaseValues, CandidateContractInput
 from src.application.earnings_calendar import annotate_candidates_with_earnings_evidence
 from src.application.required_data_coverage import required_data_candidate_coverage
@@ -303,7 +303,7 @@ def run_candidate_scan(
             mode=config.mode,
             frames=config.required_data_frames,
         )
-        for raw_row in futu_dataframe_records(data):
+        for raw_row in dataframe_records(data):
             contract = CandidateContractInput.from_row(raw_row, mode=config.mode)
             metrics = deps.compute_metrics_fn(contract)
             base_values = _base_values(contract, metrics or {})

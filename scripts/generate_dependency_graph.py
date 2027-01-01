@@ -119,6 +119,8 @@ def layer_name(module: str) -> str:
         return "interfaces"
     if module.startswith("src.application"):
         return "application"
+    if module.startswith("src.ports"):
+        return "ports"
     if module.startswith("src.infrastructure"):
         return "infrastructure"
     if module.startswith("domain.domain"):
@@ -203,6 +205,10 @@ def boundary_violations(edges: list[DependencyEdge]) -> list[BoundaryViolation]:
             violations.append(BoundaryViolation(importer, dependency, "domain.domain imports src/scripts"))
         if importer.startswith("src.application") and dependency.startswith("scripts."):
             violations.append(BoundaryViolation(importer, dependency, "src.application imports scripts"))
+        if (importer == "src.ports" or importer.startswith("src.ports.")) and not (
+            dependency == "src.ports" or dependency.startswith("src.ports.")
+        ):
+            violations.append(BoundaryViolation(importer, dependency, "src.ports must remain a pure leaf with zero internal dependencies"))
     return violations
 
 
@@ -267,12 +273,13 @@ def mermaid_id(name: str) -> str:
 
 
 def render_layer_mermaid(layer_edges: Counter[tuple[str, str]]) -> str:
-    layer_order = ["tests", "scripts", "interfaces", "application", "infrastructure", "domain_services", "domain", "storage"]
+    layer_order = ["tests", "scripts", "interfaces", "application", "ports", "infrastructure", "domain_services", "domain", "storage"]
     labels = {
         "tests": "tests",
         "scripts": "scripts",
         "interfaces": "src.interfaces",
         "application": "src.application",
+        "ports": "src.ports",
         "infrastructure": "src.infrastructure",
         "domain_services": "domain.services",
         "domain": "domain.domain",
@@ -306,7 +313,10 @@ def render_sccs(items: list[list[str]], *, noun: str) -> str:
 
 def render_boundary_violations(violations: list[BoundaryViolation]) -> str:
     if not violations:
-        return "No forbidden imports found for `domain.domain -> src/scripts` or `src.application -> scripts`."
+        return (
+            "No forbidden imports found for `domain.domain -> src/scripts`, "
+            "`src.application -> scripts`, or `src.ports -> internal`."
+        )
     return "\n".join(
         f"- `{item.importer}` -> `{item.dependency}`: {item.reason}"
         for item in violations
@@ -387,7 +397,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 {render_boundary_violations(graph.boundary_violations)}
 
-This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, and `src/application/` must not import `scripts/`.
+This matches the current architecture rule that `domain/domain/` must not import `src/` or `scripts/`, `src/application/` must not import `scripts/`, and `src/ports/` must remain a pure leaf with zero internal dependencies.
 
 ## Cycles
 

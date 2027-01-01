@@ -89,7 +89,7 @@ def test_cash_tool_preserves_cash_but_missing_occupancy_is_not_zero(tmp_path, mo
     from src.application import cash_headroom_query as query
     from src.application.agent_tools.materialization_impl import query_cash_headroom_tool
     monkeypatch.setenv("OM_RUNTIME_ROOT", str(tmp_path / "missing"))
-    monkeypatch.setattr(query, "fetch_futu_portfolio_context", lambda **kw: cash_portfolio({"cash_by_currency": {"CNY": 10000}}))
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **kw: cash_portfolio({"cash_by_currency": {"CNY": 10000}}))
     monkeypatch.setattr(query, "resolve_data_config_path", lambda **kw: tmp_path / "data.json")
     result, warnings, meta = query_cash_headroom_tool(
         {"account": "lx", "no_exchange_rates": True},

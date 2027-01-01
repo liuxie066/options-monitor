@@ -16,7 +16,7 @@ from src.application.assignment_cash_reserve import (
     transaction as assignment_reserve_transaction,
     verify_current_assignment_reserves_local,
 )
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
 from src.application.ledger.api import (
     ReserveVerificationDriftError,
     log_cash_position_snapshot_mismatch,

@@ -20,7 +20,7 @@ from domain.domain.engine import (
     classify_pending_earnings_events,
 )
 from domain.domain.symbol_identity import resolve_symbol_identity
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.tabular_records import dataframe_records
 from src.infrastructure.futu_gateway import (
     FutuGatewayCapabilityUnavailableError,
     build_ready_futu_quote_gateway,
@@ -990,7 +990,7 @@ def annotate_candidates_with_earnings_evidence(
 
     if candidates is None or not isinstance(candidates, pd.DataFrame) or candidates.empty:
         return candidates
-    rows = futu_dataframe_records(candidates)
+    rows = dataframe_records(candidates)
     snapshots: dict[str, tuple[Mapping[str, Any] | None, dict[str, Any] | None]] = {}
     evidence_by_candidate: dict[tuple[str, str, str], dict[str, Any]] = {}
     for payload in rows:

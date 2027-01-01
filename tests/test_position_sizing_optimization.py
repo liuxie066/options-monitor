@@ -451,7 +451,7 @@ def _patch_real_adapter(
     calendars_by_market: Mapping[str, dict[str, Any]] | None = None,
 ) -> None:
     """Patch only gateway I/O so real _read_futu_quotes + get_stock_valuation_quote + revalidation run."""
-    monkeypatch.setattr(app, "build_ready_futu_quote_gateway", lambda **kwargs: _DummyGateway(calendars_by_market))
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kwargs: _DummyGateway(calendars_by_market))
 
     def _fake_obs(_gw, codes, *, market, **kwargs):
         out = {}
@@ -460,7 +460,7 @@ def _patch_real_adapter(
                 out[code] = obs_by_provider_code[code]
         return out
 
-    monkeypatch.setattr(app, "get_underlier_observations_opend", _fake_obs)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", _fake_obs)
 
 
 def _hk_lunch_calendar(day: str = "2026-07-17") -> dict[str, Any]:
@@ -3401,12 +3401,11 @@ def test_finding02_real_opend_fetch_diagnostics_bind_endpoint_and_symbol(
     # Skip real sleep & rate limit wait while executing real retry + diagnostic tagging logic
     orig_get_obs = omf.get_underlier_observations_opend
     monkeypatch.setattr(
-        app,
-        "get_underlier_observations_opend",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
         lambda gw, codes, **kw: orig_get_obs(gw, codes, rate_limited_call=lambda *, call, **_: call(), **kw),
     )
     monkeypatch.setattr("src.infrastructure.futu_gateway.time.sleep", lambda _s: None)
-    monkeypatch.setattr(app, "build_ready_futu_quote_gateway", lambda **kw: _FakeTransportGateway())
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: _FakeTransportGateway())
     monkeypatch.setattr(app, "repo_base", lambda: tmp_path)
 
     cfg = _runtime_config(symbols=["0700.HK"])

@@ -22,7 +22,8 @@ from src.application.ledger.api import (
     futu_order_namespace_issue,
     zero_option_fee_lifecycle_reason,
 )
-from src.infrastructure.futu_gateway import FutuGatewayRateLimitError
+from src.ports.broker_trade import BrokerTradeHistoryPort
+from src.ports.errors import PortErrorCode, PortRateLimitError
 from src.application.trades.order_fee_timing import fee_timing_phase
 from src.application.ledger.api import option_contract_identity as _contract
 
@@ -237,13 +238,22 @@ def sync_order_fees(
                     provider_call_count += 1
                 try:
                     with fee_timing_phase(timing, "terminal_query"):
-                        terminal_rows, terminal_diagnostics = provider.fetch_terminal_orders(
-                            futu_account_id=futu_account_id,
-                            order_ids=order_ids,
-                            start=query_start,
-                            end=query_end,
-                            **({"exact": True} if target is not None else {}),
-                        )
+                        if isinstance(provider, BrokerTradeHistoryPort):
+                            terminal_rows, terminal_diagnostics = provider.fetch_terminal_orders(
+                                physical_account_id=futu_account_id,
+                                order_ids=order_ids,
+                                start=query_start,
+                                end=query_end,
+                                **({"exact": True} if target is not None else {}),
+                            )
+                        else:
+                            terminal_rows, terminal_diagnostics = provider.fetch_terminal_orders(
+                                futu_account_id=futu_account_id,
+                                order_ids=order_ids,
+                                start=query_start,
+                                end=query_end,
+                                **({"exact": True} if target is not None else {}),
+                            )
                 except Exception as exc:
                     provider_issues.extend(
                         _issue(
@@ -274,10 +284,16 @@ def sync_order_fees(
                     provider_call_count += 1
                 try:
                     with fee_timing_phase(timing, "fee_query"):
-                        fee_rows, fee_diagnostics = provider.fetch_order_fees(
-                            futu_account_id=futu_account_id,
-                            order_ids=admitted_ids,
-                        )
+                        if isinstance(provider, BrokerTradeHistoryPort):
+                            fee_rows, fee_diagnostics = provider.fetch_order_fees(
+                                physical_account_id=futu_account_id,
+                                order_ids=admitted_ids,
+                            )
+                        else:
+                            fee_rows, fee_diagnostics = provider.fetch_order_fees(
+                                futu_account_id=futu_account_id,
+                                order_ids=admitted_ids,
+                            )
                 except Exception as exc:
                     provider_issues.extend(
                         _issue(
@@ -771,7 +787,13 @@ def _issue(item: Mapping[str, Any], reason: str, *, error: Exception | None = No
 
 
 def _provider_failure_reason(default: str, error: Exception) -> str:
-    return "provider_rate_limited" if isinstance(error, FutuGatewayRateLimitError) else default
+    if (
+        isinstance(error, PortRateLimitError)
+        or getattr(error, "code", None) == PortErrorCode.RATE_LIMITED
+        or type(error).__name__ == "FutuGatewayRateLimitError"
+    ):
+        return "provider_rate_limited"
+    return default
 
 
 def _dedupe_issues(items: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:

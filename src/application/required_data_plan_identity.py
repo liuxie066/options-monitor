@@ -72,14 +72,35 @@ def required_data_request_sha256(request: Mapping[str, Any]) -> str:
 def build_required_data_fetch_binding(
     *,
     source: str,
-    host: str,
-    port: int,
+    host: str | None = None,
+    port: int | None = None,
+    route_key: str | None = None,
 ) -> dict[str, Any]:
-    """Build the canonical physical binding shared by plan and contract."""
+    """Build the canonical physical or neutral route binding shared by plan and contract."""
 
     source_norm = _normalize_source(source)
     if not source_norm:
         raise ValueError("required-data expected fetch source is missing")
+    route_key_norm = str(route_key or "").strip()
+    if route_key_norm:
+        binding: dict[str, Any] = {
+            "source": source_norm,
+            "route_key": route_key_norm,
+        }
+        host_norm = str(host or "").strip()
+        if host_norm and port is not None:
+            port_value = _validated_port(
+                port,
+                error="required-data expected fetch port is invalid",
+            )
+            binding["host"] = host_norm
+            binding["port"] = port_value
+        elif host_norm or port is not None:
+            raise ValueError("required-data expected fetch host/port pair is incomplete")
+        return {
+            **binding,
+            "binding_id": _canonical_sha256(binding),
+        }
     port_value = _validated_port(
         port,
         error="required-data expected fetch port is invalid",
@@ -100,8 +121,9 @@ def build_required_data_expected_fetch_contract(
     symbol: str,
     fetch_plan: Mapping[str, Any],
     source: str,
-    host: str,
-    port: int,
+    host: str | None = None,
+    port: int | None = None,
+    route_key: str | None = None,
 ) -> dict[str, Any]:
     """Build the plan-owned fetch identity used by publication and seal."""
 
@@ -112,6 +134,7 @@ def build_required_data_expected_fetch_contract(
         source=source,
         host=host,
         port=port,
+        route_key=route_key,
     )
     plan_payload = dict(fetch_plan or {})
     require_rv = plan_payload.get("require_realized_volatility")
@@ -167,8 +190,9 @@ def validate_required_data_expected_fetch_contract(
         raise ValueError("required-data coverage policy is invalid")
     binding_payload = build_required_data_fetch_binding(
         source=str(binding.get("source") or ""),
-        host=str(binding.get("host") or ""),
+        host=(str(binding.get("host")) if binding.get("host") is not None else None),
         port=binding.get("port"),  # type: ignore[arg-type]
+        route_key=(str(binding.get("route_key")) if binding.get("route_key") is not None else None),
     )
     if str(binding.get("binding_id") or "") != str(binding_payload["binding_id"]):
         raise ValueError("required-data expected fetch binding hash mismatch")
@@ -253,13 +277,22 @@ def validate_required_data_expected_fetch_contract(
         request_symbol = str(request.get("symbol") or "").strip().upper()
         if request_symbol != symbol:
             raise ValueError("required-data expected request symbol mismatch")
-        if str(request.get("host") or "").strip() != binding_payload["host"]:
+        if "route_key" in binding_payload:
+            if str(request.get("route_key") or "").strip() != binding_payload["route_key"]:
+                raise ValueError("required-data expected request route_key mismatch")
+        if "host" in binding_payload:
+            if str(request.get("host") or "").strip() != binding_payload["host"]:
+                raise ValueError("required-data expected request host mismatch")
+        elif request.get("host") not in (None, ""):
             raise ValueError("required-data expected request host mismatch")
-        request_port = _validated_port(
-            request.get("port"),
-            error="required-data expected request port is invalid",
-        )
-        if request_port != binding_payload["port"]:
+        if "port" in binding_payload:
+            request_port = _validated_port(
+                request.get("port"),
+                error="required-data expected request port is invalid",
+            )
+            if request_port != binding_payload["port"]:
+                raise ValueError("required-data expected request port mismatch")
+        elif request.get("port") not in (None, "", 0):
             raise ValueError("required-data expected request port mismatch")
         request_has_target, request_side_plans = _validate_fetch_request_shape(
             request=request,
@@ -646,8 +679,10 @@ def validate_required_data_failed_planning_scopes(
     if str(fetch_plan.get("symbol") or "").strip().upper() != symbol:
         raise ValueError("failed required-data plan symbol mismatch")
     canonical_binding = build_required_data_fetch_binding(
-        source=str(binding.get("source") or ""), host=str(binding.get("host") or ""),
+        source=str(binding.get("source") or ""),
+        host=(str(binding.get("host")) if binding.get("host") is not None else None),
         port=binding.get("port"),
+        route_key=(str(binding.get("route_key")) if binding.get("route_key") is not None else None),
     )
     if dict(binding) != canonical_binding:
         raise ValueError("failed required-data plan binding mismatch")
@@ -663,12 +698,22 @@ def validate_required_data_failed_planning_scopes(
     return _validate_discovery_identity(discovery=discovery, symbol=symbol, binding=canonical_binding, failed=True)
 
 
-def _discovery_identity_binding(identity: Mapping[str, Any]) -> dict[str, Any]:
-    return {
-        "source": _normalize_source(identity.get("source")),
-        "host": str(identity.get("host") or "").strip(),
-        "port": _validated_port(identity.get("port"), error="required-data expiration discovery identity is invalid"),
-    }
+def _discovery_identity_binding(
+    identity: Mapping[str, Any],
+    *,
+    expected_keys: tuple[str, ...] = ("source", "host", "port"),
+) -> dict[str, Any]:
+    out: dict[str, Any] = {"source": _normalize_source(identity.get("source"))}
+    if "route_key" in expected_keys:
+        out["route_key"] = str(identity.get("route_key") or "").strip()
+    if "host" in expected_keys:
+        out["host"] = str(identity.get("host") or "").strip()
+    if "port" in expected_keys:
+        out["port"] = _validated_port(
+            identity.get("port"),
+            error="required-data expiration discovery identity is invalid",
+        )
+    return out
 
 
 def _validate_discovery_timestamps(discovery: Mapping[str, Any], *, failed: bool) -> None:
@@ -688,8 +733,11 @@ def _validate_discovery_identity(
     identity = discovery.get("request_identity")
     if not isinstance(identity, Mapping):
         raise ValueError("required-data expiration discovery identity is missing")
-    identity_binding = _discovery_identity_binding(identity)
-    expected_binding = {key: binding.get(key) for key in ("source", "host", "port")}
+    expected_keys = tuple(
+        key for key in ("source", "route_key", "host", "port") if key in binding
+    )
+    identity_binding = _discovery_identity_binding(identity, expected_keys=expected_keys)
+    expected_binding = {key: binding.get(key) for key in expected_keys}
     trading_date = _validated_iso_date(identity.get("trading_date"), field="required-data expiration discovery trading date")
     symbol_identity = resolve_symbol_identity(symbol)
     if (symbol_identity is None or symbol_identity.canonical != symbol

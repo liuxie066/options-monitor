@@ -61,6 +61,7 @@ def collect_current_performance_evidence(
     option_snapshot_rows_fetcher: OptionSnapshotRowsFetcher | None = None,
     stock_price_fetcher: StockPriceFetcher | None = None,
     fx_payload_fetcher: FXPayloadFetcher | None = None,
+    capture_clock_ms: Callable[[], int] | None = None,
 ) -> CurrentEvidenceCollection:
     if period_status != "partial_current":
         return CurrentEvidenceCollection(status="skipped_historical")
@@ -130,7 +131,14 @@ def collect_current_performance_evidence(
             )
 
     for instrument in stock_instruments:
-        fetch_stock = stock_price_fetcher or (lambda item: _default_stock_price(item, cfg=cfg or {}, base_dir=base_dir))
+        fetch_stock = stock_price_fetcher or (
+            lambda item: _default_stock_price(
+                item,
+                cfg=cfg or {},
+                base_dir=base_dir,
+                capture_clock_ms=capture_clock_ms,
+            )
+        )
         try:
             payload = fetch_stock(instrument)
         except Exception as exc:
@@ -151,7 +159,22 @@ def collect_current_performance_evidence(
         effective_at_ms, timestamp_fallback = _snapshot_timestamp_ms(raw, fallback_ms=instant)
         _, observed_at_ms, _ = _snapshot_capture_times_ms(raw, fallback_ms=instant)
         price_field = str(raw.get("price_field") or "").strip()
-        mark_kind, mark_source = _stock_mark_identity(price_field)
+        mark_kind, mark_source, source_diag = _resolve_stock_mark_identity(
+            price_field,
+            cfg=cfg,
+            raw=raw,
+        )
+        if source_diag is not None or mark_kind is None or mark_source is None:
+            diagnostics.append(
+                _diag(
+                    source_diag or "stock_mark_source_missing",
+                    instrument_key=instrument.instrument_key,
+                    price_field=price_field,
+                    payload_source=raw.get("source"),
+                    payload_quote_source=raw.get("quote_source"),
+                )
+            )
+            continue
         quality = {"persistence": "live_unpersisted"}
         if price_field:
             quality["price_field"] = price_field
@@ -213,6 +236,36 @@ def capture_current_performance_evidence(**kwargs: Any) -> EvidenceEnvelope:
     return result.envelope
 
 
+def _resolve_performance_quote_route(
+    quote_port: Any,
+    cfg: Mapping[str, Any],
+) -> Any:
+    """Resolve quote route fail-closed; only legacy empty OpenD configs may use localhost default."""
+    from src.ports.errors import PortRouteUnavailableError
+    from src.ports.market_quote import MarketQuoteRoute
+
+    route = quote_port.resolve_route(cfg)
+    if route.ok:
+        return route
+    provider_name = str(getattr(quote_port, "provider_name", "") or "").strip()
+    if provider_name == "opend" and str(getattr(route, "status", "") or "").strip() == "missing":
+        return MarketQuoteRoute(
+            provider=provider_name,
+            source=quote_port.source_name(),
+            status="ok",
+            opaque_binding={
+                "host": str(cfg.get("opend_host") or cfg.get("host") or "127.0.0.1"),
+                "port": int(cfg.get("opend_port") or cfg.get("port") or 11111),
+            },
+        )
+    errors = "; ".join(str(e) for e in getattr(route, "errors", ()) or ())
+    detail = f": {errors}" if errors else ""
+    raise PortRouteUnavailableError(
+        f"market quote route {getattr(route, 'status', 'unavailable')}{detail}",
+        provider=provider_name or None,
+    )
+
+
 def _default_option_snapshot_rows(
     positions: Sequence[OptionValuationPosition],
     *,
@@ -220,14 +273,16 @@ def _default_option_snapshot_rows(
     base_dir: str | Path | None,
 ) -> list[dict[str, Any]]:
     from src.application.opend_fetch_config import resolve_opend_batch_config, resolve_opend_fetch_limits
-    from src.application.opend_market_snapshot_fetching import fetch_option_snapshots
     from src.application.opend_utils import get_trading_date, normalize_underlier
-    from src.application.option_chain_fetching import OptionChainFetchRequest, fetch_option_chains
-    from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+    from src.application.provider_admission import (
+        require_market_quote_port,
+        require_option_chain_port,
+    )
+    from src.ports.option_chain import OptionChainQuery
 
     root = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parents[3]
-    host = str(cfg.get("opend_host") or cfg.get("host") or "127.0.0.1")
-    port = int(cfg.get("opend_port") or cfg.get("port") or 11111)
+    quote_port = require_market_quote_port(cfg)
+    route = _resolve_performance_quote_route(quote_port, cfg)
     limits = resolve_opend_fetch_limits(dict(cfg))
     batch = resolve_opend_batch_config(dict(cfg))
     code_by_key = {
@@ -237,29 +292,31 @@ def _default_option_snapshot_rows(
     for position in positions:
         if not position.market_code:
             unresolved_by_symbol.setdefault(position.instrument.symbol, []).append(position)
-    gateway = build_ready_futu_quote_gateway(host=host, port=port, is_option_chain_cache_enabled=False)
+    chain_port = require_option_chain_port(cfg) if unresolved_by_symbol else None
+    session = quote_port.open_session(route, chain_cache=False)
     try:
         for symbol, symbol_positions in sorted(unresolved_by_symbol.items()):
+            assert chain_port is not None
             underlier = normalize_underlier(symbol, base_dir=root)
-            chain = fetch_option_chains(
-                gateway=gateway,
-                request=OptionChainFetchRequest(
+            chain = chain_port.fetch_option_chains(
+                OptionChainQuery(
                     symbol=symbol,
                     underlier_code=underlier.code,
-                    expirations=sorted({item.instrument.expiration_ymd for item in symbol_positions}),
-                    host=host,
-                    port=port,
+                    expirations=tuple(sorted({item.instrument.expiration_ymd for item in symbol_positions})),
                     option_types=",".join(sorted({item.instrument.option_type for item in symbol_positions})),
                     base_dir=root,
                     asof_date=get_trading_date(underlier.market).isoformat(),
                     freshness_policy="cache_first",
                     chain_cache=True,
-                    max_wait_sec=0.0,
-                    window_sec=limits.option_chain.window_sec,
-                    max_calls=limits.option_chain.max_calls,
-                    no_retry=True,
+                    route=route,
+                    extra_options={
+                        "max_wait_sec": 0.0,
+                        "window_sec": limits.option_chain.window_sec,
+                        "max_calls": limits.option_chain.max_calls,
+                        "no_retry": True,
+                    },
                 ),
-                retry_call=retry_futu_gateway_call,
+                session=session,
             )
             chain_rows = [dict(item) for item in chain.rows if isinstance(item, Mapping)]
             for position in symbol_positions:
@@ -272,9 +329,9 @@ def _default_option_snapshot_rows(
         exact_codes = sorted(set(code_by_key.values()))
         if not exact_codes:
             return []
-        snapshots = fetch_option_snapshots(
-            option_codes=exact_codes,
-            gateway=gateway,
+        snapshots = quote_port.fetch_option_snapshots(
+            session,
+            exact_codes,
             snapshot_limit=replace(limits.market_snapshot, max_wait_sec=0.0),
             base_dir=root,
             snapshot_batch_size=batch.market_snapshot,
@@ -300,7 +357,7 @@ def _default_option_snapshot_rows(
             )
         return out
     finally:
-        gateway.close()
+        session.close()
 
 
 def _default_stock_price(
@@ -308,15 +365,63 @@ def _default_stock_price(
     *,
     cfg: Mapping[str, Any],
     base_dir: str | Path | None,
+    capture_clock_ms: Callable[[], int] | None = None,
 ) -> Mapping[str, Any] | float | None:
-    from src.application.opend_market_snapshot_fetching import get_underlier_spot_quote
+    from domain.domain.ledger.position_fields import norm_symbol
+    from src.application.opend_fetch_config import OpenDFetchLimits
+    from src.application.opend_utils import normalize_underlier
+    from src.application.opening_quote_evidence import stock_valuation_quote_unavailable_reason
+    from src.application.provider_admission import require_market_quote_port
 
-    return get_underlier_spot_quote(
-        instrument.symbol,
-        host=str(cfg.get("opend_host") or cfg.get("host") or "127.0.0.1"),
-        port=int(cfg.get("opend_port") or cfg.get("port") or 11111),
-        base_dir=Path(base_dir) if base_dir is not None else None,
-    )
+    quote_port = require_market_quote_port(cfg)
+    effective_base_dir = Path(base_dir) if base_dir is not None else Path(__file__).resolve().parents[3]
+    route = _resolve_performance_quote_route(quote_port, cfg)
+    session = quote_port.open_session(route, chain_cache=False)
+    try:
+        underlier = normalize_underlier(instrument.symbol, base_dir=effective_base_dir)
+        snapshot_limit = OpenDFetchLimits.from_flat_kwargs().market_snapshot
+        observations = quote_port.get_underlier_observations(
+            session,
+            [underlier.code],
+            market=underlier.market,
+            base_dir=effective_base_dir,
+            snapshot_limit=snapshot_limit,
+            snapshot_batch_size=1,
+        )
+        observed = observations.get(underlier.code)
+        if observed is None:
+            return None
+        val_kwargs: dict[str, Any] = {
+            "symbol": norm_symbol(instrument.symbol),
+            "underlier": underlier,
+            "observation": observed,
+            "base_dir": effective_base_dir,
+            "calendar_cache": {},
+            "history_limit": OpenDFetchLimits.from_flat_kwargs().history_kline,
+        }
+        if capture_clock_ms is not None:
+            val_kwargs["now_ms"] = capture_clock_ms
+        quote = quote_port.get_stock_valuation_quote(
+            session,
+            **val_kwargs,
+        )
+        observed_at_ms = quote.get("quote_observed_at_ms")
+        check_ms = (
+            int(observed_at_ms)
+            if isinstance(observed_at_ms, (int, float)) and not isinstance(observed_at_ms, bool) and observed_at_ms > 0
+            else (int(capture_clock_ms()) if capture_clock_ms is not None else int(datetime.now(timezone.utc).timestamp() * 1000))
+        )
+        if stock_valuation_quote_unavailable_reason(quote, check_ms, expected_currency=underlier.currency):
+            return None
+        received_at = datetime.fromtimestamp(check_ms / 1000, timezone.utc).isoformat()
+        # Preserve raw quote provenance verbatim: never backfill missing source with configured provider.
+        raw_out = dict(quote)
+        raw_out["price"] = quote["spot"]
+        raw_out["effective_at_ms"] = quote["quote_time_ms"]
+        raw_out["_snapshot_received_at_utc"] = received_at
+        return raw_out
+    finally:
+        session.close()
 
 
 def _default_fx_payload(*, cfg: Mapping[str, Any], base_dir: str | Path | None) -> Mapping[str, Any] | None:
@@ -424,15 +529,66 @@ def _positive_decimal(value: Any):
     return out if out > 0 else None
 
 
-_STOCK_MARK_IDENTITIES = {
-    "prev_close_price": ("close_estimate", "prev_close_fallback"),
-    "close": ("close", "opend_unadjusted_daily_close"),
-}
+def _is_opend_or_futu_label(value: str) -> bool:
+    norm = value.strip().lower()
+    return norm in {"opend", "futu"} or norm.startswith(("opend_", "futu_"))
 
 
-def _stock_mark_identity(price_field: str) -> tuple[str, str]:
-    """Classify a stock mark by the OpenD field that supplied its price."""
-    return _STOCK_MARK_IDENTITIES.get(price_field, ("spot", "realtime_snapshot"))
+def _configured_market_provider(cfg: Mapping[str, Any] | None) -> str:
+    if not isinstance(cfg, Mapping):
+        return "opend"
+    section = cfg.get("market_data")
+    if isinstance(section, Mapping):
+        raw = str(section.get("provider") or "").strip()
+        if raw:
+            return raw
+    return "opend"
+
+
+def _resolve_stock_mark_identity(
+    price_field: str,
+    *,
+    cfg: Mapping[str, Any] | None,
+    raw: Mapping[str, Any],
+) -> tuple[str | None, str | None, str | None]:
+    """Classify a stock mark with fail-closed non-OpenD close provenance."""
+    if price_field == "prev_close_price":
+        return "close_estimate", "prev_close_fallback", None
+    if price_field != "close":
+        return "spot", "realtime_snapshot", None
+
+    configured_provider = _configured_market_provider(cfg)
+    payload_source = str(raw.get("source") or "").strip() or None
+    payload_quote_source = str(raw.get("quote_source") or "").strip() or None
+
+    # Step 2: conflict and anti-spoofing gate prior to any legacy alias.
+    if configured_provider != "opend":
+        if payload_source is not None and payload_source != configured_provider:
+            return None, None, "stock_mark_source_conflict"
+        if payload_quote_source is not None and _is_opend_or_futu_label(payload_quote_source):
+            return None, None, "stock_mark_source_conflict"
+        if payload_source is None and payload_quote_source is None:
+            return None, None, "stock_mark_source_missing"
+        if payload_quote_source is not None:
+            return "close", payload_quote_source, None
+        if _is_opend_or_futu_label(configured_provider):
+            return None, None, "stock_mark_source_conflict"
+        return "close", f"{configured_provider}_unadjusted_daily_close", None
+
+    # configured_provider == "opend":
+    if payload_source not in (None, "opend"):
+        if payload_quote_source is not None and _is_opend_or_futu_label(payload_quote_source):
+            return None, None, "stock_mark_source_conflict"
+        if _is_opend_or_futu_label(payload_source):
+            return None, None, "stock_mark_source_conflict"
+        if payload_quote_source is not None:
+            return "close", payload_quote_source, None
+        return "close", f"{payload_source}_unadjusted_daily_close", None
+
+    # Step 3: default OpenD historical alias only when quote_source does not declare another provider.
+    if payload_quote_source not in (None, "opend", "opend_unadjusted_daily_close"):
+        return None, None, "stock_mark_source_conflict"
+    return "close", "opend_unadjusted_daily_close", None
 
 
 def _snapshot_timestamp_ms(payload: Mapping[str, Any], *, fallback_ms: int) -> tuple[int, bool]:

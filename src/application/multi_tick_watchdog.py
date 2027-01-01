@@ -9,7 +9,7 @@ from typing import Any, Callable
 
 from src.application.account_config import build_account_portfolio_source_plan, resolve_futu_account_ids
 from src.application.futu_portfolio_context import infer_futu_portfolio_settings
-from src.application.market_data_provider import require_market_data_provider
+from src.application.provider_admission import require_market_quote_port
 from src.application.multi_tick.opend_guard import (
     mark_opend_phone_verify_pending as _default_mark_opend_phone_verify_pending,
     opend_probe_scope_id,
@@ -66,7 +66,7 @@ def required_opend_probes(
 ):
     """Quote selection and broker authority are independent capability requirements."""
     probes: set[_ProbeKey] = set()
-    if require_market_data_provider(base_cfg).name == "opend":
+    if require_market_quote_port(base_cfg).provider_name == "opend":
         for sym in resolve_watchlist_config(base_cfg):
             fetch = (sym or {}).get("fetch") or {}
             if is_futu_fetch_source(fetch.get("source")):

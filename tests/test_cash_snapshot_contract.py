@@ -101,9 +101,19 @@ def load(tmp_path, fetch, **overrides):
 def _use_injected_futu_provider(monkeypatch):
     # These tests exercise cache and consumer contracts; provider selection is
     # covered elsewhere and must not require a separately installed plugin.
+    from types import SimpleNamespace
+    import src.application.futu_portfolio_context as fpc
     import src.application.portfolio_context_service as service
-    monkeypatch.setattr(service, "resolve_broker_portfolio_provider",
-                        lambda _config, *, account, futu_provider: futu_provider)
+    monkeypatch.setattr(
+        service,
+        "require_broker_portfolio_port",
+        lambda _config, *, account, futu_provider=None, **_kw: SimpleNamespace(
+            broker_id="futu",
+            fetch_portfolio_context=lambda **params: (
+                futu_provider if futu_provider is not None else fpc.fetch_futu_portfolio_context
+            )(**params),
+        ),
+    )
 
 
 def test_futu_cache_requires_current_withdrawal_evidence_and_preserves_source(tmp_path):
@@ -367,7 +377,7 @@ def test_pipeline_explicit_missing_fx_clears_cache(tmp_path, monkeypatch):
     import src.application.pipeline_context as pipeline
     now = datetime.now(timezone.utc)
     monkeypatch.setattr(pipeline, "load_cached_json", lambda _: cash_context(now, exchange_rates={"old": True}))
-    monkeypatch.setattr(pipeline, "fetch_futu_portfolio_context", lambda **_: cash_context(now, exchange_rates={"old": True}))
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", lambda **_: cash_context(now, exchange_rates={"old": True}))
     monkeypatch.setattr(pipeline, "_persist_source_snapshot", lambda *_: None)
     result = pipeline.load_portfolio_context(
         data_config="unused", market="富途", account="lx", base=tmp_path,
@@ -519,8 +529,7 @@ def test_public_cash_entries_share_reader_policy(tmp_path, monkeypatch, entry, c
         calls.append(kw)
         assert kw["cfg"]["runtime"]["portfolio_context_ttl_sec"] == 60
         return deepcopy(context)
-    monkeypatch.setattr(query, "fetch_futu_portfolio_context", fetch)
-    monkeypatch.setattr(pipeline, "fetch_futu_portfolio_context", fetch)
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fetch)
     monkeypatch.setattr(pipeline, "_persist_source_snapshot", lambda *_: None)
     monkeypatch.setattr(query, "_load_option_position_records", lambda *a, **kw: ([], None))
     monkeypatch.setattr(query, "build_option_positions_context", lambda *a, **kw: {

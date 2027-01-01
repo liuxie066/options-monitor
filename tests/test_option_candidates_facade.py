@@ -146,7 +146,7 @@ def test_cli_facade_reaches_real_fetch_policy_and_bounded_envelope(configured, m
 
     term = TermMatchedRVObservation('term_matched_rv.v1', expiry, 'ok', None, .20, 22, 22,
                                    (day - timedelta(days=45)).isoformat(), day.isoformat(), 23, 22, 'a' * 64)
-    monkeypatch.setattr(app, 'build_ready_futu_quote_gateway', lambda **kw: Gateway())
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
     monkeypatch.setattr(fetch, 'fetch_realized_volatility_snapshot', lambda *a, **kw:
                         RealizedVolatilitySnapshot(status='ok', term_matched={expiry: term}))
     fx_at = now.replace(hour=17) if closed else now
@@ -202,7 +202,7 @@ def test_configured_dte_over_query_limit_is_unavailable_without_io(monkeypatch, 
     config = {'_generated': {'market': 'us'}, 'symbols': [{
         'symbol': 'NVDA', 'fetch': {'source': 'futu'}, 'sell_put': {'max_dte': 366}}]}
     monkeypatch.setattr(app, 'load_runtime_config', lambda **kw: (tmp_path / 'config.us.json', config))
-    monkeypatch.setattr(app, 'build_ready_futu_quote_gateway', lambda **kw: pytest.fail('unexpected quote I/O'))
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: pytest.fail('unexpected quote I/O'))
     with app.option_candidates_context(runtime_root=tmp_path):
         data, _, _ = app.option_candidates_tool({'queries': [{'symbol': 'NVDA', 'strategy': 'short_put'}]})
     assert data['results'][0]['outcome'] == 'unable'
@@ -214,7 +214,7 @@ def test_query_does_not_reenable_retired_pricing_config(monkeypatch, tmp_path):
         'symbol': 'NVDA', 'fetch': {'source': 'futu'},
         'sell_put': {'pricing': {'max_spread_ratio': .20}}}]}
     monkeypatch.setattr(app, 'load_runtime_config', lambda **kw: (tmp_path / 'config.us.json', config))
-    monkeypatch.setattr(app, 'build_ready_futu_quote_gateway', lambda **kw: pytest.fail('unexpected quote I/O'))
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: pytest.fail('unexpected quote I/O'))
     with app.option_candidates_context(runtime_root=tmp_path):
         data, _, _ = app.option_candidates_tool({'queries': [{'symbol': 'NVDA', 'strategy': 'short_put'}]})
     assert data['results'][0]['outcome'] == 'unable'

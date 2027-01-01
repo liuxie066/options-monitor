@@ -101,7 +101,7 @@ def closed_query(monkeypatch, tmp_path):
             if state["on_close"]:
                 state["on_close"]()
 
-    monkeypatch.setattr(app, "build_ready_futu_quote_gateway", lambda **kw: Gateway())
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: Gateway())
     real_fetch = fetch.fetch_symbol_request
 
     def fetch_and_record(request):
@@ -109,7 +109,7 @@ def closed_query(monkeypatch, tmp_path):
         state["bundles"].append(bundle)
         return bundle
 
-    monkeypatch.setattr(app, "fetch_symbol_request", fetch_and_record)
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fetch_and_record)
 
     def rv(*args, **kwargs):
         state["rv_dates"].append(kwargs["trading_day"])

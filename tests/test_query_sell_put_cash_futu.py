@@ -85,9 +85,10 @@ def test_query_sell_put_cash_uses_futu_portfolio_context_when_runtime_config_all
             "source_observed_at": datetime.now(timezone.utc).isoformat(),
         }, account_id=FAKE_FUTU_ACC_ID_LX)
 
-    with _patched(
+    import src.application.futu_portfolio_context as fpc
+
+    with _patched(fpc, fetch_futu_portfolio_context=fake_fetch_futu_portfolio_context), _patched(
         m,
-        fetch_futu_portfolio_context=fake_fetch_futu_portfolio_context,
         _load_option_position_records=lambda *_a, **_k: ([], None),
         build_option_positions_context=lambda *_a, **_k: {
             "decision_snapshot_status": "trusted",

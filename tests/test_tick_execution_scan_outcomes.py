@@ -144,7 +144,7 @@ def _root_case(
         return manifests
 
     from src.application import prepared_portfolio_context
-    monkeypatch.setattr(prepared_portfolio_context, "resolve_broker_portfolio_provider", lambda *_a, **_kw: SimpleNamespace())
+    monkeypatch.setattr(prepared_portfolio_context, "require_broker_portfolio_port", lambda *_a, **_kw: SimpleNamespace(broker_id="futu"))
     monkeypatch.setattr(execution, "build_account_runtime_config", build)
     monkeypatch.setattr(execution, "prepare_portfolio_contexts", prepare)
     monkeypatch.setattr(execution, "prepare_option_positions_contexts", barrier._fake_prepare_options)

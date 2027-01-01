@@ -26,12 +26,14 @@ from src.application.trades.close_reason_evidence import (
     settlement_receipt_retcode_succeeded,
 )
 from src.application.trades.settlement_attempts import (
+    CALLER_CONTROL_EXCEPTIONS,
     SettlementAttemptOutcome,
     SettlementCapabilitySnapshot,
     SettlementCollectorContract,
     SETTLEMENT_OBSERVATION_CONTEXT_KEY,
     classify_exception_outcome,
     classify_observation_outcome,
+    extract_provider_error_metadata,
     inspect_settlement_capabilities,
     provider_error_class,
 )
@@ -57,6 +59,11 @@ class SettlementObservationCollector:
     source_id: str
     contract: SettlementCollectorContract
     capability: SettlementCapabilitySnapshot
+    trade_history_port: Any | None = None
+    portfolio_port: Any | None = None
+    quote_port: Any | None = None
+    quote_session: Any | None = None
+    quote_session_opener: Callable[[], Any] | None = None
 
     def __call__(
         self,
@@ -78,6 +85,11 @@ class SettlementObservationCollector:
             read_model=read_model,
             broker_gateway=self.broker_gateway,
             quote_gateway=self.quote_gateway,
+            trade_history_port=self.trade_history_port,
+            portfolio_port=self.portfolio_port,
+            quote_port=self.quote_port,
+            quote_session=self.quote_session,
+            quote_session_opener=self.quote_session_opener,
             quote_dependency_error=self.quote_dependency_error,
             futu_account_id=case_account_id,
             trd_env=self.trd_env,
@@ -161,6 +173,8 @@ class SettlementObservationCollector:
                 error_class="case_data",
                 query_errors=({"source": "collector", "error": f"{type(exc).__name__}: {exc}"},),
             )
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
         except Exception as exc:
             if provider_start_failed:
                 raise
@@ -190,6 +204,11 @@ def collect_broker_settlement_observation(
     gateway: Any | None = None,
     broker_gateway: Any | None = None,
     quote_gateway: Any | None = None,
+    trade_history_port: Any | None = None,
+    portfolio_port: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None = None,
     futu_account_id: str,
     trd_env: str = "REAL",
@@ -200,9 +219,9 @@ def collect_broker_settlement_observation(
 
     broker_gateway = broker_gateway or gateway
     quote_gateway = quote_gateway or gateway
-    if broker_gateway is None:
+    if broker_gateway is None and (trade_history_port is None or portfolio_port is None):
         raise SettlementObservationDataError(
-            "settlement observation requires a broker gateway"
+            "settlement observation requires broker ports or a broker gateway"
         )
     environment = str(trd_env or "").strip().upper()
     if environment not in {"REAL", "SIMULATE"}:
@@ -358,8 +377,17 @@ def collect_broker_settlement_observation(
         source="history_deals",
         query_input=query_base,
         observed_at_ms=now_ms,
-        query=lambda: broker_gateway.get_history_deals(
-            **query_base,
+        query=(
+            (
+                lambda: trade_history_port.fetch_history_deals_receipt(
+                    physical_account_id=str(account_id),
+                    environment=environment,
+                    start=start_ymd,
+                    end=end_ymd,
+                )
+            )
+            if trade_history_port is not None
+            else (lambda: broker_gateway.get_history_deals(**query_base))
         ),
         before_first_provider_io=before_first_provider_io,
     )
@@ -368,8 +396,17 @@ def collect_broker_settlement_observation(
         source="history_orders",
         query_input=query_base,
         observed_at_ms=now_ms,
-        query=lambda: broker_gateway.get_history_orders(
-            **query_base,
+        query=(
+            (
+                lambda: trade_history_port.fetch_history_orders_receipt(
+                    physical_account_id=str(account_id),
+                    environment=environment,
+                    start=start_ymd,
+                    end=end_ymd,
+                )
+            )
+            if trade_history_port is not None
+            else (lambda: broker_gateway.get_history_orders(**query_base))
         ),
         before_first_provider_io=before_first_provider_io,
     )
@@ -382,10 +419,22 @@ def collect_broker_settlement_observation(
             "refresh_cache": True,
         },
         observed_at_ms=now_ms,
-        query=lambda: broker_gateway.get_positions_with_receipt(
-            trd_env=environment,
-            acc_id=account_id,
-            refresh_cache=True,
+        query=(
+            (
+                lambda: portfolio_port.fetch_fresh_positions_receipt(
+                    physical_account_id=str(account_id),
+                    environment=environment,
+                    refresh_cache=True,
+                )
+            )
+            if portfolio_port is not None
+            else (
+                lambda: broker_gateway.get_positions_with_receipt(
+                    trd_env=environment,
+                    acc_id=account_id,
+                    refresh_cache=True,
+                )
+            )
         ),
         before_first_provider_io=before_first_provider_io,
     )
@@ -426,7 +475,44 @@ def collect_broker_settlement_observation(
         "start": calendar_start,
         "end": calendar_end,
     }
-    if quote_gateway is None:
+    active_quote_session = quote_session
+    lazy_quote_open_error: str | None = None
+    lazy_quote_open_error_class: str | None = None
+    lazy_quote_open_provider_code: str | None = None
+    lazy_quote_open_retry_after: int | None = None
+    if active_quote_session is None and quote_port is not None and quote_session_opener is not None:
+        if before_first_provider_io is not None:
+            before_first_provider_io()
+        try:
+            active_quote_session = quote_session_opener()
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            active_quote_session = None
+            lazy_quote_open_error = f"{type(exc).__name__}: {exc}"
+            p_code, p_class, p_retry = extract_provider_error_metadata(exc)
+            lazy_quote_open_provider_code = p_code
+            lazy_quote_open_error_class = p_class if p_class != "unknown" else "dependency_unavailable"
+            lazy_quote_open_retry_after = _positive_integer(p_retry)
+
+    if quote_port is not None and active_quote_session is not None:
+        def _query_calendar() -> Mapping[str, Any]:
+            raw = quote_port.get_trading_days(
+                active_quote_session,
+                market=market,
+                start=calendar_start,
+                end=calendar_end,
+            )
+            return raw.to_dict() if hasattr(raw, "to_dict") else raw
+
+        calendar = _query_receipt(
+            source="trading_calendar",
+            query_input=calendar_input,
+            observed_at_ms=now_ms,
+            query=_query_calendar,
+            before_first_provider_io=before_first_provider_io,
+        )
+    elif quote_gateway is None:
         calendar = build_settlement_source_receipt(
             source="trading_calendar",
             query_input=calendar_input,
@@ -436,10 +522,13 @@ def collect_broker_settlement_observation(
             coverage_complete=False,
             pagination_complete=False,
             error=(
-                str(quote_dependency_error or "").strip()
+                lazy_quote_open_error
+                or str(quote_dependency_error or "").strip()
                 or "Futu quote dependency is unavailable"
             ),
-            error_class="dependency_unavailable",
+            error_class=(lazy_quote_open_error_class or "dependency_unavailable"),
+            provider_code=lazy_quote_open_provider_code,
+            retry_after_ms=lazy_quote_open_retry_after,
         )
     else:
         calendar = _query_receipt(
@@ -739,6 +828,11 @@ def build_settlement_observation_collector(
     gateway: Any | None = None,
     broker_gateway: Any | None = None,
     quote_gateway: Any | None = None,
+    trade_history_port: Any | None = None,
+    portfolio_port: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None = None,
     futu_account_id: str | None = None,
     futu_account_ids: Iterable[str] | None = None,
@@ -768,6 +862,11 @@ def build_settlement_observation_collector(
     capability = inspect_settlement_capabilities(
         broker_gateway=broker,
         quote_gateway=quote,
+        trade_history_port=trade_history_port,
+        portfolio_port=portfolio_port,
+        quote_port=quote_port,
+        quote_session=quote_session,
+        quote_session_opener=quote_session_opener,
         contract=contract,
         additional_requirements=(
             additional_capability_requirements
@@ -777,6 +876,11 @@ def build_settlement_observation_collector(
         repo=repo,
         broker_gateway=broker,
         quote_gateway=quote,
+        trade_history_port=trade_history_port,
+        portfolio_port=portfolio_port,
+        quote_port=quote_port,
+        quote_session=quote_session,
+        quote_session_opener=quote_session_opener,
         quote_dependency_error=quote_dependency_error,
         allowed_futu_account_ids=frozenset(allowed),
         trd_env=str(trd_env or "REAL").strip().upper(),
@@ -799,13 +903,10 @@ def _query_receipt(
         before_first_provider_io()
     try:
         result = query()
+    except CALLER_CONTROL_EXCEPTIONS:
+        raise
     except Exception as exc:
-        provider_code = str(
-            getattr(exc, "code", "") or ""
-        ).strip().upper()
-        error_class = provider_error_class(provider_code)
-        if error_class == "unknown" and isinstance(exc, TimeoutError):
-            error_class = "timeout"
+        provider_code, error_class, retry_after = extract_provider_error_metadata(exc)
         return build_settlement_source_receipt(
             source=source,
             query_input=query_input,
@@ -816,10 +917,8 @@ def _query_receipt(
             pagination_complete=False,
             error=f"{type(exc).__name__}: {exc}",
             error_class=error_class,
-            provider_code=provider_code or None,
-            retry_after_ms=_positive_integer(
-                getattr(exc, "retry_after_ms", None)
-            ),
+            provider_code=provider_code,
+            retry_after_ms=_positive_integer(retry_after),
         )
     if not isinstance(result, dict) or not isinstance(
         result.get("rows"), list

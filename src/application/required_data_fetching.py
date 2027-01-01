@@ -6,7 +6,9 @@ from datetime import date, datetime, timezone
 import json
 from pathlib import Path
 
-from src.application.market_data_provider import fetch_symbol_request
+from src.application.provider_admission import market_data_source, resolve_option_chain_port
+from src.ports.market_quote import MarketQuoteRoute
+from src.ports.option_chain import SymbolOptionChainRequest
 from src.application.opend_fetch_config import filter_opend_fetch_kwargs
 from src.application.expiration_normalization import normalize_expiration_ymd
 from src.application.required_data_planning import RequiredDataFetchSpec
@@ -51,64 +53,76 @@ class RequiredDataFetchRequest:
     no_retry: bool = False
     trading_date: str | None = None
     market_data_provider: str = "opend"
+    route: MarketQuoteRoute | None = None
     allow_closed_market_reference: bool = False
     deadline: float | None = None
     cancelled: Callable[[], bool] | None = None
 
 
 def execute_required_data_opend(*, base: Path, request: RequiredDataFetchRequest) -> dict[str, object]:
-    from src.application.opend_symbol_fetching import FetchSymbolRequest
-
     explicit_expirations = sorted({
         exp
         for exp in (normalize_expiration_ymd(x) for x in (request.explicit_expirations or []))
         if exp
     }) or None
-    return fetch_symbol_request(
-        FetchSymbolRequest(
-            symbol=request.symbol,
-            market_data_provider=request.market_data_provider,
-            limit_expirations=int(request.limit_expirations),
-            host=str(request.host),
-            port=int(request.port),
-            spot_override=request.spot_override,
-            underlier_observation=(
-                dict(request.underlier_observation)
-                if request.underlier_observation is not None
-                else None
-            ),
-            fetch_spot_if_missing=request.fetch_spot_if_missing,
-            base_dir=Path(base),
-            chain_cache=bool(request.chain_cache),
-            chain_cache_force_refresh=bool(request.chain_cache_force_refresh),
-            option_types=str(request.option_types),
-            min_strike=request.min_strike,
-            max_strike=request.max_strike,
-            side_strike_windows=request.side_strike_windows,
-            min_dte=request.min_dte,
-            max_dte=request.max_dte,
-            explicit_expirations=explicit_expirations,
-            freshness_policy=str(request.freshness_policy or "cache_first"),
-            max_wait_sec=float(request.max_wait_sec),
-            option_chain_window_sec=float(request.option_chain_window_sec),
-            option_chain_max_calls=int(request.option_chain_max_calls),
-            snapshot_max_wait_sec=float(request.snapshot_max_wait_sec),
-            snapshot_window_sec=float(request.snapshot_window_sec),
-            snapshot_max_calls=int(request.snapshot_max_calls),
-            expiration_max_wait_sec=float(request.expiration_max_wait_sec),
-            expiration_window_sec=float(request.expiration_window_sec),
-            expiration_max_calls=int(request.expiration_max_calls),
-            history_kline_max_wait_sec=float(request.history_kline_max_wait_sec),
-            history_kline_window_sec=float(request.history_kline_window_sec),
-            history_kline_max_calls=int(request.history_kline_max_calls),
-            include_realized_volatility=bool(request.include_realized_volatility),
-            no_retry=bool(request.no_retry),
-            trading_date=request.trading_date,
-            allow_closed_market_reference=bool(request.allow_closed_market_reference),
-            deadline=request.deadline,
-            cancelled=request.cancelled,
+    chain_port = resolve_option_chain_port(provider=request.market_data_provider)
+    route = (
+        request.route
+        if isinstance(request.route, MarketQuoteRoute)
+        else MarketQuoteRoute(
+            provider=chain_port.provider_name,
+            source=market_data_source(chain_port.provider_name),
+            status="ok",
+            opaque_binding={"host": str(request.host), "port": int(request.port)},
         )
     )
+    result = chain_port.fetch_symbol_chain(
+        SymbolOptionChainRequest(
+            symbol=request.symbol,
+            market_data_provider=request.market_data_provider,
+            route=route,
+            payload={
+                "limit_expirations": int(request.limit_expirations),
+                "spot_override": request.spot_override,
+                "underlier_observation": (
+                    dict(request.underlier_observation)
+                    if request.underlier_observation is not None
+                    else None
+                ),
+                "fetch_spot_if_missing": request.fetch_spot_if_missing,
+                "base_dir": Path(base),
+                "chain_cache": bool(request.chain_cache),
+                "chain_cache_force_refresh": bool(request.chain_cache_force_refresh),
+                "option_types": str(request.option_types),
+                "min_strike": request.min_strike,
+                "max_strike": request.max_strike,
+                "side_strike_windows": request.side_strike_windows,
+                "min_dte": request.min_dte,
+                "max_dte": request.max_dte,
+                "explicit_expirations": explicit_expirations,
+                "freshness_policy": str(request.freshness_policy or "cache_first"),
+                "max_wait_sec": float(request.max_wait_sec),
+                "option_chain_window_sec": float(request.option_chain_window_sec),
+                "option_chain_max_calls": int(request.option_chain_max_calls),
+                "snapshot_max_wait_sec": float(request.snapshot_max_wait_sec),
+                "snapshot_window_sec": float(request.snapshot_window_sec),
+                "snapshot_max_calls": int(request.snapshot_max_calls),
+                "expiration_max_wait_sec": float(request.expiration_max_wait_sec),
+                "expiration_window_sec": float(request.expiration_window_sec),
+                "expiration_max_calls": int(request.expiration_max_calls),
+                "history_kline_max_wait_sec": float(request.history_kline_max_wait_sec),
+                "history_kline_window_sec": float(request.history_kline_window_sec),
+                "history_kline_max_calls": int(request.history_kline_max_calls),
+                "include_realized_volatility": bool(request.include_realized_volatility),
+                "no_retry": bool(request.no_retry),
+                "trading_date": request.trading_date,
+                "allow_closed_market_reference": bool(request.allow_closed_market_reference),
+                "deadline": request.deadline,
+                "cancelled": request.cancelled,
+            },
+        )
+    )
+    return result if isinstance(result, dict) else dict(result)
 
 
 def save_outputs(*args, **kwargs):

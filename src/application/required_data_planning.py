@@ -4,9 +4,9 @@ from dataclasses import asdict, dataclass, field, replace
 from datetime import date, datetime, timezone
 import math
 from pathlib import Path
-from typing import Any, Callable, Literal, MutableMapping
+from typing import Any, Callable, Literal, Mapping, MutableMapping
 
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 
 from domain.domain.candidate_defaults import (
     DEFAULT_SELL_CALL_WINDOW,
@@ -16,15 +16,15 @@ from domain.domain.candidate_defaults import (
 )
 from domain.domain.fetch_source import normalize_fetch_source
 from src.application import opend_utils
-from src.application.market_data_provider import (
-    get_underlier_observation as get_underlier_spot, discover_option_expirations,
+from src.application.provider_admission import (
     market_data_source,
+    resolve_market_quote_port,
+    resolve_option_chain_port,
 )
 from src.application.opening_quote_evidence import OpeningUnderlierObservation
-from src.application.opend_symbol_chain_fetching import (
-    OptionExpirationDiscoveryResult,
-    list_option_expirations,
-)
+from src.ports.errors import PortRouteUnavailableError
+from src.ports.market_quote import MarketQuoteRoute
+from src.ports.option_chain import OptionExpirationDiscovery
 from src.application.strategy_policy import (
     SELL_CALL_FAMILY,
     SELL_PUT_FAMILY,
@@ -49,6 +49,66 @@ DEFAULT_SELL_CALL_SPOT_FALLBACK_MIN_PCT = 0.03
 DEFAULT_FETCH_NEAR_BOUND_EXPAND_PCT = 0.20
 
 
+def _route_isolation_key_str(route: MarketQuoteRoute) -> str:
+    return "|".join(str(part) for part in route.isolation_key())
+
+
+def _resolve_planning_quote_route(
+    quote_port: Any,
+    *,
+    market_data_provider: str,
+    symbol: str,
+    symbol_cfg: Mapping[str, Any] | None = None,
+    host: str = "127.0.0.1",
+    port: int = 11111,
+) -> MarketQuoteRoute:
+    if str(market_data_provider or "opend").strip().lower() == "opend":
+        return MarketQuoteRoute(
+            provider=quote_port.provider_name,
+            source=quote_port.source_name(),
+            status="ok",
+            opaque_binding={"host": _physical_host(host or "127.0.0.1"), "port": int(port)},
+        )
+    sealed_rk = (
+        str(symbol_cfg.get("_sealed_fetch_binding_route_key") or "").strip()
+        if isinstance(symbol_cfg, Mapping)
+        else ""
+    )
+    cfg = {
+        "market_data": {"provider": market_data_provider},
+        "symbols": [dict(symbol_cfg)] if isinstance(symbol_cfg, Mapping) else [{"symbol": symbol}],
+    }
+    route = quote_port.resolve_route(cfg, symbol=symbol)
+    if route.ok:
+        if sealed_rk and route.neutral_route_key() != sealed_rk:
+            raise PortRouteUnavailableError(
+                f"market quote route mismatch for {symbol!r}: expected={sealed_rk!r} actual={route.neutral_route_key()!r}",
+                provider=quote_port.provider_name,
+            )
+        return route
+    if sealed_rk and route.status == "missing":
+        fetch_cfg = symbol_cfg.get("fetch") if isinstance(symbol_cfg, Mapping) and isinstance(symbol_cfg.get("fetch"), Mapping) else {}
+        explicit_host = _physical_host(fetch_cfg.get("host"))
+        explicit_port = _safe_int(fetch_cfg.get("port"))
+        route_source = str(fetch_cfg.get("source") or quote_port.source_name()).strip() or quote_port.source_name()
+        return MarketQuoteRoute(
+            provider=quote_port.provider_name,
+            source=route_source,
+            status="ok",
+            route_key=sealed_rk,
+            opaque_binding=(
+                {"host": explicit_host, "port": explicit_port}
+                if explicit_host and explicit_port is not None and explicit_port > 0
+                else {}
+            ),
+        )
+    raise PortRouteUnavailableError(
+        f"market quote route unavailable for {symbol!r}: "
+        f"status={route.status} errors={list(route.errors)}",
+        provider=quote_port.provider_name,
+    )
+
+
 @dataclass(frozen=True)
 class RequiredDataPlanningIdentity:
     symbol: str
@@ -58,9 +118,25 @@ class RequiredDataPlanningIdentity:
     trading_date: str
     provider_code: str
     market: str
+    route_isolation_key: str = ""
+    route: MarketQuoteRoute | None = field(default=None, compare=False, hash=False)
+
+    @property
+    def planning_key(self) -> tuple[str, str, str, int]:
+        if self.route_isolation_key:
+            return (self.symbol, self.source, self.route_isolation_key, 0)
+        return (self.symbol, self.source, self.host, self.port)
 
     @property
     def cache_key(self) -> SpotObservationCacheKey:
+        if self.route_isolation_key:
+            return (
+                self.symbol,
+                self.source,
+                self.route_isolation_key,
+                0,
+                self.trading_date,
+            )
         return (
             self.symbol,
             self.source,
@@ -71,6 +147,8 @@ class RequiredDataPlanningIdentity:
 
     @property
     def binding_key(self) -> tuple[str, str, int]:
+        if self.route_isolation_key:
+            return (self.source, self.route_isolation_key, 0)
         return (self.source, self.host, self.port)
 
 
@@ -81,6 +159,8 @@ def freeze_required_data_planning_identity(
     source: str,
     host: str,
     port: int,
+    route_isolation_key: str = "",
+    route: MarketQuoteRoute | None = None,
 ) -> RequiredDataPlanningIdentity:
     underlier = opend_utils.normalize_underlier(symbol, base_dir=base)
     trading_date = _strict_iso_expiration(
@@ -90,14 +170,17 @@ def freeze_required_data_planning_identity(
         raise ValueError(
             f"invalid expiration-discovery trading date for {symbol}"
         )
+    rk_iso = str(route_isolation_key or "").strip()
     return RequiredDataPlanningIdentity(
         symbol=underlier.symbol.upper(),
         source=normalize_fetch_source(source),
-        host=_physical_host(host or "127.0.0.1"),
+        host=_physical_host(host) if rk_iso else _physical_host(host or "127.0.0.1"),
         port=int(port),
         trading_date=trading_date,
         provider_code=underlier.code.upper(),
         market=underlier.market.upper(),
+        route_isolation_key=rk_iso,
+        route=route,
     )
 
 
@@ -178,13 +261,12 @@ class RequiredDataFetchSpec:
     side_plans: list[OptionSideFetchPlan] = field(default_factory=list)
     planning_reason: str = ""
     trading_date: str | None = None
+    route_key: str | None = None
 
     def to_debug_dict(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "symbol": self.symbol,
             "limit_expirations": self.limit_expirations,
-            "host": self.host,
-            "port": self.port,
             "option_types": list(self.option_types),
             "explicit_expirations": list(self.explicit_expirations),
             "min_dte": self.min_dte,
@@ -195,6 +277,15 @@ class RequiredDataFetchSpec:
             "planning_reason": self.planning_reason,
             "trading_date": self.trading_date,
         }
+        if self.route_key:
+            payload["route_key"] = self.route_key
+            if self.host and self.port > 0:
+                payload["host"] = self.host
+                payload["port"] = self.port
+        else:
+            payload["host"] = self.host
+            payload["port"] = self.port
+        return payload
 
 
 @dataclass(frozen=True)
@@ -206,13 +297,15 @@ class RequiredDataFetchPlanBundle:
     underlier_observation: OpeningUnderlierObservation | None = None
     expiration_discovery_complete: bool = True
     expiration_discovery_error: str | None = None
-    expiration_discovery: OptionExpirationDiscoveryResult | None = None
+    expiration_discovery: OptionExpirationDiscovery | None = None
     projection_outcome: FetchPlanOutcome | None = None
     projected_expirations: list[str] = field(default_factory=list)
     require_realized_volatility: bool = False
     spot_observation_complete: bool = False
     spot_observation_error: str | None = None
     failed_planning_scopes: list[dict[str, Any]] = field(default_factory=list)
+    route_key: str | None = None
+    route: MarketQuoteRoute | None = field(default=None, compare=False, hash=False)
 
     def to_debug_dict(self) -> dict[str, Any]:
         payload = {
@@ -262,16 +355,30 @@ def _resolve_underlier_observation(
     snapshot_window_sec: float = 30.0,
     snapshot_max_calls: int = 60,
     market_data_provider: str = "opend",
+    route: MarketQuoteRoute | None = None,
+    symbol_cfg: Mapping[str, Any] | None = None,
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> OpeningUnderlierObservation | None:
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     try:
-        observed = get_underlier_spot(
-            symbol, market_data_provider=market_data_provider,
-            host=host,
-            port=port,
+        quote_port = resolve_market_quote_port(provider=market_data_provider)
+        resolved_route = (
+            route
+            if isinstance(route, MarketQuoteRoute)
+            else _resolve_planning_quote_route(
+                quote_port,
+                market_data_provider=market_data_provider,
+                symbol=symbol,
+                symbol_cfg=symbol_cfg,
+                host=host,
+                port=port,
+            )
+        )
+        observed = quote_port.get_underlier_observation(
+            symbol,
+            route=resolved_route,
             base_dir=base_dir,
             snapshot_max_wait_sec=snapshot_max_wait_sec,
             snapshot_window_sec=snapshot_window_sec,
@@ -627,7 +734,7 @@ def _cached_spot_observation(
 def _expiration_discovery_cache_entries(
     cache: MutableMapping[
         ExpirationDiscoveryCacheKey,
-        OptionExpirationDiscoveryResult,
+        OptionExpirationDiscovery,
     ],
     *,
     symbol: str,
@@ -655,14 +762,28 @@ def _expiration_discovery_cache_identity_matches(
     cache_key: ExpirationDiscoveryCacheKey,
     result: Any,
 ) -> bool:
-    if not isinstance(result, OptionExpirationDiscoveryResult):
+    if not (
+        isinstance(result, OptionExpirationDiscovery)
+        or (
+            hasattr(result, "outcome")
+            and hasattr(result, "request_identity")
+            and hasattr(result, "expirations")
+        )
+    ):
         return False
     identity = result.request_identity
-    if not isinstance(identity, dict):
+    if not isinstance(identity, Mapping):
         return False
     expected_symbol, expected_source, expected_host, expected_port, expected_date = (
         cache_key
     )
+    if expected_port == 0 and "|" in expected_host:
+        return (
+            identity.get("symbol") == expected_symbol
+            and identity.get("source") == expected_source
+            and identity.get("trading_date") == expected_date
+            and _strict_iso_expiration(expected_date) == expected_date
+        )
     return (
         identity.get("symbol") == expected_symbol
         and identity.get("source") == expected_source
@@ -682,11 +803,13 @@ def _expiration_discovery_cache_failure(
     trading_date: str | None,
     reason_code: str,
     error: str,
-) -> OptionExpirationDiscoveryResult:
-    return OptionExpirationDiscoveryResult(
+) -> OptionExpirationDiscovery:
+    return OptionExpirationDiscovery(
+        source=str(source or "opend").strip().lower() or "opend",
+        symbol=str(symbol or "").strip().upper(),
         outcome="parse_error",
         reason_code=reason_code,
-        expirations=[],
+        expirations=(),
         observed_at_utc=None,
         completed_at_utc=(
             datetime.now(timezone.utc)
@@ -984,7 +1107,7 @@ def _position_requirement_side_plans(
 
 def _expiration_discovery_trading_date(
     *,
-    expiration_discovery: OptionExpirationDiscoveryResult,
+    expiration_discovery: OptionExpirationDiscovery,
     symbol: str,
     has_ready_requirements: bool,
     expected_trading_date: str | None,
@@ -1028,6 +1151,7 @@ def _merge_side_plans(
     side_plans: list[OptionSideFetchPlan],
     trading_date: date | None = None,
     include_realized_volatility: bool = False,
+    route_key: str | None = None,
 ) -> list[RequiredDataFetchSpec]:
     if not isinstance(include_realized_volatility, bool):
         raise TypeError("required-data RV authority must be a bool")
@@ -1093,6 +1217,7 @@ def _merge_side_plans(
                     if trading_date is not None
                     else None
                 ),
+                route_key=route_key,
             )
         )
     return merged
@@ -1118,7 +1243,7 @@ def build_required_data_fetch_plan(
     expiration_discovery_cache: (
         MutableMapping[
             ExpirationDiscoveryCacheKey,
-            OptionExpirationDiscoveryResult,
+            OptionExpirationDiscovery,
         ]
         | None
     ) = None,
@@ -1144,17 +1269,39 @@ def build_required_data_fetch_plan(
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     fetch_source = market_data_source(market_data_provider, fetch_source)
     assert_strategy_config_resolved(symbol_cfg)
+    is_non_opend = str(market_data_provider or "opend").strip().lower() != "opend"
     if planning_identity is not None:
         underlier = opend_utils.normalize_underlier(symbol, base_dir=base)
-        if (
+        common_mismatch = (
             planning_identity.symbol != underlier.symbol.upper()
             or planning_identity.source != normalize_fetch_source(fetch_source)
-            or planning_identity.host != _physical_host(fetch_host)
-            or planning_identity.port != int(fetch_port)
             or planning_identity.provider_code != underlier.code.upper()
             or planning_identity.market != underlier.market.upper()
             or _strict_iso_expiration(planning_identity.trading_date)
             != planning_identity.trading_date
+        )
+        if is_non_opend:
+            expected_cfg_rk = (
+                str(
+                    (symbol_cfg or {}).get("_sealed_fetch_binding_route_key")
+                    or (symbol_cfg or {}).get("_prefetch_route_key")
+                    or ""
+                ).strip()
+            )
+            route_mismatch = (
+                not planning_identity.route_isolation_key
+                or not isinstance(planning_identity.route, MarketQuoteRoute)
+                or (
+                    bool(expected_cfg_rk)
+                    and planning_identity.route.neutral_route_key() != expected_cfg_rk
+                )
+            )
+            if common_mismatch or route_mismatch:
+                raise RuntimeError("required-data planning identity mismatch")
+        elif (
+            common_mismatch
+            or planning_identity.host != _physical_host(fetch_host)
+            or planning_identity.port != int(fetch_port)
         ):
             raise RuntimeError("required-data planning identity mismatch")
     ready_position_requirements = _validate_ready_position_requirements(
@@ -1167,7 +1314,46 @@ def build_required_data_fetch_plan(
     wheel_put_cfg = dict(wheel_put_cfg or {})
     sell_put_semantics = strategy_semantics_for_side_config(family=SELL_PUT_FAMILY, side_cfg=sell_put_cfg)
     sell_call_semantics = strategy_semantics_for_side_config(family=SELL_CALL_FAMILY, side_cfg=sell_call_cfg)
-    expiration_discovery: OptionExpirationDiscoveryResult | None = None
+    effective_route: MarketQuoteRoute | None = (
+        planning_identity.route
+        if planning_identity is not None and isinstance(planning_identity.route, MarketQuoteRoute)
+        else None
+    )
+    route_resolution_error: Exception | None = None
+    if effective_route is None and str(market_data_provider or "opend").strip().lower() != "opend":
+        try:
+            effective_route = _resolve_planning_quote_route(
+                resolve_market_quote_port(provider=market_data_provider),
+                market_data_provider=market_data_provider,
+                symbol=symbol,
+                symbol_cfg=symbol_cfg,
+                host=fetch_host,
+                port=fetch_port,
+            )
+        except Exception as exc:
+            route_resolution_error = exc
+    cache_host = (
+        planning_identity.route_isolation_key
+        if planning_identity is not None and planning_identity.route_isolation_key
+        else (
+            _route_isolation_key_str(effective_route)
+            if str(market_data_provider or "opend").strip().lower() != "opend"
+            and effective_route is not None
+            else fetch_host
+        )
+    )
+    cache_port = (
+        0
+        if (
+            (planning_identity is not None and planning_identity.route_isolation_key)
+            or (
+                str(market_data_provider or "opend").strip().lower() != "opend"
+                and effective_route is not None
+            )
+        )
+        else fetch_port
+    )
+    expiration_discovery: OptionExpirationDiscovery | None = None
     discovery_cache_key: ExpirationDiscoveryCacheKey | None = None
     frozen_trading_date: str | None = None
     trading_date_resolution_error: Exception | None = None
@@ -1176,8 +1362,8 @@ def build_required_data_fetch_plan(
             expiration_discovery_cache,
             symbol=symbol,
             source=fetch_source,
-            host=fetch_host,
-            port=fetch_port,
+            host=cache_host,
+            port=cache_port,
         )
         if expiration_discovery_cache is not None
         else []
@@ -1249,8 +1435,8 @@ def build_required_data_fetch_plan(
             else _expiration_discovery_cache_key(
                 symbol=symbol,
                 source=fetch_source,
-                host=fetch_host,
-                port=fetch_port,
+                host=cache_host,
+                port=cache_port,
                 trading_date=frozen_trading_date,
             )
         )
@@ -1281,6 +1467,8 @@ def build_required_data_fetch_plan(
                 snapshot_max_wait_sec=snapshot_max_wait_sec,
                 snapshot_window_sec=snapshot_window_sec,
                 snapshot_max_calls=snapshot_max_calls,
+                route=effective_route,
+                symbol_cfg=symbol_cfg,
                 **controls,
             )
             if spot_observation_cache is not None:
@@ -1303,27 +1491,78 @@ def build_required_data_fetch_plan(
             discovery_cache_key = _expiration_discovery_cache_key(
                 symbol=symbol,
                 source=fetch_source,
-                host=fetch_host,
-                port=fetch_port,
+                host=cache_host,
+                port=cache_port,
                 trading_date=frozen_trading_date,
             )
         except Exception:
             discovery_cache_key = None
     if expiration_discovery is None:
-        expiration_discovery = discover_option_expirations(
-            symbol, market_data_provider=market_data_provider,
-            source=fetch_source,
-            host=fetch_host,
-            port=fetch_port,
-            base_dir=base,
-            expiration_max_wait_sec=expiration_max_wait_sec,
-            expiration_window_sec=expiration_window_sec,
-            expiration_max_calls=expiration_max_calls,
-            list_expirations_fn=list_option_expirations,
-            trading_date=(frozen_trading_date or ""),
-            **controls,
-        )
+        chain_port = resolve_option_chain_port(provider=market_data_provider)
+        if route_resolution_error is not None:
+            expiration_discovery = OptionExpirationDiscovery(
+                source=market_data_source(chain_port.provider_name),
+                symbol=str(symbol or "").strip().upper(),
+                outcome="provider_error",
+                reason_code="route_unavailable",
+                expirations=(),
+                observed_at_utc=None,
+                completed_at_utc=(
+                    datetime.now(timezone.utc)
+                    .isoformat()
+                    .replace("+00:00", "Z")
+                ),
+                request_identity={
+                    "symbol": str(symbol or "").strip().upper(),
+                    "source": fetch_source,
+                    "trading_date": frozen_trading_date,
+                },
+                error=f"{type(route_resolution_error).__name__}: {route_resolution_error}",
+            )
+        else:
+            discovery_route = (
+                effective_route
+                if effective_route is not None
+                else MarketQuoteRoute(
+                    provider=chain_port.provider_name,
+                    source=market_data_source(chain_port.provider_name),
+                    status="ok",
+                    opaque_binding={"host": fetch_host, "port": fetch_port},
+                )
+            )
+            expiration_discovery = chain_port.discover_expirations(
+                symbol,
+                route=discovery_route,
+                source=fetch_source,
+                base_dir=base,
+                expiration_max_wait_sec=expiration_max_wait_sec,
+                expiration_window_sec=expiration_window_sec,
+                expiration_max_calls=expiration_max_calls,
+                trading_date=(frozen_trading_date or ""),
+                **controls,
+            )
         check_fetch_control(deadline, cancelled)
+        if is_non_opend and effective_route is not None and isinstance(expiration_discovery.request_identity, Mapping):
+            expected_rk = effective_route.neutral_route_key()
+            existing_rk = str(expiration_discovery.request_identity.get("route_key") or "").strip()
+            if existing_rk and existing_rk != expected_rk:
+                expiration_discovery = _expiration_discovery_cache_failure(
+                    symbol=symbol,
+                    source=fetch_source,
+                    host=fetch_host,
+                    port=fetch_port,
+                    trading_date=frozen_trading_date,
+                    reason_code="expiration_discovery_route_key_mismatch",
+                    error=f"expiration discovery route_key mismatch: {existing_rk!r} != {expected_rk!r}",
+                )
+            elif not existing_rk:
+                expiration_discovery = replace(
+                    expiration_discovery,
+                    request_identity={
+                        **dict(expiration_discovery.request_identity),
+                        "route_key": expected_rk,
+                    },
+                )
         if (
             trading_date_resolution_error is not None
             and expiration_discovery.reason_code
@@ -1510,6 +1749,17 @@ def build_required_data_fetch_plan(
         failed_planning_scopes[0]["require_realized_volatility"] = directory_requires_rv
         require_realized_volatility = exact_requires_rv
     check_fetch_control(deadline, cancelled)
+    plan_route_key: str | None = (
+        effective_route.neutral_route_key()
+        if is_non_opend and effective_route is not None
+        else None
+    )
+    if is_non_opend:
+        effective_host = ""
+        effective_port = 0
+    else:
+        effective_host = fetch_host
+        effective_port = fetch_port
     return RequiredDataFetchPlanBundle(
         symbol=symbol,
         spot_reference=spot_reference,
@@ -1518,13 +1768,14 @@ def build_required_data_fetch_plan(
         merged_specs=_merge_side_plans(
             symbol=symbol,
             limit_expirations=limit_expirations,
-            host=fetch_host,
-            port=fetch_port,
+            host=effective_host,
+            port=effective_port,
             side_plans=(
                 side_plans if projection_outcome == "success_rows" else []
             ),
             trading_date=trading_date,
             include_realized_volatility=require_realized_volatility,
+            route_key=plan_route_key,
         ),
         expiration_discovery_complete=expiration_discovery.complete,
         expiration_discovery_error=expiration_discovery.error,
@@ -1535,4 +1786,6 @@ def build_required_data_fetch_plan(
         spot_observation_complete=spot_observation_complete,
         spot_observation_error=spot_observation_error,
         failed_planning_scopes=failed_planning_scopes,
+        route_key=plan_route_key,
+        route=effective_route,
     )

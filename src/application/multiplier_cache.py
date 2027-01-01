@@ -335,17 +335,28 @@ def refresh_via_opend(
         if str(repo_base) not in sys.path:
             sys.path.insert(0, str(repo_base))
 
-        from src.application.opend_symbol_fetching import FetchSymbolRequest, fetch_symbol_request  # type: ignore
+        from src.application.provider_admission import resolve_option_chain_port
+        from src.ports.market_quote import MarketQuoteRoute
+        from src.ports.option_chain import SymbolOptionChainRequest
 
-        payload = fetch_symbol_request(
-            FetchSymbolRequest(
+        chain_port = resolve_option_chain_port()
+        route = MarketQuoteRoute(
+            provider=chain_port.provider_name,
+            source=chain_port.provider_name,
+            status="ok",
+            opaque_binding={"host": str(host), "port": int(port)},
+        )
+        payload = chain_port.fetch_symbol_chain(
+            SymbolOptionChainRequest(
                 symbol=sym,
-                limit_expirations=int(limit_expirations),
-                host=str(host),
-                port=int(port),
-                spot_override=None,
-                base_dir=Path(repo_base),
-                **filter_opend_fetch_kwargs(opend_fetch_config),
+                market_data_provider=chain_port.provider_name,
+                route=route,
+                payload={
+                    "limit_expirations": int(limit_expirations),
+                    "spot_override": None,
+                    "base_dir": Path(repo_base),
+                    **filter_opend_fetch_kwargs(opend_fetch_config),
+                },
             )
         )
         rows = payload.get("rows") or []

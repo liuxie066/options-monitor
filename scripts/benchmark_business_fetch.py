@@ -146,7 +146,9 @@ class Harness:
 
         for module in (cash, pipeline, assignment, prepared, capacity):
             stack.enter_context(patch.object(module, "load_account_portfolio_context", read))
-            stack.enter_context(patch.object(module, "fetch_futu_portfolio_context", fetch))
+            if hasattr(module, "fetch_futu_portfolio_context"):
+                stack.enter_context(patch.object(module, "fetch_futu_portfolio_context", fetch))
+        stack.enter_context(patch.object(provider, "fetch_futu_portfolio_context", fetch))
         self.read, self.fetch = read, fetch
         stack.enter_context(patch.object(provider, "build_ready_futu_broker_gateway", ready))
         stack.enter_context(patch.object(provider, "_fetch_market_exchange_rate_observation", self.fx_read))

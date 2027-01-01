@@ -6,9 +6,10 @@ import tomllib
 
 import pytest
 
-from src.application import market_data_provider as market
 from src.application import plugin_runtime
+from src.application import provider_admission as admission
 from src.application.plugin_runtime import PluginUnavailableError
+from src.ports.option_chain import SymbolOptionChainRequest
 
 
 @pytest.fixture(autouse=True)
@@ -30,9 +31,10 @@ def disable(monkeypatch, *plugin_ids):
 def test_lazy_class_keeps_static_public_declaration():
     from scripts.guardrails_check import declared_public_names, present_public_names
 
-    source = Path(market.__file__).read_text()
-    assert "OpenDMarketDataProvider" in declared_public_names(source)
-    assert "OpenDMarketDataProvider" in present_public_names(source)
+    source = Path(admission.__file__).read_text()
+    assert "require_market_quote_port" in declared_public_names(source)
+    assert "require_market_quote_port" in present_public_names(source)
+    assert "require_option_chain_port" in declared_public_names(source)
 
 
 def test_package_metadata_and_lazy_class_export():
@@ -41,24 +43,27 @@ def test_package_metadata_and_lazy_class_export():
     spec = plugin_runtime.PLUGINS["market-opend"]
     assert spec["delivery"] == "builtin"
     assert spec["module"] == "src.application.plugins.market_opend"
-    assert market.OpenDMarketDataProvider is market_opend.OpenDMarketDataProvider
-    assert market.require_market_data_provider({}).__class__ is market_opend.OpenDMarketDataProvider
+    quote_port = admission.require_market_quote_port({})
+    assert quote_port.provider_name == "opend"
+    assert quote_port._provider.__class__ is market_opend.OpenDMarketDataProvider
 
 
 @pytest.mark.parametrize("operation", [
-    lambda: market.open_quote_gateway(),
-    lambda: market.fetch_symbol("NVDA"),
-    lambda: market.fetch_symbol_request(SimpleNamespace(market_data_provider="opend")),
-    lambda: market.resolve_quote_route({}),
-    lambda: market.get_stock_spot(None, "US.NVDA"),
-    lambda: market.get_trading_days_with_receipt(None, market="US"),
-    lambda: market.get_market_state(None, ["US.NVDA"]),
-    lambda: market.get_quote_rights(None, market="US"),
-    lambda: market.get_underlier_observation("NVDA"),
-    lambda: market.get_underlier_observations(None, ["US.NVDA"]),
-    lambda: market.discover_option_expirations("NVDA"),
-    lambda: market.fetch_option_chains(),
-    lambda: market.prefetch_market_earnings_calendars(),
+    lambda: admission.require_market_quote_port({}).open_session(),
+    lambda: admission.fetch_symbol_with_provider("NVDA"),
+    lambda: admission.require_option_chain_port(provider="opend").fetch_symbol_chain(
+        SymbolOptionChainRequest(symbol="NVDA", market_data_provider="opend")
+    ),
+    lambda: admission.require_market_quote_port({}).resolve_route({}),
+    lambda: admission.require_market_quote_port({}).get_stock_spot(None, "US.NVDA"),
+    lambda: admission.require_market_quote_port({}).get_trading_days(None, market="US", start="2026-01-01", end="2026-01-02"),
+    lambda: admission.require_market_quote_port({}).get_market_state(None, ["US.NVDA"]),
+    lambda: admission.require_market_quote_port({}).get_quote_rights(None, market="US"),
+    lambda: admission.require_market_quote_port({}).get_underlier_observation("NVDA"),
+    lambda: admission.require_market_quote_port({}).get_underlier_observations(None, ["US.NVDA"]),
+    lambda: admission.require_option_chain_port({}).discover_expirations("NVDA"),
+    lambda: admission.require_option_chain_port({}).fetch_option_chains(),
+    lambda: admission.require_market_quote_port({}).prefetch_earnings_calendars(),
 ])
 def test_missing_market_disables_live_facades_even_with_sdk(monkeypatch, operation):
     disable(monkeypatch, "market-opend")
@@ -182,9 +187,9 @@ def test_missing_plugins_keep_cli_identity_and_frozen_history_readable(monkeypat
 
     frozen = _frozen_workspace(tmp_path)
     disable(monkeypatch, "market-opend", "broker-futu", "broker-longbridge")
-    assert market.resolve_market_data_provider({}).name == "opend"
-    assert market.market_data_source("opend", "futu") == "futu"
-    assert market.market_data_source("opend", "opend") == "opend"
+    assert admission.resolve_market_data_provider_name({}) == "opend"
+    assert admission.market_data_source("opend", "futu") == "futu"
+    assert admission.market_data_source("opend", "opend") == "opend"
     assert main(["help"]) == 0
     assert main(["--version", "--json"]) == 0
     assert main(["--schema"]) == 0

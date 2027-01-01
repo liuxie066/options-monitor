@@ -474,7 +474,8 @@ def handle_lifecycle(
             )
         else:
             binding = deps.resolve_account_broker_binding_sets([(None, cfg)]).get(account_value)
-            quote_route = deps.resolve_futu_quote_route(cfg)
+            quote_port = deps.require_market_quote_port(cfg)
+            quote_route = quote_port.resolve_route(cfg)
             if binding is None or not binding.ok or not quote_route.ok:
                 raise SystemExit(
                     "lifecycle reconcile-due requires valid broker and canonical quote routes"
@@ -500,25 +501,39 @@ def handle_lifecycle(
                 raise SystemExit(
                     f"lifecycle reconcile-due seal_persist_failed: {type(exc).__name__}"
                 ) from exc
-            broker_gateway = deps.build_ready_futu_broker_gateway(
-                host=str(binding.host),
-                port=int(binding.port or 0),
-                expected_account_ids=binding.required_account_ids,
-                trd_env=str(binding.trd_env),
-                is_option_chain_cache_enabled=False,
-            )
-            quote_gateway = None
+            portfolio_port = None
+            trade_history_port = None
+            quote_session = None
             try:
-                quote_gateway = deps.build_ready_futu_quote_gateway(
-                    host=str(quote_route.host),
-                    port=int(quote_route.port or 0),
-                    is_option_chain_cache_enabled=False,
+                portfolio_port = deps.require_broker_portfolio_port(
+                    cfg,
+                    account=account_value,
+                    broker_id="futu",
+                    eager_ready_account_ids=list(
+                        getattr(binding, "required_account_ids", None)
+                        or getattr(binding, "account_ids", ())
+                        or ()
+                    ),
+                    eager_ready_environment=str(binding.trd_env),
+                    eager_ready_route={"host": str(binding.host), "port": int(binding.port or 0)},
+                )
+                trade_history_port = deps.open_broker_trade_history_port(
+                    cfg,
+                    account=account_value,
+                    broker_id="futu",
+                    route_binding={"host": str(binding.host), "port": int(binding.port or 0)},
+                )
+                quote_session = quote_port.open_session(
+                    quote_route,
+                    chain_cache=False,
                 )
                 result = deps.reconcile_due_lifecycle_cases_for_source(
                     repo,
                     source=source,
-                    broker_gateway=broker_gateway,
-                    quote_gateway=quote_gateway,
+                    trade_history_port=trade_history_port,
+                    portfolio_port=portfolio_port,
+                    quote_port=quote_port,
+                    quote_session=quote_session,
                     trd_env=str(binding.trd_env),
                     now_ms=observed_at_ms,
                     apply_changes=True,
@@ -532,9 +547,12 @@ def handle_lifecycle(
                     provider_results=result.get("provider_results", []),
                 )
             finally:
-                broker_gateway.close()
-                if quote_gateway is not None:
-                    quote_gateway.close()
+                if trade_history_port is not None:
+                    trade_history_port.close()
+                if portfolio_port is not None:
+                    portfolio_port.close()
+                if quote_session is not None:
+                    quote_session.close()
         payload = attach_write_contract(
             {
                 "operation": "lifecycle_reconcile_due",

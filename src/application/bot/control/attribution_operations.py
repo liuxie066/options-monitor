@@ -21,8 +21,10 @@ from src.application.trades.attribution import (
     read_trade_attribution_snapshot,
     validate_attribution_batch,
 )
-from src.application.futu_quote_routing import runtime_config_market, resolve_futu_quote_route
-from src.application.futu_portfolio_context import infer_futu_portfolio_settings, resolve_futu_account_ids
+from src.application.account_config import resolve_futu_account_ids
+from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
+from src.application.config_primitives import runtime_config_market
+from src.application.provider_admission import project_market_quote_route_offline
 from src.application.config_defaults import cash_snapshot_ttl_sec
 from src.application.wheel.config import resolve_wheel_config
 from src.application.wheel.capacity import observe_trade_attribution_capacity
@@ -65,7 +67,7 @@ def _admission_config_hash(config: dict[str, Any], *, account: str) -> str:
     market = runtime_config_market(config).lower()
     wheel = resolve_wheel_config(config, account, market=market)
     portfolio = infer_futu_portfolio_settings(config, account=account)
-    quote = resolve_futu_quote_route(config, market=market)
+    quote = project_market_quote_route_offline(config, market=market)
     return canonical_sha256({
         "market": market,
         "wheel": {key: wheel[key] for key in (
@@ -73,7 +75,11 @@ def _admission_config_hash(config: dict[str, Any], *, account: str) -> str:
         "cash_max_age_sec": cash_snapshot_ttl_sec(config),
         "physical_accounts": resolve_futu_account_ids(config, account=account),
         "portfolio": {key: portfolio.get(key) for key in ("host", "port", "trd_env")},
-        "quote": {"status": quote.status, "host": quote.host, "port": quote.port},
+        "quote": {
+            "status": quote.status,
+            "host": quote.opaque_binding.get("host"),
+            "port": quote.opaque_binding.get("port"),
+        },
     })
 
 

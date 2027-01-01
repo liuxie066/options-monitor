@@ -541,9 +541,9 @@ def _numeric_account_id(value: str) -> int:
 
 
 def _plain_records(value: Any, *, strict: bool = False) -> list[dict[str, Any]]:
-    from src.infrastructure.futu_dataframe import futu_dataframe_records
+    from src.infrastructure.tabular_records import dataframe_records
 
-    rows = futu_dataframe_records(value) if hasattr(value, "to_dict") else value
+    rows = dataframe_records(value) if hasattr(value, "to_dict") else value
     if strict and (not isinstance(rows, list) or any(not isinstance(row, dict) for row in rows)):
         raise ValueError("history query rows are incomplete or malformed")
     return [dict(row) for row in rows] if isinstance(rows, list) else []

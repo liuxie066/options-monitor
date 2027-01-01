@@ -16,7 +16,7 @@ from src.infrastructure import external_services
 def test_required_data_bridge_preserves_deadline_and_cancellation(monkeypatch, tmp_path):
     observed = []
     cancelled = threading.Event().is_set
-    monkeypatch.setattr(required_data_fetching, "fetch_symbol_request", lambda request: observed.append(request) or {})
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", lambda request: observed.append(request) or {})
     deadline = time.monotonic() + 1
     required_data_fetching.execute_required_data_opend(
         base=tmp_path,
@@ -30,13 +30,13 @@ def test_required_data_bridge_preserves_deadline_and_cancellation(monkeypatch, t
 
 
 def test_market_facade_builder_passes_controls_to_the_real_fetch_request(monkeypatch, tmp_path):
-    from src.application import market_data_provider, opend_symbol_fetching
+    from src.application import opend_symbol_fetching, provider_admission
 
     observed = []
     deadline = time.monotonic() + 5
     cancelled = threading.Event().is_set
     monkeypatch.setattr(opend_symbol_fetching, "fetch_symbol_request", lambda request: observed.append(request) or {"fixture": True})
-    result = market_data_provider.fetch_symbol(
+    result = provider_admission.fetch_symbol_with_provider(
         "0700.HK", base_dir=tmp_path, explicit_expirations=["2026-12-18"],
         deadline=deadline, cancelled=cancelled,
     )
@@ -194,7 +194,7 @@ def test_roll_quote_cancellation_does_not_start_followup_evidence(monkeypatch, t
     def forbidden(**kwargs):
         pytest.fail("cancelled quote refresh started market-state or quote-rights work")
 
-    monkeypatch.setattr(refresh, "resolve_market_data_provider", lambda _: SimpleNamespace(name="opend", open_quote_gateway=forbidden))
+    monkeypatch.setattr(refresh, "resolve_market_quote_port", lambda *_a, **_kw: SimpleNamespace(provider_name="opend", open_session=forbidden))
     monkeypatch.setattr(refresh, "execute_required_data_opend", fetch)
     with pytest.raises(TimeoutError, match="cancelled"):
         refresh.refresh_roll_quote_evidence(

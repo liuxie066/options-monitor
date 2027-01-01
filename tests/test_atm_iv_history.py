@@ -639,11 +639,14 @@ def test_prefetch_inprocess_respects_allow_atm_iv_history_write_flag(
 
     live_payload = _sample_live_payload(symbol="US.NVDA", trading_date="2026-12-23", atm_iv=0.46)
 
-    class _FakeProvider:
-        def get_pooled_quote_gateway(self, *_a, **_kw):
-            return object()
+    from types import SimpleNamespace
+    class _FakeQuotePort:
+        provider_name = "opend"
 
-    monkeypatch.setattr(prefetch_mod, "provider_by_name", lambda _name: _FakeProvider())
+        def open_session(self, *_a, **_kw):
+            return SimpleNamespace(raw_session=object(), close=lambda: None)
+
+    monkeypatch.setattr(prefetch_mod, "resolve_market_quote_port", lambda *_a, **_kw: _FakeQuotePort())
     monkeypatch.setattr(prefetch_mod, "_prefetch_fetch_kwargs_from_plan", lambda _plan: {})
     monkeypatch.setattr(prefetch_mod, "_fetch_symbol_for_required_data_request", lambda **_kw: live_payload)
     monkeypatch.setattr(prefetch_mod, "validate_required_data_payload_candidate", lambda **_kw: None)

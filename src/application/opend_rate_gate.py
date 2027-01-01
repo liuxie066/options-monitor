@@ -9,7 +9,7 @@ import threading
 import time
 
 from src.infrastructure.io_utils import atomic_write_json
-from src.infrastructure.futu_gateway import check_fetch_control, wait_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control, wait_fetch_control
 
 try:
     import fcntl

@@ -74,7 +74,9 @@ def test_real_adapters_prove_stock_before_call_chain_without_business_writes(
     monkeypatch.setattr(real, "get_underlier_observation", provider.get_underlier_observation)
     monkeypatch.setattr(real, "resolve_quote_route", provider.resolve_quote_route)
     monkeypatch.setattr(real, "open_quote_gateway", lambda **_: quotes)
-    monkeypatch.setattr(service, "resolve_market_data_provider", lambda _: real)
+    from test_market_data_provider import _FixtureOptionChainPort, _FixtureQuotePort
+    monkeypatch.setattr(service, "resolve_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(real))
+    monkeypatch.setattr(service, "resolve_option_chain_port", lambda *_a, **_kw: _FixtureOptionChainPort(real))
     monkeypatch.setattr(snapshots, "rate_limited_opend_call", lambda **kwargs: kwargs["call"]())
     monkeypatch.setattr(snapshots, "datetime", FrozenDatetime)
     monkeypatch.setattr(quote_evidence, "datetime", FrozenDatetime)

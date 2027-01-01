@@ -1703,39 +1703,35 @@ def _default_readonly_evidence_gateway(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
 ) -> Any | None:
-    """Open a short-lived read-only Futu gateway when a real host is configured (skip offline test hosts).
-
-    Passes the exact required parameters (expected_account_ids, trd_env, is_option_chain_cache_enabled=False)
-    matching build_ready_futu_broker_gateway and lets genuine connection/signature errors surface to the caller.
-    """
+    """Open a short-lived read-only BrokerPortfolioPort when a real host is configured (skip offline test hosts)."""
     from src.application.account_config import resolve_futu_account_ids
-    from src.application.futu_portfolio_context import (
-        _resolve_trd_env,
-        build_ready_futu_broker_gateway,
-        infer_futu_portfolio_settings,
+    from src.application.broker_identity import (
+        infer_futu_broker_settings_offline,
+        normalize_broker_environment,
     )
+    from src.application.provider_admission import require_broker_portfolio_port
 
-    settings = infer_futu_portfolio_settings(config, account=account)
+    settings = infer_futu_broker_settings_offline(config, account=account)
     host = str(settings.get("host") or "").strip()
     if not host or host.lower() in {"offline", "offline.invalid"}:
         return None
-    port = int(settings.get("port") or 11111)
+    raw_port = settings.get("port")
+    if raw_port in (None, ""):
+        raise ValueError(f"futu evidence gateway requires explicit port for account={account}")
     account_ids = set(resolve_futu_account_ids(config, account=account))
     if len(account_ids) != 1:
         raise ValueError(f"futu evidence gateway requires exactly one physical account_id for account={account}")
-    trd_env = _resolve_trd_env(settings.get("trd_env"))
-    controls: dict[str, Any] = {}
-    if deadline is not None:
-        controls["deadline"] = deadline
-    if cancelled is not None:
-        controls["cancelled"] = cancelled
-    return build_ready_futu_broker_gateway(
-        host=host,
-        port=port,
-        expected_account_ids=account_ids,
-        trd_env=trd_env,
-        is_option_chain_cache_enabled=False,
-        **controls,
+    env_norm = normalize_broker_environment(settings.get("trd_env"))
+    return require_broker_portfolio_port(
+        config,
+        account=account,
+        broker_id="futu",
+        route_binding={"host": host, "port": int(raw_port)},
+        eager_ready_account_ids=[next(iter(account_ids))],
+        eager_ready_environment=env_norm,
+        eager_ready_route={"host": host, "port": int(raw_port)},
+        eager_ready_deadline=deadline,
+        eager_ready_cancelled=cancelled,
     )
 
 
@@ -1845,7 +1841,7 @@ def dispatch_assignment_cash_notifications_for_account(
     """Scheduled per-account entry point binding ledger watermark, isolated read-only broker evidence, and Feishu delivery."""
     from domain.domain.multi_tick import FEISHU_APP_NOTIFICATION_PROVIDER
     from src.application.account_config import resolve_account_type, resolve_futu_account_ids
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
+    from src.application.broker_identity import infer_futu_broker_settings_offline as infer_futu_portfolio_settings
     from src.application.ledger.api import (
         read_coherent_ledger_assignment_snapshot,
         resolve_position_ledger_sqlite_path,

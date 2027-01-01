@@ -7,13 +7,19 @@ from types import SimpleNamespace
 
 import pytest
 
-from src.application import market_data_provider as providers
 from src.application import option_candidates as candidates
 from src.application import opend_symbol_fetching as opend
+from src.application import provider_admission as admission
 from src.application import required_data_fetching as fetching
 from src.application.multi_tick import required_data_prefetch as scheduled
 from src.application.opening_quote_evidence import OpeningUnderlierObservation
 from src.application.tool_execution import execute_tool
+from src.ports.market_quote import MarketQuoteRoute, TradingCalendarReceipt
+from src.ports.option_chain import (
+    OptionChainResult,
+    OptionExpirationDiscovery,
+    SymbolOptionChainRequest,
+)
 from test_option_candidates_contract import NOW, _bundle, _row
 
 
@@ -72,23 +78,227 @@ class RecordingProvider:
         self.calls.append(("expirations", kwargs))
         # Reuse the canonical evidence builder with an isolated enumeration.
         kwargs["list_expirations_fn"] = lambda *a, **kw: self.payload["expirations"]
-        return providers.OpenDMarketDataProvider().discover_option_expirations(symbol, **kwargs)
+        return admission.require_option_chain_port(provider="opend").discover_expirations(symbol, **kwargs)
+
+
+class _FixtureSession:
+    def __init__(self, provider_name, raw_gateway):
+        self.provider_name = provider_name
+        self.raw_session = raw_gateway
+
+    def close(self):
+        close_fn = getattr(self.raw_session, "close", None)
+        if callable(close_fn):
+            close_fn()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc, tb):
+        self.close()
+
+    def __getattr__(self, item):
+        return getattr(self.raw_session, item)
+
+
+class _FixtureQuotePort:
+    def __init__(self, provider):
+        self._provider = provider
+        self.provider_name = provider.name
+
+    def source_name(self, *, legacy_alias=None):
+        if self.provider_name == "opend":
+            return legacy_alias if legacy_alias else "opend"
+        return self.provider_name
+
+    def resolve_route(self, config, *, market=None, symbol=None, config_key=None):
+        kwargs = {}
+        if market is not None:
+            kwargs["market"] = market
+        if symbol is not None:
+            kwargs["symbol"] = symbol
+        if config_key is not None:
+            kwargs["config_key"] = config_key
+        raw = self._provider.resolve_quote_route(config, **kwargs)
+        if isinstance(raw, MarketQuoteRoute):
+            return raw
+        status = str(getattr(raw, "status", "ok" if getattr(raw, "ok", False) else "missing") or "missing")
+        opaque = {}
+        if getattr(raw, "host", None) is not None:
+            opaque["host"] = raw.host
+        if getattr(raw, "port", None) is not None:
+            opaque["port"] = raw.port
+        return MarketQuoteRoute(
+            provider=self.provider_name,
+            source=self.provider_name,
+            status=status,
+            route_key=f"{opaque.get('host')}:{opaque.get('port')}" if opaque.get("host") and opaque.get("port") else None,
+            opaque_binding=opaque,
+        )
+
+    def open_session(self, route=None, *, pool=None, **options):
+        open_kwargs = dict(options)
+        if route is not None and isinstance(getattr(route, "opaque_binding", None), dict):
+            if "host" in route.opaque_binding:
+                open_kwargs.setdefault("host", route.opaque_binding["host"])
+            if "port" in route.opaque_binding:
+                open_kwargs.setdefault("port", route.opaque_binding["port"])
+        if pool is not None:
+            raw_pool = getattr(pool, "raw_pool", pool)
+            raw_gw = self._provider.get_pooled_quote_gateway(raw_pool, **open_kwargs)
+        else:
+            raw_gw = self._provider.open_quote_gateway(**open_kwargs)
+        return _FixtureSession(self.provider_name, raw_gw)
+
+    def get_underlier_observations(self, session, codes, **options):
+        raw_gw = getattr(session, "raw_session", session)
+        return self._provider.get_underlier_observations(raw_gw, codes, **options)
+
+    def get_underlier_observation(self, symbol, **options):
+        return self._provider.get_underlier_observation(symbol, **options)
+
+    def get_stock_valuation_quote(self, session, *, symbol, underlier, observation, now_ms, **options):
+        raw_gw = getattr(session, "raw_session", session)
+        return self._provider.get_stock_valuation_quote(
+            raw_gw, symbol=symbol, underlier=underlier, observation=observation, now_ms=now_ms, **options
+        )
+
+    def get_stock_spot(self, session, code, **options):
+        raw_gw = getattr(session, "raw_session", session)
+        return self._provider.get_stock_spot(raw_gw, code, **options)
+
+    def get_trading_days(self, session, *, market, start, end, **options):
+        raw_gw = getattr(session, "raw_session", session)
+        raw = self._provider.get_trading_days_with_receipt(
+            raw_gw, market=market, start=start, end=end, **options
+        )
+        if isinstance(raw, TradingCalendarReceipt):
+            return raw
+        return TradingCalendarReceipt(
+            source=self.provider_name,
+            market=str(market),
+            start=str(start),
+            end=str(end),
+            retcode=int(raw.get("retcode", 0)),
+            coverage_complete=bool(raw.get("coverage_complete", False)),
+            pagination_complete=bool(raw.get("pagination_complete", True)),
+            page_count=int(raw.get("page_count", 1)),
+            rows=tuple(raw.get("rows") or ()),
+        )
+
+    def get_market_state(self, session, codes, *, deadline=None, cancelled=None):
+        raw_gw = getattr(session, "raw_session", session)
+        kwargs = {}
+        if deadline is not None:
+            kwargs["deadline"] = deadline
+        if cancelled is not None:
+            kwargs["cancelled"] = cancelled
+        return self._provider.get_market_state(raw_gw, codes, **kwargs)
+
+    def get_quote_rights(self, session, *, market, deadline=None, cancelled=None):
+        raw_gw = getattr(session, "raw_session", session)
+        if hasattr(self._provider, "get_quote_rights"):
+            kwargs = {}
+            if deadline is not None:
+                kwargs["deadline"] = deadline
+            if cancelled is not None:
+                kwargs["cancelled"] = cancelled
+            return self._provider.get_quote_rights(raw_gw, market=market, **kwargs)
+        return {}
+
+    def fetch_option_snapshots(self, session, codes, **options):
+        raw_gw = getattr(session, "raw_session", session)
+        if hasattr(self._provider, "fetch_option_snapshots"):
+            return self._provider.fetch_option_snapshots(raw_gw, codes, **options)
+        return []
+
+    def fetch_earnings_calendar(self, **options):
+        return self._provider.fetch_earnings_calendar(**options)
+
+    def prefetch_earnings_calendars(self, **options):
+        return self._provider.prefetch_earnings_calendars(**options)
+
+
+class _FixtureOptionChainPort:
+    def __init__(self, provider):
+        self._provider = provider
+        self.provider_name = provider.name
+
+    def discover_expirations(self, symbol, **options):
+        raw = self._provider.discover_option_expirations(symbol, **options)
+        if isinstance(raw, OptionExpirationDiscovery):
+            return raw
+        return OptionExpirationDiscovery(
+            source=self.provider_name,
+            symbol=str(getattr(raw, "symbol", symbol) or symbol),
+            outcome=str(getattr(raw, "outcome", "success_rows") or "success_rows"),
+            expirations=tuple(getattr(raw, "expirations", ()) or ()),
+            reason_code=getattr(raw, "reason_code", None),
+            observed_at_utc=getattr(raw, "observed_at_utc", None),
+            completed_at_utc=str(getattr(raw, "completed_at_utc", "") or ""),
+            request_identity=dict(getattr(raw, "request_identity", {}) or {}),
+            error=getattr(raw, "error", None),
+        )
+
+    def fetch_option_chains(self, query=None, *, session=None, **options):
+        if query is not None:
+            return admission._OpenDOptionChainAdapter(self._provider).fetch_option_chains(
+                query, session=session, **options
+            )
+        raw = self._provider.fetch_option_chains(**options)
+        if isinstance(raw, OptionChainResult):
+            return raw
+        return raw
+
+    def fetch_symbol_chain(self, request: SymbolOptionChainRequest, **options):
+        payload = dict(request.payload)
+        payload.setdefault("symbol", request.symbol)
+        if request.out_csv is not None:
+            payload.setdefault("out_csv", request.out_csv)
+        payload.setdefault("market_data_provider", request.market_data_provider)
+        if "gateway" in payload:
+            payload["gateway"] = getattr(payload["gateway"], "raw_session", payload["gateway"])
+        if request.route is not None and isinstance(getattr(request.route, "opaque_binding", None), dict):
+            if not payload.get("host"):
+                payload["host"] = request.route.opaque_binding.get("host", "127.0.0.1")
+            if not payload.get("port"):
+                payload["port"] = request.route.opaque_binding.get("port", 11111)
+        legacy_req = opend.FetchSymbolRequest(**payload)
+        result = self._provider.fetch_symbol_request(legacy_req, **options)
+        if (
+            isinstance(result, dict)
+            and isinstance(result.get("meta"), dict)
+            and request.route is not None
+            and request.route.route_key
+            and not result["meta"].get("route_key")
+        ):
+            result["meta"]["route_key"] = request.route.route_key
+        return result
 
 
 def install(monkeypatch, provider):
-    monkeypatch.setitem(providers._BUILTIN_PROVIDERS, provider.name, provider)
+    quote_port = _FixtureQuotePort(provider)
+    chain_port = _FixtureOptionChainPort(provider)
+    entry = admission._RegisteredMarketProviderEntry(
+        provider.name,
+        quote_factory=lambda: quote_port,
+        chain_factory=lambda: chain_port,
+        require_quote_fn=lambda: quote_port,
+        require_chain_fn=lambda: chain_port,
+    )
+    monkeypatch.setitem(admission._REGISTERED_MARKET_PROVIDERS, provider.name, entry)
     return provider
 
 
 @pytest.mark.parametrize("config", [{}, {"market_data": {}}, {"market_data": {"provider": "opend"}}])
 def test_default_selection_has_no_io(config):
-    assert providers.resolve_market_data_provider(config).name == "opend"
+    assert admission.resolve_market_data_provider_name(config) == "opend"
 
 
 @pytest.mark.parametrize("value", [None, "", "other", "OpenD", False, []])
 def test_unknown_provider_fails_without_fallback(value):
     with pytest.raises(ValueError, match="market_data.provider"):
-        providers.resolve_market_data_provider({"market_data": {"provider": value}})
+        admission.resolve_market_data_provider_name({"market_data": {"provider": value}})
 
 
 def test_opend_delegates_exact_request_and_evidence(monkeypatch, tmp_path):
@@ -97,11 +307,34 @@ def test_opend_delegates_exact_request_and_evidence(monkeypatch, tmp_path):
     seen = []
     monkeypatch.setattr(opend, "fetch_symbol_request", lambda request, **kwargs:
                         seen.append((request, kwargs)) or payload)
-    request = opend.FetchSymbolRequest("NVDA", base_dir=tmp_path, deadline=123,
-        cancelled=lambda: False, snapshot_max_calls=3, history_kline_max_calls=2,
-        freshness_policy="fresh_only", no_retry=True)
-    assert providers.fetch_symbol_request(request, snapshot_fallback_max_codes=7) is payload
-    assert seen == [(request, {"snapshot_fallback_max_codes": 7})]
+    req_kwargs = dict(
+        symbol="NVDA",
+        base_dir=tmp_path,
+        deadline=123,
+        cancelled=lambda: False,
+        snapshot_max_calls=3,
+        history_kline_max_calls=2,
+        freshness_policy="fresh_only",
+        no_retry=True,
+    )
+    neutral = SymbolOptionChainRequest(
+        symbol="NVDA",
+        market_data_provider="opend",
+        payload=req_kwargs,
+    )
+    assert admission.require_option_chain_port(provider="opend").fetch_symbol_chain(
+        neutral, snapshot_fallback_max_codes=7
+    ) is payload
+    assert len(seen) == 1
+    forwarded, forwarded_kwargs = seen[0]
+    assert forwarded.symbol == "NVDA"
+    assert forwarded.base_dir == tmp_path
+    assert forwarded.deadline == 123
+    assert forwarded.snapshot_max_calls == 3
+    assert forwarded.history_kline_max_calls == 2
+    assert forwarded.freshness_policy == "fresh_only"
+    assert forwarded.no_retry is True
+    assert forwarded_kwargs == {"snapshot_fallback_max_codes": 7}
 
 
 def test_opend_auxiliary_capabilities_preserve_exact_contract(monkeypatch):
@@ -117,10 +350,11 @@ def test_opend_auxiliary_capabilities_preserve_exact_contract(monkeypatch):
     )
     monkeypatch.setattr(snapshots, "get_spot_opend",
         lambda *a, **kw: seen.append(("spot", a, kw)) or 123.5)
-    assert providers.get_stock_spot(gateway, "US.NVDA", snapshot_max_calls=2, errors=errors) == 123.5
-    assert providers.get_trading_days_with_receipt(gateway, market="US", start="2026-10-26",
-        end="2026-10-27") is receipt
-    assert providers.get_market_state(gateway, ["US.NVDA"]) is states
+    quote_port = admission.require_market_quote_port(provider="opend")
+    assert quote_port.get_stock_spot(gateway, "US.NVDA", snapshot_max_calls=2, errors=errors) == 123.5
+    cal = quote_port.get_trading_days(gateway, market="US", start="2026-10-26", end="2026-10-27")
+    assert cal.to_dict()["retcode"] == 0 and cal.coverage_complete is False
+    assert quote_port.get_market_state(gateway, ["US.NVDA"]) is states
     assert seen == [
         ("spot", (gateway, "US.NVDA"), {"snapshot_max_calls": 2, "errors": errors}),
         ("calendar", {"market": "US", "start": "2026-10-26", "end": "2026-10-27"}),
@@ -229,8 +463,9 @@ def test_alternate_failure_is_not_retried_as_opend(monkeypatch):
     def fail(request, **kwargs):
         raise TimeoutError("fixture deadline")
     monkeypatch.setattr(provider, "fetch_symbol_request", fail)
+    neutral = SymbolOptionChainRequest(symbol="NVDA", market_data_provider="fixture", payload={"symbol": "NVDA"})
     with pytest.raises(TimeoutError, match="fixture deadline"):
-        providers.fetch_symbol_request(replace(opend.FetchSymbolRequest("NVDA"), market_data_provider="fixture"))
+        admission.require_option_chain_port(provider="fixture").fetch_symbol_chain(neutral)
 
 
 def test_symbol_scan_selects_provider_for_planning_and_fetch_step(monkeypatch, tmp_path):
@@ -247,7 +482,7 @@ def test_symbol_scan_selects_provider_for_planning_and_fetch_step(monkeypatch, t
         symbol_cfg={"symbol": "NVDA", "sell_put": {"enabled": True, "max_strike": 100}})
     symbol_monitoring.run_symbol_monitoring(inputs=inputs,
         deps=_deps(ensure_required_data_fn=lambda **kwargs: captured.append(kwargs)))
-    assert [name for name, _ in provider.calls] == ["underlier", "expirations"]
+    assert [name for name, _ in provider.calls] == ["route", "underlier", "expirations"]
     assert captured[0]["market_data_provider"] == "fixture"
     assert captured[0]["fetch_plan"].projected_expirations == payload["expirations"]
 

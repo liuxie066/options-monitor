@@ -1411,17 +1411,31 @@ def _validate_raw_binding(
     observed_source = str(meta.get("source") or "").strip()
     observed_host = str(meta.get("host") or "").strip()
     observed_port = meta.get("port")
-    if strict and (not observed_source or not observed_host or observed_port in (None, "")):
-        raise SourceReceiptError(
-            "required-data payload lacks physical binding evidence"
-        )
+    observed_route_key = str(meta.get("route_key") or "").strip()
+    has_route_key = bool(str(binding.get("route_key") or "").strip())
+    has_address = "host" in binding or "port" in binding
+    if strict:
+        if not observed_source:
+            raise SourceReceiptError(
+                "required-data payload lacks physical binding evidence"
+            )
+        if has_address and not has_route_key and (not observed_host or observed_port in (None, "")):
+            raise SourceReceiptError(
+                "required-data payload lacks physical binding evidence"
+            )
+        if has_route_key and not has_address and not observed_route_key and not (observed_host and observed_port not in (None, "")):
+            raise SourceReceiptError(
+                "required-data payload lacks route_key binding evidence"
+            )
     if observed_source and _normalize_fetch_source(observed_source) != str(
         binding.get("source") or ""
     ):
         raise SourceReceiptError("required-data payload source mismatch")
-    if observed_host and observed_host != str(binding.get("host") or ""):
+    if has_route_key and observed_route_key and observed_route_key != str(binding.get("route_key") or ""):
+        raise SourceReceiptError("required-data payload route_key mismatch")
+    if "host" in binding and observed_host and observed_host != str(binding.get("host") or ""):
         raise SourceReceiptError("required-data payload host mismatch")
-    if observed_port not in (None, ""):
+    if "port" in binding and observed_port not in (None, ""):
         if isinstance(observed_port, bool) or not isinstance(observed_port, int):
             raise SourceReceiptError(
                 "required-data payload port is invalid"
@@ -1487,31 +1501,39 @@ def _validate_fetch_policy_binding(
     expected_fetch_contract: Mapping[str, Any],
 ) -> None:
     binding = dict(expected_fetch_contract.get("fetch_binding") or {})
-    if any(fetch_policy.get(field) in (None, "") for field in ("source", "host", "port")):
+    required_fields = tuple(
+        field for field in ("source", "route_key", "host", "port") if field in binding
+    ) or ("source", "host", "port")
+    if any(fetch_policy.get(field) in (None, "") for field in required_fields):
         raise SourceReceiptError(
             "required-data fetch policy lacks physical binding"
         )
-    actual_port = fetch_policy.get("port")
-    expected_port = binding.get("port")
-    if (
-        isinstance(actual_port, bool)
-        or not isinstance(actual_port, int)
-        or isinstance(expected_port, bool)
-        or not isinstance(expected_port, int)
-    ):
-        raise SourceReceiptError(
-            "required-data fetch policy binding is invalid"
-        )
-    actual = {
+    actual: dict[str, Any] = {
         "source": _normalize_fetch_source(fetch_policy.get("source")),
-        "host": str(fetch_policy.get("host") or "").strip(),
-        "port": actual_port,
     }
-    expected = {
+    expected: dict[str, Any] = {
         "source": str(binding.get("source") or ""),
-        "host": str(binding.get("host") or ""),
-        "port": expected_port,
     }
+    if "route_key" in required_fields:
+        actual["route_key"] = str(fetch_policy.get("route_key") or "").strip()
+        expected["route_key"] = str(binding.get("route_key") or "").strip()
+    if "host" in required_fields:
+        actual["host"] = str(fetch_policy.get("host") or "").strip()
+        expected["host"] = str(binding.get("host") or "").strip()
+    if "port" in required_fields:
+        actual_port = fetch_policy.get("port")
+        expected_port = binding.get("port")
+        if (
+            isinstance(actual_port, bool)
+            or not isinstance(actual_port, int)
+            or isinstance(expected_port, bool)
+            or not isinstance(expected_port, int)
+        ):
+            raise SourceReceiptError(
+                "required-data fetch policy binding is invalid"
+            )
+        actual["port"] = actual_port
+        expected["port"] = expected_port
     if actual != expected:
         raise SourceReceiptError(
             "required-data fetch policy binding mismatch"

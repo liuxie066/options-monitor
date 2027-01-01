@@ -151,7 +151,7 @@ def collect_futu_environment_evidence(repo: Any, *, event_id: str, config: dict[
     from zoneinfo import ZoneInfo
     from domain.domain.symbol_identity import symbol_market
     from src.application.account_config import resolve_account_broker_binding_sets
-    from src.infrastructure.futu_history_deals import OpenDHistoryDealClient
+    from src.application.provider_admission import open_broker_trade_history_port
 
     target = next((row for row in trade_event_log(repo) if row["event_id"] == event_id), None)
     if target is None or target.get("position_effect") != "open":
@@ -166,11 +166,18 @@ def collect_futu_environment_evidence(repo: Any, *, event_id: str, config: dict[
         raise ValueError("Futu environment repair configured broker/account/market mismatch")
     instant = datetime.fromtimestamp(target["trade_time_ms"] / 1000, tz=ZoneInfo("Asia/Hong_Kong"))
     end = instant.replace(hour=0, minute=0, second=0, microsecond=0) + timedelta(days=1)
-    client = OpenDHistoryDealClient(host=binding.host, port=binding.port)
+    history_port = open_broker_trade_history_port(
+        config,
+        account=account,
+        broker_id="futu",
+        route_binding={"host": binding.host, "port": binding.port},
+    )
     try:
-        rows, diagnostics = client.fetch(futu_account_ids=[physical], lookback_hours=24, now=end)
+        rows, diagnostics = history_port.fetch_history_deals(
+            physical_account_ids=[physical], lookback_hours=24, now=end,
+        )
     finally:
-        client.close()
+        history_port.close()
     deal_id = str(raw.get("source_deal_id") or raw.get("deal_id") or "")
     return {"matches": [row for row in rows if str(row.get("deal_id") or row.get("dealID") or "") == deal_id],
             "diagnostics": diagnostics}

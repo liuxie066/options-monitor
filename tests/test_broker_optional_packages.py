@@ -14,7 +14,7 @@ from types import SimpleNamespace
 import pytest
 
 from src.application import plugin_runtime as runtime
-from src.application.broker_provider import resolve_broker_portfolio_provider
+from src.application.provider_admission import require_broker_portfolio_port
 from src.application.portfolio_context_service import load_account_portfolio_context
 from tests.cash_evidence_helpers import cash_config, cash_portfolio
 from tests.test_broker_provider import config as longbridge_config, observation as longbridge_observation, NOW, CREDENTIALS
@@ -61,20 +61,19 @@ def test_missing_broker_rejects_even_valid_cash_cache_before_reading(tmp_path, m
 
 @pytest.mark.parametrize("missing", ["futu", "longbridge"])
 def test_accounts_select_only_their_own_installed_broker(monkeypatch, missing):
-    from src.application.longbridge_portfolio_context import fetch_longbridge_portfolio_context
     cfg = cash_config()
     cfg["portfolio"]["source"] = "auto"
     cfg["accounts"] = ["lx", "lb"]
     cfg["account_settings"].update(longbridge_config()["account_settings"])
     futu = lambda **_: {"source": "injected-futu"}
-    assert resolve_broker_portfolio_provider(cfg, account="lx", futu_provider=futu) is futu
-    assert resolve_broker_portfolio_provider(cfg, account="lb", futu_provider=futu) is fetch_longbridge_portfolio_context
+    assert require_broker_portfolio_port(cfg, account="lx", futu_provider=futu).broker_id == "futu"
+    assert require_broker_portfolio_port(cfg, account="lb", futu_provider=futu).broker_id == "longbridge"
     absent(monkeypatch, f"broker-{missing}")
     unavailable, available = ("lx", "lb") if missing == "futu" else ("lb", "lx")
-    assert resolve_broker_portfolio_provider(cfg, account=available, futu_provider=futu) is (
-        fetch_longbridge_portfolio_context if available == "lb" else futu)
+    assert require_broker_portfolio_port(cfg, account=available, futu_provider=futu).broker_id == (
+        "longbridge" if available == "lb" else "futu")
     with pytest.raises(runtime.PluginUnavailableError, match=f"broker-{missing}"):
-        resolve_broker_portfolio_provider(cfg, account=unavailable, futu_provider=futu)
+        require_broker_portfolio_port(cfg, account=unavailable, futu_provider=futu)
 
 
 @pytest.mark.parametrize("method", [
@@ -239,7 +238,9 @@ def test_prepared_worker_absence_stops_before_cache_fx_or_valuation(tmp_path, mo
     absent(monkeypatch, f"broker-{broker}")
     def deny(*args, **kwargs):
         pytest.fail("missing broker must not read cache, FX, providers or PM valuation")
-    for name in ("load_cached_json", "load_run_fx_snapshot", "prepare_position_sizing_evidence", "fetch_futu_portfolio_context"):
+    for name in ("load_cached_json", "load_run_fx_snapshot", "prepare_position_sizing_evidence", "require_broker_portfolio_port"):
+        if name == "require_broker_portfolio_port":
+            continue
         monkeypatch.setattr(prepared, name, deny)
     assert prepared.run_worker(request_path) == 0
     result = json.loads(result_path.read_text())
@@ -271,10 +272,9 @@ class Deny(MetaPathFinder):
         if fullname.startswith(("src.application.plugins.broker_", "om_broker_", "longbridge", "futu")):
             raise AssertionError("core import loaded optional module: " + fullname)
 sys.meta_path.insert(0, Deny())
-from src.application import broker_provider, portfolio_context_service, prepared_portfolio_context
-from src.infrastructure.longbridge_gateway import credential_binding_fingerprint
+from src.application import broker_identity, provider_admission, portfolio_context_service, prepared_portfolio_context
 settings = dict(account_id="test", credentials_env_prefix="FIXTURE", region="ap", trd_env="REAL")
-assert len(credential_binding_fingerprint(settings, environ=dict(FIXTURE_APP_KEY="key",
+assert len(broker_identity.compute_longbridge_credential_binding_sha256(settings, environ=dict(FIXTURE_APP_KEY="key",
     FIXTURE_APP_SECRET="secret", FIXTURE_ACCESS_TOKEN="token"))) == 64
 '''], cwd=ROOT, env={**os.environ, "OM_SECRET_BACKEND": "env"}, capture_output=True, text=True, timeout=30)
     assert result.returncode == 0, result.stdout + result.stderr

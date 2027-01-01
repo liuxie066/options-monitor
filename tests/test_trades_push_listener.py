@@ -802,7 +802,7 @@ def test_real_listener_source_loop_keeps_rejected_push_in_durable_review(monkeyp
 
     stop = threading.Event()
     _mock_sdk_rows(monkeypatch, rows=[row], accounts=[{"acc_id": "123", "trd_env": "REAL"}], stop=stop)
-    monkeypatch.setattr(auto_intake, "OpenDHistoryDealClient", lambda **_kwargs: SimpleNamespace(close=lambda: None))
+    monkeypatch.setattr(auto_intake, "open_broker_trade_history_port", lambda *a, **kwargs: SimpleNamespace(close=lambda: None))
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     authoritative = tmp_path / "ledger.sqlite3.trade_intake_inbox.sqlite3"
     source = {"id": "lx", "account": "lx", "host": "127.0.0.1", "port": 11111,

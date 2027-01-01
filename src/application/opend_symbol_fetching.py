@@ -39,11 +39,8 @@ REPO_ROOT = Path(__file__).resolve().parents[2]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
-from src.infrastructure.futu_gateway import (
-    build_ready_futu_quote_gateway,
-    retry_futu_gateway_call,
-    check_fetch_control,
-)
+from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.infrastructure.fetch_control import check_fetch_control
 from src.application.opend_utils import normalize_underlier, get_trading_date
 from src.application.opend_call_coordinator import rate_limited_opend_call
 from src.application.expiration_normalization import normalize_expiration_ymd
@@ -960,6 +957,13 @@ def fetch_symbol_request(
                     if snapshots is not None and rv_scope in snapshots:
                         rv_snapshot = deepcopy(snapshots[rv_scope])
                     else:
+                        from src.application.provider_admission import (
+                            market_data_source,
+                            resolve_market_quote_port,
+                        )
+
+                        rv_provider = str(request.market_data_provider or "opend").strip() or "opend"
+                        rv_quote_port = resolve_market_quote_port(provider=rv_provider)
                         rv_snapshot = fetch_realized_volatility_snapshot(
                             gateway,
                             underlier_code=u.code,
@@ -970,6 +974,8 @@ def fetch_symbol_request(
                             history_kline_max_wait_sec=opend_limits.history_kline.max_wait_sec,
                             history_kline_window_sec=opend_limits.history_kline.window_sec,
                             history_kline_max_calls=opend_limits.history_kline.max_calls,
+                            provider_source=market_data_source(rv_provider),
+                            quote_port=rv_quote_port,
                             **({"facts_cache": facts_cache} if facts_cache is not None else {}),
                             **controls,
                         )

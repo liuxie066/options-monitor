@@ -22,7 +22,10 @@ from domain.domain.symbol_identity import symbol_market
 from src.application.account_config import build_account_runtime_config, resolve_account_broker, resolve_configured_accounts
 from src.application.close_advice_report_manifest import read_close_advice_report_snapshot, normalize_close_advice_report_value
 from src.application.config_sections import resolve_watchlist_config, set_watchlist_config
-from src.application.market_data_provider import resolve_market_data_provider
+from src.application.provider_admission import (
+    resolve_market_data_provider_name,
+    resolve_market_quote_port,
+)
 from src.application.position_advice_history import find_position_references, reference_report_paths
 from src.application.position_advice_inputs import (
     MAX_ADVICE_POSITIONS, advice_position_key, normalize_manual_positions, select_ledger_positions,
@@ -38,13 +41,32 @@ def _request_quote_config(config: dict[str, Any], positions: list[dict[str, Any]
     """Non-watchlist holdings use only an unambiguous existing effective quote route."""
     cfg = deepcopy(config)
     items = resolve_watchlist_config(cfg)
-    provider = resolve_market_data_provider(cfg)
+    quote_port = resolve_market_quote_port(cfg)
+    provider_name = quote_port.provider_name
     existing = {item.get("symbol") for item in items}
     for symbol in sorted({str(pos["symbol"]) for pos in positions} - existing):
-        route = provider.resolve_quote_route(cfg, market=symbol_market(symbol), symbol=symbol)
-        if not route.ok or not route.host or not route.port:
-            raise ValueError(f"no unambiguous configured quote route for {symbol}")
-        items.append({"symbol": symbol, "broker": symbol_market(symbol), "fetch": {"source": provider.name, "host": route.host, "port": route.port}, "sell_put": {"enabled": False}, "sell_call": {"enabled": False}})
+        route = quote_port.resolve_route(cfg, market=symbol_market(symbol), symbol=symbol)
+        if provider_name == "opend":
+            host = route.opaque_binding.get("host")
+            port = route.opaque_binding.get("port")
+            if not route.ok or not host or not port:
+                raise ValueError(f"no unambiguous configured quote route for {symbol}")
+            fetch_block: dict[str, Any] = {"source": provider_name, "host": host, "port": port}
+            items.append({"symbol": symbol, "broker": symbol_market(symbol), "fetch": fetch_block, "sell_put": {"enabled": False}, "sell_call": {"enabled": False}})
+        else:
+            if not route.ok:
+                raise ValueError(f"no unambiguous configured quote route for {symbol}")
+            rk = route.neutral_route_key()
+            fetch_block = {"source": route.source, "route_key": rk}
+            items.append({
+                "symbol": symbol,
+                "broker": symbol_market(symbol),
+                "fetch": fetch_block,
+                "_sealed_fetch_binding_route_key": rk,
+                "_prefetch_route_key": rk,
+                "sell_put": {"enabled": False},
+                "sell_call": {"enabled": False},
+            })
     set_watchlist_config(cfg, items)
     return cfg
 
@@ -52,19 +74,22 @@ def _request_quote_config(config: dict[str, Any], positions: list[dict[str, Any]
 def _observe_sessions(config: dict[str, Any], positions: list[dict[str, Any]]) -> dict[str, str]:
     from src.application.opend_utils import normalize_underlier
 
-    provider = resolve_market_data_provider(config)
+    quote_port = resolve_market_quote_port(config)
     result = {str(pos["symbol"]): "UNKNOWN" for pos in positions}
-    groups: dict[tuple[str, int], list[str]] = {}
+    groups: dict[str, tuple[Any, list[str]]] = {}
     for symbol in sorted(result):
-        route = provider.resolve_quote_route(config, market=symbol_market(symbol), symbol=symbol)
-        if route.ok and route.host and route.port:
-            groups.setdefault((route.host, route.port), []).append(symbol)
-    for (host, port), symbols in groups.items():
-        gateway = None
+        route = quote_port.resolve_route(config, market=symbol_market(symbol), symbol=symbol)
+        if route.ok:
+            key = route.neutral_route_key()
+            if key not in groups:
+                groups[key] = (route, [])
+            groups[key][1].append(symbol)
+    for route, symbols in groups.values():
+        session = None
         try:
-            gateway = provider.open_quote_gateway(host=host, port=port)
+            session = quote_port.open_session(route)
             codes = {symbol: normalize_underlier(symbol).code for symbol in symbols}
-            rows = provider.get_market_state(gateway, list(codes.values()))
+            rows = quote_port.get_market_state(session, list(codes.values()))
             if hasattr(rows, "to_dict"):
                 rows = rows.to_dict("records")
             if not isinstance(rows, list):
@@ -76,9 +101,9 @@ def _observe_sessions(config: dict[str, Any], positions: list[dict[str, Any]]) -
         except Exception:
             pass  # Unknown remains distinct from a proven closed session.
         finally:
-            if gateway is not None:
+            if session is not None:
                 try:
-                    gateway.close()
+                    session.close()
                 except Exception:
                     pass
 
@@ -255,7 +280,7 @@ def evaluate_position_advice(
         selected_records = [record for record in records if str(record.get("record_id")) in keys]
         current_rows, evidence = _run_current_assessment(config=cfg, account=account, positions=active_positions, records=selected_records, manual=manual, workspace=workspace, repo_root=base_dir, run_id=run_id, now_utc=instant)
     by_identity = {advice_position_key({**row, "lot_id": row.get("position_lot_id")}): row for row in current_rows}
-    provider = resolve_market_data_provider(cfg).name
+    provider = resolve_market_data_provider_name(cfg)
     assessed_rows = [by_identity.get(advice_position_key(pos)) for pos in positions]
     reference_indices: list[int] = []
     for index, (pos, row) in enumerate(zip(positions, assessed_rows)):
