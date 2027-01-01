@@ -1,0 +1,239 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.127",
+  "base": {
+    "tag": "v4.6.126",
+    "commit": "388f7607fc9c460e227196d8a4d06844c305df0a"
+  },
+  "reviewed_head": "86b0fe4878089cb84fe4977d755ab2c2ddaf90e0",
+  "commits": [
+    {
+      "sha": "d689091a5ff0f1e4242c45c1c7375538d3179667",
+      "subject": "feat(sizing): recover scoped position sizing quotes and improve unavailable copy"
+    },
+    {
+      "sha": "4ab9b1522cce5dd053a1163f2466fd77790e67cd",
+      "subject": "test(sizing): stabilize aged prep clock and align unheld watchlist provider test with B2"
+    },
+    {
+      "sha": "2e72055f8c4a4f73693728a87a4ed9bd8c7080ac",
+      "subject": "Merge branch 'main' into cindy/sincere-pasteur"
+    },
+    {
+      "sha": "e4cc0caf5f648fcba9a6723ef5af6c06115c7433",
+      "subject": "Merge pull request #1659 from liuxie066/cindy/sincere-pasteur"
+    },
+    {
+      "sha": "60b27b125a973c4d3b83c8bc2dd3ade990bd48fe",
+      "subject": "feat(wheel): show annualized net premium return in daily briefs"
+    },
+    {
+      "sha": "9cc2b41df2cfb083ff3ae1f3b28710bb4ce4ac5a",
+      "subject": "Merge origin/main into cindy/warm-kapitsa and refresh dependency counts"
+    },
+    {
+      "sha": "5186baeb6f65a4006f36d5c387d13584779f9d70",
+      "subject": "Merge pull request #1660 from liuxie066/cindy/warm-kapitsa"
+    },
+    {
+      "sha": "87e5b21056a0dd87752dc86ef808e735994ccef3",
+      "subject": "refactor(plugins): consolidate official capabilities into lazy builtins and retire wheel delivery"
+    },
+    {
+      "sha": "66cf96e594bd0a7d6372ad0de07675d6ee06db5f",
+      "subject": "test(upgrade): match v4.6.124 Linux bundle requirements and verify platform manifests"
+    },
+    {
+      "sha": "0becae23ef82e91fd7aa87f70cccc843d8657f94",
+      "subject": "Merge pull request #1661 from liuxie066/cindy/loyal-knuth"
+    },
+    {
+      "sha": "db1d350aa75def519e3e5f3b97bb4e4e9268bd8c",
+      "subject": "fix(valuation): verify split OpenD calendars and reviewed next-year openings (#1662)"
+    },
+    {
+      "sha": "c6813fa284a79fb176b4d9ae1feb8bb9883830d8",
+      "subject": "Merge pull request #1664 from liuxie066/cindy/inspiring-euclid"
+    },
+    {
+      "sha": "da7cf3ef3319bca655e58c47aa0c47ebf8a4ee31",
+      "subject": "test(notify): use current year for compact dates and verify next-year display (#1665)"
+    },
+    {
+      "sha": "3a2566b5af2d7ddb2349ef788dd9fb9e350b3fed",
+      "subject": "test(notify): share compact date import across both year assertions"
+    },
+    {
+      "sha": "e2c249f2c526a4dfb601eb23276abd3c6af7744e",
+      "subject": "Merge pull request #1666 from liuxie066/fix/1665-compact-date-year"
+    },
+    {
+      "sha": "175e3e8c071d6b8b543ae750eba41f2d468c931e",
+      "subject": "test(sizing): anchor FX fixture quotes to verified CFETS sessions (#1672)"
+    },
+    {
+      "sha": "86b0fe4878089cb84fe4977d755ab2c2ddaf90e0",
+      "subject": "Merge pull request #1674 from liuxie066/fix/position-sizing-holiday-fx-fixture"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "七项官方能力统一内置，插件目录升级至 schema 3，保留按需加载、配置开关和 `om plugins list`，移除插件安装、卸载命令和独立 wheel 分发。从旧版跨界升级须使用目标版本控制器，发现遗留群查询部署或插件需先人工复核（#1661）。",
+      "commits": [
+        "87e5b21056a0dd87752dc86ef808e735994ccef3",
+        "66cf96e594bd0a7d6372ad0de07675d6ee06db5f",
+        "0becae23ef82e91fd7aa87f70cccc843d8657f94"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "Position Sizing 按账户及持仓范围复核同轮可信行情，隔离已确认未持有的自选股缺价，细化不可用原因，直连拒价的持仓不能借用旧价（#1659）。",
+      "commits": [
+        "d689091a5ff0f1e4242c45c1c7375538d3179667",
+        "4ab9b1522cce5dd053a1163f2466fd77790e67cd",
+        "2e72055f8c4a4f73693728a87a4ed9bd8c7080ac",
+        "e4cc0caf5f648fcba9a6723ef5af6c06115c7433"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "Wheel 简报在本轮预计净权利金旁展示折算年化，年化不可用时保留原金额，年化不同的 Call 批次分别展示（#1660）。",
+      "commits": [
+        "60b27b125a973c4d3b83c8bc2dd3ade990bd48fe",
+        "9cc2b41df2cfb083ff3ae1f3b28710bb4ce4ac5a",
+        "5186baeb6f65a4006f36d5c387d13584779f9d70"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复跨年休市正股估值和候选参考缺少下一开盘时间的问题。OpenD 分年查询成功且次年完整返回空列表时，可用经审核的港美股 2027 年计划确定失效时间，实际收盘仍须由原生日历证明（#1662、#1664）。",
+      "commits": [
+        "db1d350aa75def519e3e5f3b97bb4e4e9268bd8c",
+        "c6813fa284a79fb176b4d9ae1feb8bb9883830d8"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复紧凑通知日期测试在新年误报失败的问题，同时核验同年简写和跨年完整日期，通知显示规则不变（#1665、#1666）。",
+      "commits": [
+        "da7cf3ef3319bca655e58c47aa0c47ebf8a4ee31",
+        "3a2566b5af2d7ddb2349ef788dd9fb9e350b3fed",
+        "e2c249f2c526a4dfb601eb23276abd3c6af7744e"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Position Sizing 测试在外汇市场休市时误用观测时间作为报价时间的问题，覆盖工作日、周末及跨年假期，生产汇率规则不变（#1672、#1674）。",
+      "commits": [
+        "175e3e8c071d6b8b543ae750eba41f2d468c931e",
+        "86b0fe4878089cb84fe4977d755ab2c2ddaf90e0"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "d689091a5ff0f1e4242c45c1c7375538d3179667",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1659"
+      ]
+    },
+    {
+      "commit": "4ab9b1522cce5dd053a1163f2466fd77790e67cd",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1659"
+      ]
+    },
+    {
+      "commit": "2e72055f8c4a4f73693728a87a4ed9bd8c7080ac",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1659"
+      ]
+    },
+    {
+      "commit": "e4cc0caf5f648fcba9a6723ef5af6c06115c7433",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1659"
+      ]
+    },
+    {
+      "commit": "60b27b125a973c4d3b83c8bc2dd3ade990bd48fe",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1660"
+      ]
+    },
+    {
+      "commit": "9cc2b41df2cfb083ff3ae1f3b28710bb4ce4ac5a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1660"
+      ]
+    },
+    {
+      "commit": "5186baeb6f65a4006f36d5c387d13584779f9d70",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1660"
+      ]
+    },
+    {
+      "commit": "87e5b21056a0dd87752dc86ef808e735994ccef3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1661"
+      ]
+    },
+    {
+      "commit": "66cf96e594bd0a7d6372ad0de07675d6ee06db5f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1661"
+      ]
+    },
+    {
+      "commit": "0becae23ef82e91fd7aa87f70cccc843d8657f94",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1661"
+      ]
+    },
+    {
+      "commit": "db1d350aa75def519e3e5f3b97bb4e4e9268bd8c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1664"
+      ]
+    },
+    {
+      "commit": "c6813fa284a79fb176b4d9ae1feb8bb9883830d8",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1664"
+      ]
+    },
+    {
+      "commit": "da7cf3ef3319bca655e58c47aa0c47ebf8a4ee31",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1666"
+      ]
+    },
+    {
+      "commit": "3a2566b5af2d7ddb2349ef788dd9fb9e350b3fed",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1666"
+      ]
+    },
+    {
+      "commit": "e2c249f2c526a4dfb601eb23276abd3c6af7744e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1666"
+      ]
+    },
+    {
+      "commit": "175e3e8c071d6b8b543ae750eba41f2d468c931e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1674"
+      ]
+    },
+    {
+      "commit": "86b0fe4878089cb84fe4977d755ab2c2ddaf90e0",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1674"
+      ]
+    }
+  ]
+}
