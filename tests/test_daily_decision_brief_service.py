@@ -3590,3 +3590,484 @@ def test_load_wheel_snapshot_without_final_candidate_sets_annualized_none(monkey
     assert candidates == []
     assert batches[0]["annualized_net_premium_return"] is None
     assert batches[0]["annualized_net_return_on_cash_basis"] is None
+
+
+def _real_opening_candidate_for_brief(
+    *,
+    mode: str,
+    contract_symbol: str,
+    expiration: str,
+    dte: int,
+    strike: float,
+    bid: float = 2.0,
+    ask: float = 2.2,
+    earnings_evidence: dict[str, Any] | None = None,
+    max_spread_ratio: float = 0.40,
+    require_earnings_evidence: bool = True,
+) -> tuple[dict[str, Any], dict[str, Any]]:
+    from domain.domain.engine.candidate_engine import (
+        calculate_opening_candidate_metrics,
+        evaluate_opening_candidate_policy,
+    )
+
+    now = datetime(2026, 7, 17, 14, 0, 0, tzinfo=timezone.utc)
+    raw: dict[str, Any] = {
+        "symbol": "NVDA",
+        "market": "US",
+        "currency": "USD",
+        "option_type": mode,
+        "contract_symbol": contract_symbol,
+        "expiration": expiration,
+        "dte": dte,
+        "strike": strike,
+        "spot": 120.0,
+        "bid": bid,
+        "ask": ask,
+        "price_tick": 0.01,
+        "multiplier": 100,
+        "chain_multiplier": 100,
+        "snapshot_multiplier": 100,
+        "delta": -0.20 if mode == "put" else 0.20,
+        "delta_source": "opend_market_snapshot.option_delta",
+        "delta_unit": "fraction",
+        "implied_volatility": 0.42,
+        "term_matched_rv": 0.30,
+        "term_matched_rv_status": "ok",
+        "open_interest": 500,
+        "volume": 50,
+        "underlier_observation_status": "ready",
+        "opening_contract_status": "ready",
+        "option_standard_type": "STANDARD",
+        "stock_owner": "US.NVDA",
+        "spot_observed_at_utc": "2026-07-17T13:59:30+00:00",
+        "snapshot_received_at_utc": "2026-07-17T13:59:40+00:00",
+        "decision_now_utc": now.isoformat(),
+        **(
+            {"cash_required_cny": 10_000.0, "cash_free_cny": 30_000.0, "max_new_contracts": 3}
+            if mode == "put"
+            else {
+                "avg_cost": 100.0,
+                "shares_total": 300,
+                "shares_can_sell": 300,
+                "shares_locked": 0,
+                "shares_available_for_cover": 300,
+                "covered_contracts_available": 3,
+                "max_new_contracts": 3,
+                "is_fully_covered_available": True,
+            }
+        ),
+    }
+    metrics = calculate_opening_candidate_metrics(
+        raw,
+        mode=mode,
+        avg_cost=100.0 if mode == "call" else None,
+        cny_per_currency_unit=7.2,
+        now_utc=now,
+    )
+    row = {**raw, **metrics}
+    if earnings_evidence is not None:
+        row.update(earnings_evidence)
+    else:
+        row.update(_earnings_evidence(expiration=expiration), earnings_snapshot_hash="e" * 64)
+    decision = evaluate_opening_candidate_policy(
+        row,
+        mode=mode,
+        min_dte=1,
+        max_dte=60,
+        min_strike=80.0 if mode == "put" else 102.0,
+        max_strike=120.0 if mode == "put" else 160.0,
+        min_annualized_return=0.05,
+        min_net_premium_cny=50.0,
+        min_iv_rv_ratio=1.05,
+        min_iv_minus_rv=0.02,
+        max_spread_ratio=max_spread_ratio,
+        max_abs_delta=0.35,
+        require_earnings_evidence=require_earnings_evidence,
+        reject_known_earnings=require_earnings_evidence,
+    )
+    return row, decision
+
+
+def _seal_real_opening_brief(
+    base: Path,
+    *,
+    mode: str,
+    rows_and_decisions: list[tuple[dict[str, Any], dict[str, Any]]],
+) -> dict[str, Any]:
+    _account_dir(base)
+    accepted = [row for row, decision in rows_and_decisions if decision["accepted"]]
+    seal_opening_candidate_snapshot(
+        base=base,
+        run_id="run-1",
+        account="lx",
+        market="US",
+        physical_account={
+            "status": "available",
+            "logical_account": "lx",
+            "futu_account_id": "12345",
+            "trd_env": "REAL",
+            "market": "US",
+            "source": "opend",
+        },
+        account_config_sha256="f" * 64,
+        strategy_policy_sha256="1" * 64,
+        dependencies=_fixture_dependencies(),
+        scan_statuses=[
+            {
+                "symbol": "NVDA",
+                "strategy_mode": mode,
+                "status": "completed",
+                "reason": None if accepted else "no_candidate",
+            }
+        ],
+        final_candidates={mode: accepted},
+        candidate_evaluations={
+            mode: [
+                {"normalized_input": row, "opening_decision": decision}
+                for row, decision in rows_and_decisions
+            ]
+        },
+        run_mode={"scan_mode": "standard", "executable": True},
+        sealed_at="2026-07-17T13:59:59Z",
+    )
+    return _assemble(base)
+
+
+def _real_earnings_rows(
+    tmp_path: Path,
+    *,
+    expirations: list[str],
+    event_date: str | None,
+    fail_first_interval: bool,
+) -> dict[str, dict[str, Any]]:
+    from src.adapters.futu.earnings_calendar import fetch_market_earnings_calendar
+    from src.application.earnings_calendar import annotate_candidates_with_earnings_evidence
+
+    scan_day = date(2026, 7, 17)
+    observed = datetime(2026, 7, 17, 13, 55, 0, tzinfo=timezone.utc)
+
+    class _Gateway:
+        def get_earnings_calendar(self, *, begin_date: str, end_date: str, **kwargs: Any):
+            if fail_first_interval and begin_date == scan_day.isoformat():
+                raise RuntimeError("isolated soft interval unavailable")
+            if event_date is not None and begin_date <= event_date <= end_date:
+                return [{"security": "US.NVDA", "earnings_date": event_date}]
+            return []
+
+    snapshot = fetch_market_earnings_calendar(
+        gateway=_Gateway(),
+        market="US",
+        scan_date=scan_day,
+        scan_at_utc=observed,
+        expirations_by_underlier={"US.NVDA": sorted(expirations)},
+        now_fn=lambda: observed,
+    )
+    cal_dir = tmp_path / "earnings_input"
+    cal_path = cal_dir / "earnings_calendar" / "US.json"
+    cal_path.parent.mkdir(parents=True, exist_ok=True)
+    cal_path.write_text(json.dumps(snapshot), encoding="utf-8")
+    annotated = annotate_candidates_with_earnings_evidence(
+        pd.DataFrame([{"market": "US", "symbol": "NVDA", "expiration": exp} for exp in expirations]),
+        input_root=cal_dir,
+    )
+    return {
+        str(rec["expiration"]): {k: v for k, v in rec.items() if k.startswith("earnings_")}
+        for rec in annotated.to_dict("records")
+    }
+
+
+def _brief_renderers():
+    from src.application.daily_decision_brief_renderer import (
+        render_fixed_report_card_markdown,
+        render_fixed_report_text,
+        render_full_brief,
+    )
+
+    return (render_full_brief, render_fixed_report_card_markdown, render_fixed_report_text)
+
+
+@pytest.mark.parametrize("family,mode", [("sell_put", "put"), ("covered_call", "call")])
+def test_soft_partial_earlier_expiry_not_endorsed_as_non_earnings_alternative(
+    tmp_path: Path,
+    family: str,
+    mode: str,
+) -> None:
+    ev_by_exp = _real_earnings_rows(
+        tmp_path,
+        expirations=["2026-08-03", "2026-08-21"],
+        event_date="2026-08-05",
+        fail_first_interval=True,
+    )
+    assert ev_by_exp["2026-08-03"]["earnings_evidence_status"] == "ready"
+    assert ev_by_exp["2026-08-03"]["earnings_hard_coverage_status"] == "complete"
+    assert ev_by_exp["2026-08-03"]["earnings_soft_coverage_status"] == "partial"
+    assert ev_by_exp["2026-08-03"]["earnings_has_event"] is False
+
+    strike = 100.0 if mode == "put" else 135.0
+    code_type = "P" if mode == "put" else "C"
+    top1_row, top1_dec = _real_opening_candidate_for_brief(
+        mode=mode,
+        contract_symbol=f"US.NVDA260821{code_type}{int(strike * 1000)}",
+        expiration="2026-08-21",
+        dte=35,
+        strike=strike,
+        bid=5.4,
+        ask=5.6,
+        earnings_evidence=ev_by_exp["2026-08-21"],
+    )
+    alt_row, alt_dec = _real_opening_candidate_for_brief(
+        mode=mode,
+        contract_symbol=f"US.NVDA260803{code_type}{int(strike * 1000)}",
+        expiration="2026-08-03",
+        dte=17,
+        strike=strike,
+        bid=1.5,
+        ask=1.6,
+        earnings_evidence=ev_by_exp["2026-08-03"],
+    )
+    assert top1_dec["accepted"] is True and alt_dec["accepted"] is True
+
+    brief = _seal_real_opening_brief(
+        tmp_path, mode=mode, rows_and_decisions=[(top1_row, top1_dec), (alt_row, alt_dec)],
+    )
+    cands = brief["candidates"][family]
+    assert [c["expiration"] for c in cands] == ["2026-08-21", "2026-08-03"]
+    assert cands[0]["event_risk"]["user_state"] == "confirmed_event"
+    assert cands[0]["event_risk"]["reliable"] is True
+    assert "non_earnings_alternative" not in cands[0]
+
+    alt_ev = cands[1]["event_risk"]
+    assert alt_ev["user_state"] == "unknown"
+    assert alt_ev["reliable"] is False
+    assert alt_ev["reason_code"] == "earnings_soft_coverage_partial"
+    assert alt_ev["evidence_chain_id"] == ""
+    assert alt_ev["evidence_snapshot_hash"] == ev_by_exp["2026-08-03"]["earnings_snapshot_hash"]
+    assert alt_ev["coverage"] == {
+        "earnings": "partial",
+        "earnings_hard": "complete",
+        "earnings_soft": "partial",
+    }
+
+    for render in _brief_renderers():
+        rendered = render(brief)
+        assert "跨财报事件溢价提示（2026-08-05）" in rendered
+        assert "无财报备选" not in rendered
+
+    solo_brief = _seal_real_opening_brief(
+        tmp_path / "solo", mode=mode, rows_and_decisions=[(alt_row, alt_dec)],
+    )
+    for render in _brief_renderers():
+        rendered_solo = render(solo_brief)
+        assert "已确认当前期权到期前没有近期重要事件" not in rendered_solo
+        assert "已确认到期前无近期重要事件" not in rendered_solo
+
+
+@pytest.mark.parametrize(
+    "case_name,alt_overrides,expected_reason",
+    [
+        (
+            "unknown_unavailable",
+            {
+                "earnings_evidence_status": "data_unavailable",
+                "earnings_reason_code": "earnings_evidence_unavailable",
+                "earnings_hard_coverage_status": "unavailable",
+                "earnings_soft_coverage_status": "unavailable",
+                "earnings_has_event": None,
+                "earnings_blocking_has_event": None,
+                "earnings_events": [],
+                "earnings_blocking_events": [],
+                "earnings_nonblocking_events": [],
+            },
+            "earnings_evidence_unavailable",
+        ),
+        (
+            "unreliable_legacy_policy",
+            {"earnings_policy_version": "legacy"},
+            "earnings_policy_evidence_legacy_or_invalid",
+        ),
+    ],
+)
+def test_unknown_or_unreliable_earlier_expiry_end_to_end_never_endorsed(
+    tmp_path: Path,
+    case_name: str,
+    alt_overrides: dict[str, Any],
+    expected_reason: str,
+) -> None:
+    ev_by_exp = _real_earnings_rows(
+        tmp_path,
+        expirations=["2026-08-03", "2026-08-21"],
+        event_date="2026-08-05",
+        fail_first_interval=False,
+    )
+    top1_row, top1_dec = _real_opening_candidate_for_brief(
+        mode="put",
+        contract_symbol="US.NVDA260821P100000",
+        expiration="2026-08-21",
+        dte=35,
+        strike=100.0,
+        bid=5.4,
+        ask=5.6,
+        earnings_evidence=ev_by_exp["2026-08-21"],
+    )
+    alt_row, alt_dec = _real_opening_candidate_for_brief(
+        mode="put",
+        contract_symbol="US.NVDA260803P100000",
+        expiration="2026-08-03",
+        dte=17,
+        strike=100.0,
+        bid=1.5,
+        ask=1.6,
+        earnings_evidence={**ev_by_exp["2026-08-03"], **alt_overrides},
+        require_earnings_evidence=False,
+    )
+    assert top1_dec["accepted"] is True and alt_dec["accepted"] is True
+
+    brief = _seal_real_opening_brief(
+        tmp_path / case_name,
+        mode="put",
+        rows_and_decisions=[(top1_row, top1_dec), (alt_row, alt_dec)],
+    )
+    cands = brief["candidates"]["sell_put"]
+    assert [c["expiration"] for c in cands] == ["2026-08-21", "2026-08-03"]
+    assert "non_earnings_alternative" not in cands[0]
+    assert cands[1]["event_risk"]["user_state"] == "unknown"
+    assert cands[1]["event_risk"]["reliable"] is False
+    assert cands[1]["event_risk"]["reason_code"] == expected_reason
+    for render in _brief_renderers():
+        rendered = render(brief)
+        assert "跨财报事件溢价提示（2026-08-05）" in rendered
+        assert "无财报备选" not in rendered
+
+
+@pytest.mark.parametrize(
+    "case_name,alt_exp,alt_dte,expected_soft",
+    [("complete", "2026-08-03", 17, "complete"), ("soft_na", "2026-07-21", 4, "not_applicable")],
+)
+def test_non_earnings_alternative_preserved_for_complete_or_soft_not_applicable(
+    tmp_path: Path,
+    case_name: str,
+    alt_exp: str,
+    alt_dte: int,
+    expected_soft: str,
+) -> None:
+    case_dir = tmp_path / case_name
+    ev_by_exp = _real_earnings_rows(
+        case_dir,
+        expirations=[alt_exp, "2026-08-21"],
+        event_date="2026-08-05",
+        fail_first_interval=False,
+    )
+    assert ev_by_exp[alt_exp]["earnings_soft_coverage_status"] == expected_soft
+
+    top1_row, top1_dec = _real_opening_candidate_for_brief(
+        mode="put",
+        contract_symbol="US.NVDA260821P100000",
+        expiration="2026-08-21",
+        dte=35,
+        strike=100.0,
+        bid=5.4,
+        ask=5.6,
+        earnings_evidence=ev_by_exp["2026-08-21"],
+    )
+    alt_contract = f"US.NVDA{alt_exp.replace('-', '')[2:]}P100000"
+    alt_row, alt_dec = _real_opening_candidate_for_brief(
+        mode="put",
+        contract_symbol=alt_contract,
+        expiration=alt_exp,
+        dte=alt_dte,
+        strike=100.0,
+        bid=0.6 if alt_dte <= 6 else 1.5,
+        ask=0.65 if alt_dte <= 6 else 1.6,
+        earnings_evidence=ev_by_exp[alt_exp],
+    )
+    assert top1_dec["accepted"] is True and alt_dec["accepted"] is True
+
+    brief = _seal_real_opening_brief(
+        case_dir, mode="put", rows_and_decisions=[(top1_row, top1_dec), (alt_row, alt_dec)],
+    )
+    cands = brief["candidates"]["sell_put"]
+    assert cands[1]["event_risk"]["user_state"] == "confirmed_none"
+    assert cands[1]["event_risk"]["reliable"] is True
+    assert cands[0]["non_earnings_alternative"]["contract_symbol"] == alt_contract
+    for render in _brief_renderers():
+        assert f"同标的无财报备选：{alt_contract}" in render(brief)
+
+
+@pytest.mark.parametrize("family,mode", [("sell_put", "put"), ("covered_call", "call")])
+def test_ordinary_csp_and_cc_wide_spread_warning_end_to_end_from_frozen_snapshot(
+    tmp_path: Path,
+    family: str,
+    mode: str,
+) -> None:
+    strike = 100.0 if mode == "put" else 135.0
+    code_type = "P" if mode == "put" else "C"
+    contract = f"US.NVDA260821{code_type}{int(strike * 1000)}"
+
+    # 20% spread -> accepted, projected, NO warning; 25% spread -> warning + $25.00 half spread.
+    for tag, bid, ask, exp_ratio, exp_cost, expect_warn in (
+        ("20", 1.80, 2.20, 0.20, 20.0, False),
+        ("25", 1.75, 2.25, 0.25, 25.0, True),
+    ):
+        row, dec = _real_opening_candidate_for_brief(
+            mode=mode,
+            contract_symbol=contract,
+            expiration="2026-08-21",
+            dte=35,
+            strike=strike,
+            bid=bid,
+            ask=ask,
+            max_spread_ratio=0.40,
+        )
+        assert dec["accepted"] is True
+        brief = _seal_real_opening_brief(
+            tmp_path / f"{mode}_{tag}", mode=mode, rows_and_decisions=[(row, dec)],
+        )
+        metrics = brief["candidates"][family][0]["metrics"]
+        assert metrics["spread_ratio"] == pytest.approx(exp_ratio)
+        assert metrics["half_spread_cost"] == pytest.approx(exp_cost)
+        for render in _brief_renderers():
+            rendered = render(brief)
+            if expect_warn:
+                assert "盘口偏宽（价差 25.0%，半价差约 $25.00）" in rendered
+            else:
+                assert "盘口偏宽" not in rendered
+
+    # >40% spread -> still rejected by hard policy.
+    row_50, dec_50 = _real_opening_candidate_for_brief(
+        mode=mode,
+        contract_symbol=contract,
+        expiration="2026-08-21",
+        dte=35,
+        strike=strike,
+        bid=1.50,
+        ask=2.50,
+        max_spread_ratio=0.40,
+    )
+    assert row_50["spread_ratio"] == pytest.approx(0.50)
+    assert dec_50["accepted"] is False
+    assert [item["reason"] for item in dec_50["rejects"]] == ["risk_spread"]
+    assert dec_50["rejects"][0]["threshold"] == pytest.approx(0.40)
+
+
+def test_spread_metrics_missing_values_not_disguised_as_zero() -> None:
+    from src.application.daily_decision_brief_renderer import _candidate_metric_details
+    from src.application.daily_decision_brief_service import _candidate_metrics
+
+    for missing in (None, float("nan"), float("inf"), "", True):
+        projected = _candidate_metrics(
+            {"symbol": "NVDA", "currency": "USD", "spread_ratio": missing, "half_spread_cost": missing},
+            rank=1,
+        )
+        assert "spread_ratio" not in projected
+        assert "half_spread_cost" not in projected
+        lines = _candidate_metric_details({"metrics": projected}, family="sell_put", market="US")
+        assert all("盘口偏宽" not in line and "半价差" not in line for line in lines)
+
+    projected_no_cost = _candidate_metrics(
+        {"symbol": "NVDA", "currency": "USD", "spread_ratio": 0.25, "half_spread_cost": float("nan")},
+        rank=1,
+    )
+    assert projected_no_cost["spread_ratio"] == pytest.approx(0.25)
+    assert "half_spread_cost" not in projected_no_cost
+    lines = _candidate_metric_details({"metrics": projected_no_cost}, family="covered_call", market="US")
+    assert any("盘口偏宽（价差 25.0%）" in line and "半价差" not in line for line in lines)
