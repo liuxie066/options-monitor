@@ -4672,3 +4672,395 @@ def test_r3_13_verify_rejects_contradictory_is_active_stdout_and_string_failed_c
     assert ver["services"]["status"] == "error"
     assert ver["ok"] is False
     assert ver["status"] == "attention_required"
+
+
+def _write_legacy_committed_manifest(
+    runtime: Path,
+    stage_name: str,
+    live_paths: list[Path],
+    *,
+    extra: dict[str, Any] | None = None,
+    include_artifacts: bool = True,
+    committed_override: list[dict[str, Any]] | None = None,
+) -> Path:
+    staging = runtime / "upgrade_staging" / stage_name
+    backups = staging / "backups"
+    backups.mkdir(parents=True, exist_ok=True)
+    artifacts: list[dict[str, Any]] = []
+    committed: list[dict[str, Any]] = []
+    for idx, live_path in enumerate(live_paths):
+        backup = backups / f"{idx}-{live_path.name}"
+        backup.write_text('{"backup": true}\n', encoding="utf-8")
+        artifacts.append({"kind": "runtime_config", "live_path": str(live_path)})
+        committed.append(
+            {
+                "kind": "runtime_config",
+                "live_path": str(live_path),
+                "existed_before": True,
+                "live_mode": 0o600,
+                "backup_path": str(backup),
+            }
+        )
+    payload: dict[str, Any] = {
+        "schema_version": 1,
+        "state": "committed",
+        "committed": committed_override if committed_override is not None else committed,
+    }
+    if include_artifacts:
+        payload["artifacts"] = artifacts
+    if extra:
+        payload.update(extra)
+    manifest_path = staging / "manifest.json"
+    manifest_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+    return manifest_path
+
+
+def _setup_versioned_releases(
+    tmp_path: Path,
+    versions: tuple[str, ...],
+    *,
+    active: str,
+) -> dict[str, Any]:
+    install = tmp_path / "opt" / "options-monitor"
+    releases = install / "releases"
+    release_dirs: dict[str, Path] = {}
+    for ver in versions:
+        rel = releases / ver
+        _write_upgrade_release_skeleton(rel, ver)
+        _create_fake_venv_python_at(rel / ".venv")
+        (rel / "domain" / "domain").mkdir(parents=True, exist_ok=True)
+        (rel / "domain" / "domain" / "close_advice.py").write_text(
+            "def evaluate_close_advice(inp): return {}\n", encoding="utf-8"
+        )
+        release_dirs[ver] = rel
+    current = install / "current"
+    current.symlink_to(release_dirs[active], target_is_directory=True)
+    runtime = tmp_path / "runtime"
+    runtime.mkdir()
+    return {
+        "install": install,
+        "releases": releases,
+        "release_dirs": release_dirs,
+        "current": current,
+        "runtime": runtime,
+    }
+
+
+def test_legacy_committed_manifests_allow_superseded_history_and_current_active(
+    tmp_path: Path,
+) -> None:
+    import src.application.service_cleanup as sc
+
+    env = _setup_versioned_releases(tmp_path, ("4.6.126", "4.6.127", "4.6.129"), active="4.6.127")
+    runtime: Path = env["runtime"]
+    v46127: Path = env["release_dirs"]["4.6.127"]
+    v46129: Path = env["release_dirs"]["4.6.129"]
+
+    us_cfg = runtime / "config.us.json"
+    hk_cfg = runtime / "config.hk.json"
+    us_cfg.write_text('{"market": "us"}\n', encoding="utf-8")
+    hk_cfg.write_text('{"market": "hk"}\n', encoding="utf-8")
+
+    # Multi-generation legacy committed manifests: older forward, older rollback, and active transition.
+    _write_legacy_committed_manifest(runtime, "4.6.124-to-4.6.125", [us_cfg, hk_cfg])
+    _write_legacy_committed_manifest(runtime, "4.6.106-to-4.6.105", [us_cfg])
+    _write_legacy_committed_manifest(runtime, "4.6.126-to-4.6.127", [us_cfg, hk_cfg])
+
+    # Active 4.6.127: all three settled manifests must pass (2 superseded + 1 current).
+    assert sc.find_pending_upgrade_manifests(runtime, active_release_dir=v46127) == []
+    # After upgrading to 4.6.129: all three (including 4.6.126-to-4.6.127) are strictly superseded and pass.
+    assert sc.find_pending_upgrade_manifests(runtime, active_release_dir=v46129) == []
+
+    # Without active_release_dir, confirmed upgraded status corroborates reference_ver too.
+    status_46127 = {
+        "ok": True,
+        "status": "upgraded",
+        "confirmed": True,
+        "changed": True,
+        "symlink_switched": True,
+        "current_version": "4.6.126",
+        "target_version": "4.6.127",
+    }
+    status_46129 = {
+        "ok": True,
+        "status": "upgraded",
+        "confirmed": True,
+        "changed": True,
+        "symlink_switched": True,
+        "current_version": "4.6.127",
+        "target_version": "4.6.129",
+    }
+    assert sc.find_pending_upgrade_manifests(runtime, active_release_dir=None, upgrade_status=status_46127) == []
+    assert sc.find_pending_upgrade_manifests(runtime, active_release_dir=None, upgrade_status=status_46129) == []
+
+
+def test_legacy_committed_manifests_block_interrupted_transitions_and_malformed_inputs(
+    tmp_path: Path,
+) -> None:
+    import src.application.service_cleanup as sc
+
+    def _fresh_case(name: str) -> tuple[Path, Path, Path, Path]:
+        case_root = tmp_path / name
+        env = _setup_versioned_releases(case_root, ("4.6.126", "4.6.127", "4.6.129"), active="4.6.127")
+        rt: Path = env["runtime"]
+        us = rt / "config.us.json"
+        hk = rt / "config.hk.json"
+        us.write_text('{"market": "us"}\n', encoding="utf-8")
+        hk.write_text('{"market": "hk"}\n', encoding="utf-8")
+        return rt, env["release_dirs"]["4.6.127"], us, hk
+
+    # 1. Interrupted legacy rollback 4.6.127-to-4.6.126 while active is still 4.6.127 -> BLOCKED (from == ref).
+    rt, v46127, us, _hk = _fresh_case("interrupted_rollback")
+    _write_legacy_committed_manifest(rt, "4.6.127-to-4.6.126", [us])
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 2. Interrupted forward upgrade 4.6.127-to-4.6.129 while active is still 4.6.127 -> BLOCKED (to > ref).
+    rt, v46127, us, _hk = _fresh_case("interrupted_forward")
+    _write_legacy_committed_manifest(rt, "4.6.127-to-4.6.129", [us])
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 3. Cross-version interrupted rollback 4.6.129-to-4.6.126 while active is 4.6.127 -> BLOCKED (from > ref).
+    rt, v46127, us, _hk = _fresh_case("cross_rollback")
+    _write_legacy_committed_manifest(rt, "4.6.129-to-4.6.126", [us])
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 4. Same-version A->A -> BLOCKED.
+    rt, v46127, us, _hk = _fresh_case("same_version")
+    _write_legacy_committed_manifest(rt, "4.6.127-to-4.6.127", [us])
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 5. Directory name 4.6.127 contradicts VERSION=4.6.126 -> BLOCKED even for superseded manifest.
+    rt, v46127, us, _hk = _fresh_case("version_mismatch")
+    _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [us])
+    (v46127 / "VERSION").write_text("4.6.126\n", encoding="utf-8")
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 6. Missing artifacts -> BLOCKED.
+    rt, v46127, us, _hk = _fresh_case("missing_artifacts")
+    _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [us], include_artifacts=False)
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 7. Duplicate committed [us, us] masking hk -> BLOCKED.
+    rt, v46127, us, hk = _fresh_case("duplicate_committed")
+    _write_legacy_committed_manifest(
+        rt,
+        "4.6.124-to-4.6.125",
+        [us, hk],
+        committed_override=[
+            {"kind": "runtime_config", "live_path": str(us), "existed_before": True},
+            {"kind": "runtime_config", "live_path": str(us), "existed_before": True},
+        ],
+    )
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 8. Invalid version directory names -> BLOCKED.
+    for idx, bad_stage in enumerate(("foo-to-bar", "4.6.124-to-4.6.125-to-4.6.126", "vv4.6.124-to-4.6.125")):
+        rt, v46127, us, _hk = _fresh_case(f"bad_stage_{idx}")
+        _write_legacy_committed_manifest(rt, bad_stage, [us])
+        assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 9. Modern Plan B manifest carrying operation/previous_version/target_version -> BLOCKED.
+    for key, val in (("operation", "upgrade"), ("previous_version", "4.6.124"), ("target_version", "4.6.125")):
+        rt, v46127, us, _hk = _fresh_case(f"modern_{key}")
+        _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [us], extra={key: val})
+        assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 10. Pending transitional upgrade_status -> BLOCKED.
+    rt, v46127, us, _hk = _fresh_case("transitional_status")
+    _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [us])
+    assert (
+        len(
+            sc.find_pending_upgrade_manifests(
+                rt,
+                active_release_dir=v46127,
+                upgrade_status={"status": "committed_pending_verify", "ok": True},
+            )
+        )
+        == 1
+    )
+
+    # 11. Missing live file or symlink live_path -> BLOCKED even for superseded manifest.
+    rt, v46127, us, _hk = _fresh_case("missing_live_file")
+    _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [us])
+    us.unlink()
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    rt, v46127, us, hk = _fresh_case("symlink_live_file")
+    symlink_cfg = rt / "config.sym.json"
+    symlink_cfg.symlink_to(us)
+    _write_legacy_committed_manifest(rt, "4.6.124-to-4.6.125", [symlink_cfg])
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+    # 12. Only artifacts[0].live_path is a symlink alias pointing to regular committed[0].live_path -> BLOCKED.
+    rt, v46127, us, _hk = _fresh_case("artifact_symlink_alias")
+    artifact_alias = rt / "config.us.alias.json"
+    artifact_alias.symlink_to(us)
+    _write_legacy_committed_manifest(
+        rt,
+        "4.6.124-to-4.6.125",
+        [artifact_alias],
+        committed_override=[
+            {"kind": "runtime_config", "live_path": str(us), "existed_before": True},
+        ],
+    )
+    assert len(sc.find_pending_upgrade_manifests(rt, active_release_dir=v46127)) == 1
+
+
+def test_superseded_legacy_manifests_pass_upgrade_preview_verify_and_cleanup(
+    monkeypatch: pytest.MonkeyPatch,
+    tmp_path: Path,
+) -> None:
+    import src.application.service_cleanup as sc
+    import src.application.service_upgrade as su
+    from src.application.config_yaml import build_yaml_runtime_config_file
+
+    env = _setup_versioned_releases(tmp_path, ("4.6.126", "4.6.127", "4.6.129"), active="4.6.127")
+    runtime: Path = env["runtime"]
+    current: Path = env["current"]
+    releases: Path = env["releases"]
+
+    yaml_path = runtime / "config.yaml"
+    yaml_path.write_text(
+        "accounts:\n  lx:\n    type: futu\n    futu_account_id: '123456'\n"
+        "markets:\n  us:\n    accounts: [lx]\n    symbols: [NVDA]\n",
+        encoding="utf-8",
+    )
+    us_cfg = runtime / "config.us.json"
+    build_yaml_runtime_config_file(
+        repo_root=Path(__file__).resolve().parents[1],
+        config_path=yaml_path,
+        market="us",
+        output_config_path=us_cfg,
+    )
+    cfg_doc = json.loads(us_cfg.read_text(encoding="utf-8"))
+    cfg_doc.setdefault("_generated", {})["version"] = "4.6.127"
+    us_cfg.write_text(json.dumps(cfg_doc), encoding="utf-8")
+
+    (runtime / "service.profile.json").write_text(
+        json.dumps(
+            {
+                "service_provider": "systemd",
+                "markets": ["us"],
+                "config_paths": {"us": str(us_cfg)},
+                "restart": {"services": ["options-monitor-trade-intake.service"]},
+            }
+        ),
+        encoding="utf-8",
+    )
+    su.write_upgrade_status(
+        runtime_root=runtime,
+        payload={
+            "ok": True,
+            "status": "upgraded",
+            "confirmed": True,
+            "changed": True,
+            "symlink_switched": True,
+            "current_version": "4.6.126",
+            "target_version": "4.6.127",
+            "service_health": {
+                "ok": True,
+                "status": "ok",
+                "checks": [
+                    {
+                        "service": "options-monitor-trade-intake.service",
+                        "check": "is-active",
+                        "ok": True,
+                        "stdout": "active",
+                        "returncode": 0,
+                    }
+                ],
+                "failed_checks": [],
+            },
+        },
+    )
+
+    # Seed multi-generation legacy committed manifests mirroring production upgrade_staging/.
+    _write_legacy_committed_manifest(runtime, "4.6.124-to-4.6.125", [us_cfg])
+    _write_legacy_committed_manifest(runtime, "4.6.106-to-4.6.105", [us_cfg])
+    _write_legacy_committed_manifest(runtime, "4.6.126-to-4.6.127", [us_cfg])
+
+    # 1. service_upgrade preview succeeds without pending_upgrade_recovery_required.
+    monkeypatch.setattr(
+        su,
+        "service_upgrade_check",
+        lambda **_kw: {
+            "ok": True,
+            "status": "checked",
+            "current_version": "4.6.127",
+            "latest_version": "4.6.129",
+            "release_tag": "v4.6.129",
+            "upgrade_available": True,
+        },
+    )
+    preview = su.service_upgrade(
+        repo_root=current,
+        runtime_root=runtime,
+        releases_root=releases,
+        target_version="4.6.129",
+        confirm=False,
+        restart_services=False,
+        run_cmd=_fake_upgrade_release_runner(tags=("4.6.126", "4.6.127", "4.6.129"), version="4.6.129", materialize=False),
+    )
+    assert preview["status"] != "pending_upgrade_recovery_required", preview
+    assert preview["ok"] is True, preview
+    assert preview["status"] == "dry_run", preview
+
+    # 2. update verify passes cleanly on 4.6.127.
+    ver_before = su.service_upgrade_verify(repo_root=current, runtime_root=runtime, check_latest=False)
+    assert ver_before["ok"] is True, ver_before
+    assert ver_before["status"] == "ok", ver_before
+    assert not ver_before.get("pending_manifests")
+
+    # 3. service_cleanup preview & apply pass cleanly on 4.6.127.
+    clean_preview = sc.service_cleanup(
+        repo_root=current,
+        releases_root=releases,
+        runtime_root=runtime,
+        confirm=False,
+    )
+    assert clean_preview["ok"] is True, clean_preview
+    assert clean_preview["status"] != "pending_upgrade_recovery_required"
+
+    # 4. After switching current -> 4.6.129, 4.6.126-to-4.6.127 also becomes superseded history and verify/cleanup pass.
+    current.unlink()
+    current.symlink_to(env["release_dirs"]["4.6.129"], target_is_directory=True)
+    cfg_doc["_generated"]["version"] = "4.6.129"
+    us_cfg.write_text(json.dumps(cfg_doc), encoding="utf-8")
+    su.write_upgrade_status(
+        runtime_root=runtime,
+        payload={
+            "ok": True,
+            "status": "upgraded",
+            "confirmed": True,
+            "changed": True,
+            "symlink_switched": True,
+            "current_version": "4.6.127",
+            "target_version": "4.6.129",
+            "service_health": {
+                "ok": True,
+                "status": "ok",
+                "checks": [
+                    {
+                        "service": "options-monitor-trade-intake.service",
+                        "check": "is-active",
+                        "ok": True,
+                        "stdout": "active",
+                        "returncode": 0,
+                    }
+                ],
+                "failed_checks": [],
+            },
+        },
+    )
+    ver_after = su.service_upgrade_verify(repo_root=current, runtime_root=runtime, check_latest=False)
+    assert ver_after["ok"] is True, ver_after
+    assert not ver_after.get("pending_manifests")
+
+    clean_after = sc.service_cleanup(
+        repo_root=current,
+        releases_root=releases,
+        runtime_root=runtime,
+        confirm=True,
+    )
+    assert clean_after["ok"] is True, clean_after
+    assert clean_after["status"] != "pending_upgrade_recovery_required"
