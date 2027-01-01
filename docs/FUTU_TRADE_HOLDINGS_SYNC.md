@@ -590,7 +590,7 @@ transport 的 `start` 复用已有 SDK 初始化线程，在当前 `queue.get(ti
 因此初始化长时间未完成也能恢复通知；回调每次先检查 stop/due，实际工作受批量与发送
 超时约束，异常只进 status，不逃逸中断 SDK 等待。取消后不开始新的通知尝试。
 
-初始化认证证据由 `futu_gateway.build_futu_trade_context` 观察同一 context 的
+初始化认证证据由 `src/adapters/futu/gateway.py::build_futu_trade_context` 观察同一 context 的
 `_send_init_connect_sync` 失败返回值，传给本次 listener start；不再从共享
 `FTConsoleLog` 推断来源。builder 返回或失败后停止初始观察，已放弃的 start
 忽略迟到回调。phone/picture/password 分类和 code/message 保持，detail 使用
@@ -1607,7 +1607,7 @@ cursor 键为 `"<account>:<market>"`，进程内保存、不迁移旧键；失�
 一次失败不在同周期重试，响应在整体预算后到达则丢弃本轮写资格，下轮再取。连接调用必须支持超时/取消，
 无法中断的 provider 路径不得放进恢复循环。归属 I/O 位于 process_lock 外，按页检查 stop，不阻塞既有 receipt 恢复。
 归因观察复用已有一次性 daemon worker 作为 SDK 隔离边界；入口显式调用
-`futu_gateway.own_futu_sdk_in_current_worker(deadline=...)`，SDK 在线程中执行，不创建 SDK 孙进程。
+`src/adapters/futu/gateway.py::own_futu_sdk_in_current_worker`（`deadline=...`），SDK 在线程中执行，不创建 SDK 孙进程。
 注册绑定当前 PID 和有限 deadline，对预热 worker 的查询线程也有效；仅归因和既有预热入口注册，
 未注册 daemon 明确拒绝，普通调用仍保留 SDK 查询进程。调用控制和 close 均不得延长 worker 总预算。
 父侧保留取消优先、十秒结果接受预算及 terminate/join/kill 回收；回收等待另有最多约一秒开销，
@@ -1704,7 +1704,9 @@ Daily Brief 透传同一 final candidate 中 `sell_limit`、`price_tick`、`bid`
 不盲目重发，也不声称网络无条件 exactly-once。实际 provider 回执的发送身份缺失或与冻结绑定不符时，
 不能声称这条成功回执已确认送达。Daily Brief 和归属查询继续展示最新账本状态。
 
-### OM Bot 统一确认入口（拟实施，不绑定渠道）
+### OM Bot 统一确认入口（历史设计记录；现行仅保留确定性 Control 与原生 CLI）
+
+> **现行状态说明**：本节保留归属确认闭环的历史设计语境；原 `om_chat` 进程内模型循环与 `request_control_preview` 已退役（见 [INBOUND_CONTROL.md](INBOUND_CONTROL.md) 与 [BOT_DESIGN.md](BOT_DESIGN.md)），现行归属操作经确定性 Control 斜杠命令（`/attribute`、`/confirm attribution`、`/cancel attribution`）或原生 CLI（`./om option-positions attribution` / `attribution-batch`）执行；长期解耦路线统一见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)。
 
 用户入口统一为 OM Bot；飞书、微信及已有本地入口只是适配器。复用
 [Inbound Control](INBOUND_CONTROL.md) 的 `assistant handle → Bot 解释/请求预览 → Control 确认执行`，

@@ -5,6 +5,7 @@
 | 查阅内容 | 入口 |
 |---|---|
 | 业务规范与事实来源 | [文档索引](INDEX.md) |
+| 唯一项目架构（现状基线与 R2.3 目标）与产品域 | [项目架构](ARCHITECTURE.md)、[产品架构](PRODUCT_ARCHITECTURE.md) |
 | 共享接口与领域 owner | [API 索引](API_INDEX.md) |
 | 运行诊断与证据采集 | [Runbook](../RUNBOOK.md) |
 | 通用 Agent 入口与原生 CLI 契约 | [`../SKILL.md`](../SKILL.md)、[Tool Reference](TOOL_REFERENCE.md)、`./om --schema` |

@@ -1,28 +1,31 @@
 # 策略架构设计
 
-本文只描述开仓策略架构。全局产品域、模块定义和依赖关系以 [PRODUCT_ARCHITECTURE.md](PRODUCT_ARCHITECTURE.md) 为准。Cash-Secured Put (CSP) / Covered Call (CC) 的召回、数据、筛选、容量和排序细则只以 [candidate_strategy.md](candidate_strategy.md) 为准；本文不复制第二份策略参数。
+本文只描述开仓策略专题边界与兼容契约。**全项目唯一的系统架构、代码分层、模块归属、统一调用规范与 R2.3 演进路线以 [ARCHITECTURE.md](ARCHITECTURE.md) 为准**，产品域与用户任务见 [PRODUCT_ARCHITECTURE.md](PRODUCT_ARCHITECTURE.md)；Cash-Secured Put (CSP) / Covered Call (CC) 的召回、数据、筛选、容量和排序细则只以 [candidate_strategy.md](candidate_strategy.md) 为准，Wheel 双向轮转合同以 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md) 为准；本文不平行定义项目架构，也不复制第二份策略参数。
 
 ## 策略范围
 
-开仓机会监控包含三类产品策略：
+现行活跃开仓机会监控包含三类策略：
 
-- CSP
-- CC
-- Combo Yield（组合收益）
+- CSP（Cash-Secured Put）
+- CC（Covered Call）
+- Wheel（双向轮转选约：Wheel Put / Wheel Call，按权威指派分支触发）
 
-开仓机会监控负责推荐“现在是否值得开仓”。持仓管理负责回答“已有仓位是否应该继续持有、调整或关闭”，不在本文展开。两者共享行情、事件、持仓和成交证据，但策略判断不互相偷换。
+原 **Combo Yield（`sp_lc` / `cc_lp`）已退出活跃开仓扫描、配置与事后组合配对写入**，仅保留历史快照/台账只读回放与在途历史组合结案兼容（见下文「Combo Yield（已退役）」）。
+
+开仓机会监控负责推荐“现在是否值得开仓”。持仓管理负责回答“已有仓位是否存在基础风险告警，或是否应该继续持有、提前止盈、移仓或关闭”，不在本文展开。两者共享行情、事件、持仓和成交证据，但策略判断不互相偷换。
 
 ## 命名与兼容
 
 `insurance_underwriting` 是 CSP / CC 唯一的新开仓策略语义，不是整个开仓域的统一策略。新开仓配置不再接受 `return_first` 或 `short_vol`，也不再接受会改变正式排序的 `score_weights`。
 
-历史 artifact 可为离线开仓研究解释 `return_first` / `short_vol`，但这些兼容语义不能重新进入当前开仓配置或扫描分支。Close Advice 不读取这些 thesis，默认使用 `remaining_yield_capture.v4`，可显式回退至 v3。Combo Yield 仍只有独立开仓策略，不定义组合级退出动作。
+历史 artifact 可为离线开仓研究解释 `return_first` / `short_vol`，但这些兼容语义不能重新进入当前开仓配置或扫描分支。Position Advice（内置 `position-advice`）不读取这些 thesis，止盈默认使用 `remaining_yield_capture.v4`（可显式回退至 `v3`），并与独立判定的 Put 下移 / CC 上滚共用同一插件边界。Combo Yield 开仓策略已退役，不定义组合级退出动作。
 
-| Strategy Family | Opening Profile | Close Profile | Status |
+| Strategy Family | Opening Profile | Close / Position Profile | Status |
 |---|---|---|---|
-| CSP | `insurance_underwriting` | `remaining_yield_capture.v4` | active |
-| CC | `insurance_underwriting` | `remaining_yield_capture.v4` | active |
-| Combo Yield | Combo Yield funding / participation | 无组合级退出；short 腿仅按现行策略独立评估 | opening strategy active |
+| CSP | `insurance_underwriting` | `remaining_yield_capture.v4`（`v3` 可回退）+ 独立 Put 向下移仓 | active |
+| CC | `insurance_underwriting` | `remaining_yield_capture.v4`（`v3` 可回退）+ 独立 Call 上滚 | active |
+| Wheel | `wheel`（按权威指派分支，见 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md)） | 现行持仓建议与基础风险告警 | active |
+| Combo Yield | 原 `sp_lc` / `cc_lp` 组合收益（已退役） | 无组合级退出；历史在途 short 腿仅按现行策略独立评估 | **retired**（仅历史只读与结案兼容） |
 
 ## 通用流水线
 
@@ -67,7 +70,7 @@ checkpoint 门槛保留。历史组合 fixture 仅在临时 SQLite 中重放，�
 
 每次 run 在抓取期权链前先完成一次全局决策：
 
-1. 解析所有模板、标的覆盖项和三类策略要求。
+1. 解析所有模板、标的覆盖项以及现行活跃策略（CSP、CC、Wheel 与已启用的持仓建议）要求。
 2. 每个唯一标的只发现一次 spot 与到期日目录。
 3. 按策略 DTE、strike 和 option side 生成精确到期日并集。
 4. 用真实到期日数量估算 API 调用预算并拆 wave。
@@ -98,17 +101,19 @@ checkpoint 门槛保留。历史组合 fixture 仅在临时 SQLite 中重放，�
 - 历史 `enrich_and_filter_*_short_vol` 开仓别名及对应配置包装已移除，当前开仓只有 underwriting 入口。
 - 历史 `short_vol` 解析只服务离线开仓研究；Close Advice 不消费该配置、字段或结论。
 - 开仓 underwriting 不请求全局 Feishu Holdings 或全局期权上下文；CSP 候选的集中度使用账户级持仓与期权上下文。
-- `yield_enhancement_mode` 已退出活动策略、CLI 和账本写路径；旧 position/open/adjust event 仅在重放时读取，以保持历史风险画像。
-- sealed Combo candidate snapshot 继续接受其既有字段集合，避免改变旧快照 hash；新候选不再生成该 mode 字段。
-- YAML authoring、结构化配置编辑和 runtime JSON 均拒绝旧 `yield_enhancement` 键；活动配置只接受 `combo_yield`。
+- `yield_enhancement_mode` 与 `combo_yield` 均已退出活跃开仓策略、CLI 和账本写路径；旧 position/open/adjust event 仅在历史重放时读取，以保持历史风险画像。
+- 历史封存的 Combo candidate snapshot 继续保留只读 load/validate/expand 兼容，避免改变旧快照 hash；新运行不再生成 Combo 开仓快照。
+- YAML authoring、结构化配置编辑和 runtime JSON 校验均已收紧为硬报错 `CONFIG_ERROR`，**同时拒绝 `combo_yield`、`yield_enhancement` 与 `trade_intake.combo_reconciliation`**（详见 [CONFIGS.md](../CONFIGS.md)）。
 
 不在本轮实现：
 
 - 修改生产 `config.yaml` / `config.us.json` / `config.hk.json`
 
-### 跨期收益与资金占用归因
+### 历史 Combo Yield 跨期收益与资金占用归因（历史只读/结案语义）
 
-Combo Yield 结算维护三种不同语义：真实现金流、canonical economic PnL 和 management
+> 本节仅说明**历史已入账或历史快照回放中的 Combo Yield 语义**；新开仓与新组合配对均已退役。
+
+Combo Yield 历史结算维护三种不同语义：真实现金流、canonical economic PnL 和 management
 attribution。三者不能互相替代。
 
 - Funding Put 收到的 premium 可以为 Participation Call 提供 funding，但不会把 Call premium
@@ -139,10 +144,10 @@ strategy-group PnL，不把 Call 价格变化启发式切分给 Funding cycle �
 ### 执行价口径与时间基准约定
 
 - **单腿开仓（CSP / CC）**：延续耐心限价挂单口径 `sell_limit = ceil_to_tick((bid + ask) / 2)`，并在候选指标中显式暴露 `half_spread_cost`（半价差冲击成本）；Daily Brief 仅在宽价差（`spread_ratio > 20%`）时附一行轻量提醒，窄价差不增加文案噪声。
-- **双腿组合（Combo Yield / CC+LP）与平仓评估**：采用保守盘口可执行口径（卖腿用 `bid`、买腿用 `ask`），不以双腿 `mid` 虚高组合净贷记。
+- **平仓与移仓评估（以及历史双腿组合兼容口径）**：采用保守盘口可执行口径（卖腿用 `bid`、买腿用 `ask`），不以双腿 `mid` 虚高净贷记。
 - **时间基准（`domain/domain/time_conventions.py`）**：
   - 资金占用与年化收益率统一使用自然日 `CALENDAR_DAYS_PER_YEAR = 365.0`；
   - 波动率估计与预期波动幅度（Expected Move）优先使用剩余交易日 `remaining_trading_sessions / 252.0`（`expected_move_time_basis = "trading_sessions_252"`），缺失交易日历时显式降级为 `dte / 365.0`（`calendar_fallback_365`）。
-- **多腿情景与角色护栏**：
-  - `csp_lc` 的 `scenario_score` 计入两腿对称到期盈亏（默认 `(-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5)`，保留 `upside_only_scenario_score` 对照与 `downside_pnl_at_1_sigma` / `downside_pnl_at_2_sigma`）；配对 Call 角色为 `participation_call`（参与腿，非保护腿）。
-  - `cc_lp` 的配对 Put 角色为 `protective_leg_role = "long_put"`（`single_leg_unwind_prohibited = True`），严禁孤立平掉保护腿导致裸露风险。
+- **历史多腿情景与角色护栏（仅限历史 Combo 兼容/回放语义）**：
+  - 历史 `csp_lc` 的 `scenario_score` 计入两腿对称到期盈亏（默认 `(-2.0, -1.0, -0.5, 0.0, 0.5, 1.0, 1.5)`，保留 `upside_only_scenario_score` 对照与 `downside_pnl_at_1_sigma` / `downside_pnl_at_2_sigma`）；配对 Call 角色为 `participation_call`（参与腿，非保护腿）。
+  - 历史 `cc_lp` 的配对 Put 角色为 `protective_leg_role = "long_put"`（`single_leg_unwind_prohibited = True`），用于历史组合持仓解释与风险护栏。

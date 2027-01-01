@@ -1,10 +1,10 @@
 # 富途模拟账户体验扫描 PRD
 
-- **状态**：已实现，待线上 OpenD PoC 验收
+- **状态**：已实现（现行策略范围仅含 CSP / CC，Combo Yield 已从活跃开仓与体验扫描中退役，见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）；待线上 OpenD PoC 验收
 - **日期**：2026-08-27
 - **产品范围**：不依赖模拟账户资产的手动体验扫描
-- **适用策略**：Cash-Secured Put (CSP)、Covered Call (CC)、Combo Yield
-- **明确排除**：Wheel
+- **现行适用策略**：Cash-Secured Put (CSP)、Covered Call (CC)（文中 Combo Yield 章节保留为历史设计记录，当前 `src/application/experience_mode.py` 仅输出 `CSP / CC`）
+- **明确排除**：Wheel、已退役的 Combo Yield 开仓
 - **文档性质**：产品需求；不规定具体代码拆分
 
 本文定义面向富途模拟账户用户的一次性体验模式。该模式只读取 OpenD 行情和账户列表元数据，

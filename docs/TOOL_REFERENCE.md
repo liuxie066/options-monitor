@@ -14,14 +14,14 @@
 源码权威：
 
 - `src/interfaces/cli/main.py`、`src/interfaces/cli/cli_runtime.py`、`src/interfaces/cli/command_spec.py`、`src/interfaces/cli/registry.py`、`src/interfaces/cli/specs/`（原生 CLI 分派、单源命令声明与离线自描述；`schema_registry.py` 保留公共兼容入口）
-- `src/application/agent_tool_registry.py`、`src/application/agent_tools/*`、`src/application/tool_execution.py`（OM 内置 Bot 私有内部模块，不再对外暴露为 CLI Tool Gateway）
+- `src/application/agent_tool_registry.py`、`src/application/agent_tools/*`、`src/application/tool_execution.py`（OM 内部工具注册与执行适配层，不再对外暴露为 CLI Tool Gateway；当前仍由确定性 Control 与部分原生 CLI 处理器内部复用，目标解耦路线见 [ARCHITECTURE.md](ARCHITECTURE.md#31-原生-om-cli-与内部工具耦合)）
 
 ## 统一入口 `om`
 
 | 入口 | 受众 | 作用 |
 |---|---|---|
 | `./om`（配合 `--version` / `--schema` / `--json`） | 人工操作者、外部 Agent、脚本 | 统一原生 CLI：配置、扫描、账本、候选解释、持仓建议、研究、服务与受控升级 |
-| `./om bot`（兼容 `agent`、`assistant`） | 消息入口与内置助手 | 飞书确定性斜杠命令（Control）、只读 `om_chat` Bot 与本机可选 `/prompt`（无本机 `codex` 即关闭） |
+| `./om bot`（兼容 `agent`、`assistant`） | 消息控制面与配置诊断 | 飞书/微信确定性斜杠命令（Control）、操作时间线/Host 诊断、Bot 配置与可选 Linux Mode B 私聊 `/prompt`（旧 `om bot run` / `eval` 与 `om_chat` 进程内模型循环已退役） |
 
 人工任务可先运行 `./om help` 按场景查找，完整参数用 `./om <命令> --help`；外部 Agent 与脚本优先使用 `./om --schema`、`./om <resource> <action> --schema` 与 `--json`。例如 `./om symbols add YOUR_SYMBOL --strategy csp --csp-max-strike YOUR_MAX_STRIKE --json` 默认预演并返回 `source_revision.before_sha256`，确认后追加 `--apply --expected-source-sha256 <before_sha256>` 通过 YAML 配置事务重建快照。绝不应直接手工编辑生成的 `config.us.json` / `config.hk.json`。
 
@@ -417,7 +417,7 @@ bid/ask、Delta、IV 没有独立源时间，不能宣称为精确收盘价或�
 
 `--action` 可选 `close`、`roll_up`、`roll_down`。命令读取经过验证的最新 Daily Brief，不重新扫描或重算经济指标；过期结果保留数据新鲜度，并停止标为当前可操作。Tick 通知在“持仓”内展示每笔旧仓的首选目标、平仓 ask、开仓 bid、strike 调整、扣费净收入和净现金收益率。
 
-主动评估（需安装持仓建议可选包并启用）：
+主动评估（`position-advice` 已内置，需显式启用 `close_advice.enabled: true`）：
 
 ```bash
 ./om position-advice evaluate --config-key us --request-file /path/to/request.json
@@ -518,14 +518,15 @@ JSON 请求必填 `account`、已有 short call 的 `lot_id`、`max_new_expirati
 原生 CLI 与内置消息入口是不同能力面：
 
 - 原生 `./om` CLI（配合 `SKILL.md`）：面向人工与外部 Agent；
-- 内置 Bot（`om_chat`）：私有消费 `agent_tool_registry` 投影的纯读子集回答自由问题；私聊 `/prompt` 与周报后置 AI 分析为仅本机可选能力（无本机 `codex` 即关闭）；
-- Control：飞书确定性斜杠命令（`/positions`、`/status`、`/attribute`、`/confirm` 等）、pending operation、人工确认和审计。
+- 确定性 Control：飞书与微信的确定性斜杠命令（`/positions`、`/status`、`/attribute`、`/confirm` 等）、pending operation、人工确认和审计；
+- 可选 Linux Mode B `/prompt` 与周报后置 AI 分析（`src/application/analysis/`，见 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)）；旧进程内 `om_chat` 对话循环及 `om bot run` / `eval` 已退役；
+- R2.3 目标演进规划彻底退役内部 Bot 定位并解除原生 CLI 对 `agent_tools` / `tool_execution` 的内部依赖，详见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)。
 
 详细边界见：
 
 - [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)
 - [Inbound Control](INBOUND_CONTROL.md)
-- [Bot v2 Design](BOT_DESIGN.md)
+- [Bot Design（历史档案与现行重放/出站权限边界）](BOT_DESIGN.md)
 
 ### `trade_attribution_read`
 

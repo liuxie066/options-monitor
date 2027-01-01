@@ -1,6 +1,8 @@
 # OM Position Sizing 可用性与可解释性优化设计方案（v3 修订稿）
 
-> **文档状态**：方案设计阶段（v3，已吸收首轮独立复核 `docs/reviews/plan-review-20261231-105638.md` 与次轮复审 `docs/reviews/plan-review-20261231-111004.md` 全部意见，待 01/02/04/05 终审；未进入业务代码、测试代码、对客模板或配置实施，未触发任何生产/通知/交易/发布操作）。
+> **文档状态（历史阶段性设计稿）**：本文为基于 `main@371740193`（WU-3/WU-4 之前）的 Position Sizing 可用性与可解释性优化设计稿 v3，保留供设计追溯（文中部分 `src/application/opend_market_snapshot_fetching.py` 与外置插件描述属于该历史基线）。现行权威入口见 [PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md](PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md)、[ARCHITECTURE.md](ARCHITECTURE.md) 与 [INDEX.md](INDEX.md)。
+>
+> **原始记录元数据**：方案设计阶段（v3，已吸收首轮独立复核 `docs/reviews/plan-review-20261231-105638.md` 与次轮复审 `docs/reviews/plan-review-20261231-111004.md` 全部意见，待 01/02/04/05 终审；未进入业务代码、测试代码、对客模板或配置实施，未触发任何生产/通知/交易/发布操作）。
 > **工作树与基线**：`<repo>/.cindy-worktrees/sincere-pasteur` · 分支 `cindy/sincere-pasteur` · 基线 `main@371740193782b39d865e9e222df1904d92390647`（紧邻线上版本 `v4.6.125@09b3c842a` 之后 **2 次合并**：`fe42654cf` PR #1654 与 `371740193` PR #1656；当前工作树除本方案与复核记录外干净，经核查无同目标并发分支或工作树）。
 > **前置背景与跨项目边界**：第一阶段 Mino 已在本地修复 `fetch_us_batch` deadline 重复绑定并通过验收，尚未部署上线；该修复仅消除已知的一类重复绑定故障，不能据此推断未来缺价或上游估值故障已消失。本设计仅覆盖第二阶段 **OM 独立项目** 范围内的优化方案与决策边界，不修改 Mino、不改写 PM 服务端，也不在 OM 内另造第二套估值或风控引擎。
 

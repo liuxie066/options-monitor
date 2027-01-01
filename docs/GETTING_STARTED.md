@@ -125,9 +125,9 @@ om daily-brief latest
 - `om close-advice configure`：按全局默认开关平仓建议（内置于 OM 核心，新装默认关闭；关闭保留历史结果）。`--enabled` 只改全局 `close_advice.enabled`，双向保留市场级显式 `enabled` 覆盖并在预览/应用及回读中列出各市场实际生效状态与覆盖路径；存量实例升级的首次迁移由新升级控制器 `om update apply` 按旧版可用性与逐市场有效配置延续，不靠新装默认值自动激活。
 - `om holdings configure`：为全局持仓风险纳入同机 Portfolio Management 的可选非富途资产。启用 PM 集成需另行确认，再预览来源与批准券商；只接受 loopback 服务地址。关闭不依赖 PM 在线。无需配置旧 Feishu Holdings 表，也不创建 external_holdings 账户。
 - `om wheel`：沿用账户层激活和策略确认。
-- Combo：沿用 `symbols edit` 的 yield_enhancement 高级配置，无第二套总开关。
+- Combo Yield（含旧别名 `yield_enhancement`）：已退出活跃开仓配置与扫描，仅保留历史台账只读回放与在途持仓结案兼容（见 [策略架构](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）。
 
-账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。对外统一使用原生 `om`：外部 Agent / 脚本使用 `om --version`、`om --schema`、`--json`（详见根目录 `SKILL.md`），内置自然语言与斜杠助手用 `om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名）；旧 `om tools` 与 `om-agent` 已对外退役。
+账本、交易审核、研究、诊断包和升级等高级入口仍在 `om help all`。对外统一使用原生 `om`：外部 Agent / 脚本使用 `om --version`、`om --schema`、`--json`（详见根目录 `SKILL.md`），内置确定性斜杠命令、时间线诊断与可选 Linux Mode B `/prompt` 使用 `om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名；旧 `om bot run` / `eval` 与 `om_chat` 对话循环已退役）；旧 `om tools` 与 `om-agent` 已对外退役。
 
 ## 5. 可选：Feishu long-connection
 

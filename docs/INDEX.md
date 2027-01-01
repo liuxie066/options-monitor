@@ -43,15 +43,16 @@
 
 ## 产品与策略
 
-- [Product Architecture](PRODUCT_ARCHITECTURE.md)：目标用户、核心任务、产品约束、待确认取舍，以及产品域、模块责任和依赖。
-- [Strategy Architecture](STRATEGY_ARCHITECTURE.md)：Cash-Secured Put (CSP)、Covered Call (CC)、Combo Yield 的开仓边界。
-- [Strategy Terminology](STRATEGY_TERMINOLOGY.md)：OM 内部策略命名与金融专业术语（Bullish Risk Reversal、Collar、Wheel 等）的对照。
+- [Product Architecture](PRODUCT_ARCHITECTURE.md)：目标用户、核心任务、产品约束、待确认取舍与五个产品域边界（系统分层、模块归属与调用规范见唯一项目架构 [ARCHITECTURE.md](ARCHITECTURE.md)）。
+- [Strategy Architecture](STRATEGY_ARCHITECTURE.md)：Cash-Secured Put (CSP)、Covered Call (CC) 与 Wheel 的现行开仓边界，以及 Combo Yield 退役与历史兼容说明。
+- [Strategy Terminology](STRATEGY_TERMINOLOGY.md)：OM 内部策略命名与金融专业术语（CSP、CC、Wheel 及已退役历史 Combo 术语）的对照。
 - [Candidate Strategy](candidate_strategy.md)：当前候选筛选、排序和 trace。
-- [CLI Product Contract](CLI_REFACTOR_PRD.md)：首次安装、日常管理和命令归属的已确认产品要求；操作说明以 README / Getting Started 为准。
+- [CLI Product Contract](CLI_REFACTOR_PRD.md)：首次安装、日常管理和命令归属的历史/阶段性产品要求（含后续退役边界标注）；现行操作说明以 README / Getting Started / `./om --schema` 为准。
 - [Futu Simulate Account Experience Scan PRD](FUTU_SIMULATE_ACCOUNT_EXPERIENCE_PRD.md)：
-  面向富途模拟账户用户的 CSP、CC、Combo Yield 手动体验模式合同。
+  面向富途模拟账户用户的 CSP、CC 手动体验模式合同（文中 Combo Yield 章节保留为历史设计，现行体验扫描仅含 CSP / CC）。
 - [Opportunity Quality](OPPORTUNITY_QUALITY.md)：扫描质量与人工复盘判定口径。
 - [Notification Experience PRD](OPTION_NOTIFICATION_EXPERIENCE_PRD.md)：已发布的 scheduled report、增量提醒和主动查询合同。
+- [Notification Brief Selection](NOTIFICATION_BRIEF_SELECTION.md)：Daily Brief 独立分区额度、选择顺序与旧配置键迁移的现行合同。
 - [Wheel Strategy PRD](WHEEL_STRATEGY_PRD.md)：当前双向 Wheel 产品合同、Call / Put 分支、共享覆盖和生命周期边界。
 
 ## 技术架构与核心合同
@@ -61,8 +62,8 @@
 
 - [Business Fetch Baseline](BUSINESS_FETCH_BASELINE.md)：指定源码的业务入口取数复用审计与离线耗时；生产测量选择和未覆盖边界。
 
+- [Architecture](ARCHITECTURE.md)：**全项目唯一项目架构权威文档**——按主题同步定义当前实现基线（`v4.6.130` / `main@13a2ad23c`）、R2.3 目标架构（小内核、独立业务模块、选择性内置插件、外部 Agent 经原生 CLI 接入与 Bot 退役路线、统一调用契约、R2.2 42 项与 S1–S3 职责映射、三大核心流程与失败隔离）及分阶段演进收口；未落地设计不代表现行实现或生产状态。
 - [Shared API Index](API_INDEX.md)：按业务能力查共享数据、计算和工作流入口、事实归属、契约、测试及兼容/退役状态；CLI 机器契约使用 `./om --schema`。
-- [Architecture](ARCHITECTURE.md)：技术分层、入口和真实调用链。
 - [Compatibility Freeze](COMPATIBILITY_FREEZE.md)：只修不增的兼容入口、canonical owner 和退出证据。
 - [Required Data Storage Design](REQUIRED_DATA_STORAGE_DESIGN.md)：required-data 预热、规划、投影验证、canonical blob、封存边界和兼容读取合同。
 - [Tick Storage Efficiency Design](TICK_STORAGE_EFFICIENCY_DESIGN.md)：Tick prefetch 摘要投影、opening snapshot 物理编码和历史清理边界。
@@ -78,6 +79,7 @@
 - [Close Advice Contract](CLOSE_ADVICE_CONTRACT.md)：严格止盈平仓、报价证据、状态机与通知边界。
 - [Current Exchange Rate Contract](EXCHANGE_RATE_FACT_DESIGN.md)：当前汇率唯一 owner、运行快照、用途资格及历史现金边界。
 - [Option Performance Design](OPTION_PERFORMANCE_DESIGN.md)：默认已终结期权净收益、对账现金流、开仓批次分析、胜率、收益率与公开入口的当前合同。
+- [Performance Evaluation](PERFORMANCE_EVALUATION.md)：`--basis evaluation` 综合期权绩效评价口径与正常扫描留存验收边界。
 - [Option Cashflow Offline Contract](OPTION_CASHFLOW_OFFLINE_CONTRACT.md)：纯领域复算、独立费用、冻结输入来源与可见性、报告 v3 兼容合同。
 - [Assigned Stock Return Design](ASSIGNED_STOCK_RETURN_DESIGN.md)：assignment 后的正股事实和收益归因。
 - [Portfolio Assignment Scenario Design](PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md)：Put / Call / 全部 short 指派情景的分布来源、报价及资金覆盖实现依据。
@@ -94,10 +96,10 @@
 - [Agent Getting Started](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_GETTING_STARTED.md)：最短原生 `./om` Agent 接入步骤。
 - [Agent Integration](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md)：原生 `./om --schema` / `--json` 契约、内置 Bot 与内部私有工具边界。
 - [Tool Reference](TOOL_REFERENCE.md)：原生 `./om` 机器能力参考、常见排障与边界说明。
-- [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)：原生 `./om` CLI、Control、Bot 与本机可选 `/prompt` 的能力边界。
-- [Inbound Control](INBOUND_CONTROL.md)：确定性 Control、pending operation 和 channel 安全。
-- [Bot PRD](BOT_PRD.md)：Bot产品合同及项目内通用只读助理需求。
-- [Bot / Python runtime / Scene v7](BOT_DESIGN.md)：策略、报错与过滤原因问答，个人记忆、上下文和只读工具合同；历史 Bot 数据保留与 Host schema 迁移边界。
+- [OM Capability Surfaces](OM_AGENT_CAPABILITY_MAP.md)：原生 `./om` CLI、确定性 Control、已退役 `om_chat` 与本机可选 `/prompt` 的现行能力边界。
+- [Inbound Control](INBOUND_CONTROL.md)：确定性 Control、pending operation、channel 安全与现行入站路由边界。
+- [Bot PRD](BOT_PRD.md)：历史 Bot 重建目标档案（旧进程内 LLM Harness 已退役；R2.3 Bot 退役路线见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)）。
+- [Bot / Python runtime / Scene v7](BOT_DESIGN.md)：历史 Bot 模型设计档案（旧 `om_chat` Scene / 工具发现 / `bot run` / `bot migrate` 已退役）及仍生效的入站重放/待发回复权限边界。
 - [维护入口](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_WIKI.md)：规范、源码、检查与运行手册的按需导航。
 - [Session Summary](SESSION_SUMMARY.md)：仅在显式 handoff 时使用的模板。
 
@@ -118,6 +120,9 @@
 
 - [Option Performance v1 Migration](migrations/OPTION_PERFORMANCE_V1_MIGRATION.md)：旧 monthly-income 输出如何映射到当前 Performance；不是 rollback path。
 - [Trade And Position Ledger Redesign](TRADE_POSITION_LEDGER_REDESIGN.md)：已完成重构的兼容指针；当前合同见 Ledger Architecture。
+- [Futu Cash Capacity & Assignment Reserve Plan](FUTU_CASH_CAPACITY_AND_ASSIGNMENT_RESERVE_PLAN.md)：历史阶段实施计划（基线 `d78836119`）；现行合同见 [ASSIGNMENT_CASH_RESERVES.md](ASSIGNMENT_CASH_RESERVES.md) 与 [WITHDRAWAL_RESERVES.md](WITHDRAWAL_RESERVES.md)。
+- [Notification Budget Priority Design](NOTIFICATION_BUDGET_PRIORITY_DESIGN.md)：历史条数预算设计过程（基线 `d920c6250`）；现行配置与选择合同见 [NOTIFICATION_BRIEF_SELECTION.md](NOTIFICATION_BRIEF_SELECTION.md)。
+- [Position Sizing Availability Optimization Design](POSITION_SIZING_AVAILABILITY_OPTIMIZATION_DESIGN.md)：历史阶段性方案设计稿（基线 `371740193`）；现行情景与口径见 [PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md](PORTFOLIO_ASSIGNMENT_SCENARIO_DESIGN.md)。
 
 历史兼容文档只能解释旧 artifact，不能覆盖当前代码行为。
 

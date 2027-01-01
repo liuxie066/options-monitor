@@ -1,6 +1,10 @@
 # OM 人工 CLI 产品方案与重构 PRD
 
-状态：已确认的人工 CLI 产品契约。当前操作入口见 README / Getting Started；实现和目标环境验证分别提供证据。
+状态：阶段性人工 CLI 产品契约（保留历史决策追溯）。当前操作入口与权威契约以 [README](../README.md)、[GETTING_STARTED.md](GETTING_STARTED.md)、[TOOL_REFERENCE.md](TOOL_REFERENCE.md) 及离线 `./om --schema` 为准；后续已落地的重大变更优先覆盖文中旧条款：
+- **外部 CLI Tool Gateway 已退役**：`om tools` 与 `om-agent` 已在 OM #1551 阶段 3 对外退役，统一由原生 `./om --schema` / `--json` 与根目录 `SKILL.md` 替代（见 [COMPATIBILITY_FREEZE.md](COMPATIBILITY_FREEZE.md)）；
+- **旧进程内 Bot 对话入口已退役**：`om bot run` / `eval` 与 `om_chat` 已退役，现行能力面见 [OM_AGENT_CAPABILITY_MAP.md](OM_AGENT_CAPABILITY_MAP.md)，项目架构与 Bot 退役路线统一见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)；
+- **Combo Yield 开仓已退役**：活跃开仓仅 CSP / CC / Wheel，见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md)；
+- **持仓建议内置化与默认关闭**：`position-advice` 已内置，新装默认 `close_advice.enabled: false`，见 [INSTALL.md](INSTALL.md) 与 [CLOSE_ADVICE_CONTRACT.md](CLOSE_ADVICE_CONTRACT.md)。
 
 日常首页只展示可理解的扫描状态、数据时间和下一步，不透传内部原因码、原始异常或配置路径。
 安装失败说明未完成的检查及排障入口；写入预览仍保留目标路径、账户与作用范围，便于确认。
@@ -141,7 +145,7 @@ flowchart TD
 统一入口的调用与输出规则：
 
 - 人工按业务任务调用 `om scan`、`om position-advice evaluate --request-file request.json`；程序使用 `om tools spec`、`om tools run --tool position_advice_evaluate --input-file request.json`。`om bot run --text "评价一下我的持仓"` 是自然语言助手，`om agent` / `om assistant` 兼容 Bot。
-- `om tools` 接入完整现有网关，包括 `spec/run/add-account/edit-account/remove-account`；`om-agent` 继续有效，解析、配置与环境选择、权限、预览确认、审计和业务服务共用，不改名工具或 JSON 字段。详细环境选择见 [Tool Reference](TOOL_REFERENCE.md#参数环境与输出兼容)。
+- 历史规则（已被 OM #1551 阶段 3 退役）：`om tools` 与 `om-agent` 曾作为结构化网关并存，现已对外退役，统一由原生 `./om --schema` 与 `--json` 替代。现行参数、环境与输出契约见 [Tool Reference](TOOL_REFERENCE.md#参数环境与输出契约)。
 - 支持双格式的业务命令使用局部 `--format text|json`。本轮只将持仓建议默认切为人工展示，脚本追加 `--format json` 取得原业务 JSON；网关保留原 JSON envelope。其他命令保留既有格式，不批量改变默认值或将已有 `--format` 改成全局开关。
 - 持仓建议先校验命令参数，再加载实例环境；启动配置错误和业务错误均遵循已选格式（默认/text 为人工失败说明，json 为原错误 envelope），退出码为 2。非法格式、缺必填项及未知选项仍由 argparse 拒绝。
 - `om run trade-intake` 的模块启动入口在装载其他命令依赖前分派；trade 参数注册和 argv 翻译由同一个适配器供完整 CLI 与该入口复用。帮助和解析失败仍由完整 CLI 输出原结果；有效请求只进入一次实例环境并调用原监督器一次。配置发现、账号/恢复参数、确认要求、退出码及 spawn 子进程语义保持；该装载优化不代表生产内存收益已量测。

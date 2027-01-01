@@ -108,11 +108,11 @@ Close Advice 详细固定规则见
 
 ### 消息渠道
 
-飞书与微信各为一个可选安装包，包内同时提供收信和发信能力。配置只在根层
+飞书（`feishu`）与微信（`wechat`）传输实现均已随 OM 内置（`src/adapters/feishu/` 与 `src/adapters/wechat/`），同时提供收信和发信能力（仅飞书长连接入站按需安装可选 SDK `lark-oapi`，见 [Install](docs/INSTALL.md#可选消息渠道)）。配置只在根层
 `channels.feishu` / `channels.wechat_clawbot` 定义，并复制到市场与 Bot 生成快照；
 不使用服务配置或环境变量作为第二套启停开关。每个渠道有三个布尔值：
 `enabled` 总开关、`receive_enabled` 收信及原会话回复、`notify_enabled` 主动通知。
-显式 `channels` 中省略的渠道和字段均为关闭；安装不启用。新初始化配置全部关闭。
+显式 `channels` 中省略的渠道和字段均为关闭；安装或内置不等于启用。新初始化配置全部关闭。
 旧配置无 `channels` 时保留原有显式调用和通知开关语义，不从凭据推断新渠道启用。
 
 `notifications.enabled` 仍是主动通知总停止开关，不控制已授权的原会话回复。
@@ -335,7 +335,7 @@ apply 在持有配置锁、形成全部实际目标后，先复用访问身份�
 独立 build 等操作产生第三状态或目标不可读时，以 `CONFIG_TRANSACTION_RECOVERY_REQUIRED`
 和 `target_state_validation` 阶段拒绝，保留该事务的全部目标及 journal，供操作者核对；先前事务或当前发布已发生的写入仍如实保留在回执中。
 该检查不为独立 build 加锁，也不保证检查后没有并发改写。
-聊天模型切换经 `bot/control/model_operations.py` 调用该事务；CLI 模型 add/use 经 `write_model_config_update` 只写 YAML。
+历史说明：早先聊天模型切换曾经已退役的 `bot/control/model_operations.py` 调用该事务；现行 CLI 模型 `add`/`use` 经 `write_model_config_update` 更新 YAML 并发布快照。
 补齐 CLI 联动不能覆盖手动编辑 YAML，且仍要求助手操作重建无关市场，因此不作为本次方向。
 
 修复落在现有 config YAML 转换/生成与 freshness owner。tick、tick-cron、runtime readiness/status、升级验证

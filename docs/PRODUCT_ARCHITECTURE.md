@@ -1,6 +1,6 @@
 # 产品架构
 
-本文是 `options-monitor` 的产品架构权威说明。它定义产品域、模块责任和模块间依赖关系；具体技术分层见 [ARCHITECTURE.md](ARCHITECTURE.md)，具体开仓策略细节见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md)。
+本文定义 `options-monitor` 的**产品视角边界**：目标用户、核心任务、产品级约束、待确认取舍与五个产品域划分。**全项目唯一的系统架构、代码分层、模块归属（含 R2.2 42 项职责映射）、内置能力目录、统一调用约定与 R2.3 演进路线统一维护在 [ARCHITECTURE.md](ARCHITECTURE.md)**，本文不再平行定义技术架构；具体开仓策略细则见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md)。
 
 ## 目标用户与核心任务
 
@@ -8,8 +8,8 @@
 
 - **目标用户：** 使用富途账户或接入长桥股票、现金、自行做交易决策的期权投资者，在自己的 macOS / Linux 环境安装和运行 OM；不是只服务于开发者个人账户。依据：[README](../README.md)、[安装指南](INSTALL.md)。
 - **首次使用：** 完成一个账户、一个市场和用户自选标的的配置，运行一次扫描，能区分有效候选、合法无候选、证据不足与执行失败，并找到下一步。通知、Bot 和常驻服务可以跳过。依据：[CLI 产品合同](CLI_REFACTOR_PRD.md)。
-- **日常使用：** 监控 CSP / CC / Combo Yield 开仓机会，查看持仓与平仓建议、期权现金流及风险；按需管理账户、标的、通知和运行状态。五个产品域及实现位置见下文；策略范围见 [Strategy Architecture](STRATEGY_ARCHITECTURE.md)。
-- **模拟账户体验：** 用户显式选择的手动体验使用演示容量，结果不代表账户可执行能力；不发送通知或写入权威金融状态。依据：[体验模式产品合同](FUTU_SIMULATE_ACCOUNT_EXPERIENCE_PRD.md)。
+- **日常使用：** 监控 CSP / CC / Wheel 开仓机会（原 Combo Yield 开仓已退役），查看持仓风险告警与止盈/移仓建议、期权现金流及风险；按需管理账户、标的、通知和运行状态。五个产品域边界见下文，代码分层与模块归属见 [ARCHITECTURE.md](ARCHITECTURE.md)；策略范围见 [Strategy Architecture](STRATEGY_ARCHITECTURE.md)。
+- **模拟账户体验：** 用户显式选择的手动体验使用演示容量（现行仅含 CSP / CC），结果不代表账户可执行能力；不发送通知或写入权威金融状态。依据：[体验模式产品合同](FUTU_SIMULATE_ACCOUNT_EXPERIENCE_PRD.md)。
 
 ## 产品约束与需求归属
 
@@ -42,7 +42,7 @@
 4. 配置与控制面
 5. 研究与复盘
 
-数据、证据、外部适配、存储和 domain 规则是横向支撑能力，不作为独立产品域。
+数据、证据、外部适配、存储和领域规则属于系统级横向支撑，其技术分层、端口/适配器准入与 42 项业务职责归属统一见 [ARCHITECTURE.md](ARCHITECTURE.md#1-总体架构方向代码分层与硬性规则) 与 [ARCHITECTURE.md](ARCHITECTURE.md#4-内置插件端口适配与-r22-业务职责映射)，本文仅保留产品域之间的用户任务关系：
 
 ```text
 配置与控制面
@@ -50,12 +50,6 @@
     -> 开仓机会监控
     -> 持仓管理
   -> 研究与复盘
-
-横向支撑能力
-  -> 行情 / RV / event risk / portfolio context / ledger context
-  -> candidate trace / output_runs evidence / SQLite / reports
-  -> OpenD/Futu / Longbridge / Feishu / exchange-rate adapters
-  -> deterministic domain rules
 ```
 
 ## 产品域
@@ -64,16 +58,16 @@
 
 定义：回答“现在是否值得开仓、开什么、哪个候选最优”。
 
-包含策略：
+现行活跃开仓策略：
 
 - Cash-Secured Put (CSP)
 - Covered Call (CC)
-- Combo Yield
+- Wheel（轮转选约，按权威指派形成的活跃分支监控 Call / Put 候选，详见 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md)）
 
 当前状态：
 
-- CSP / CC 已完成本轮 `insurance_underwriting` 语义重构。
-- Combo Yield 产品上属于平行开仓策略，运行编排已从 CSP 模块迁出到独立模块；当前 runtime key 为 `combo_yield`。当前仅支持 `same_expiry_pair`：Funding Put 复用完整 CSP underwriting 结果，再配对同到期、可由 Put 净收入覆盖成本的 Long Call。成本约束统一为 `min_net_credit_retention`，排序以 retention 优先、跨标的以 Funding Put 期间非年化净收益主导；候选写入独立的 run/account 级 sealed snapshot，消费者从 CSV 切换为快照。
+- CSP / CC 已采用 `insurance_underwriting` 语义；Wheel 采用独立的分支投影与选约评估，并通过统一容量分配与普通 CSP / CC 共享物理账户现金和持股覆盖。
+- **Combo Yield（含 `sp_lc` 与 `cc_lp`）已退出活跃开仓扫描、候选快照写入与事后组合配对写入**；活动 `config.yaml` 与 runtime JSON 校验均拒绝 `combo_yield` / `yield_enhancement` / `trade_intake.combo_reconciliation`。仅保留历史快照、台账只读回放、在途历史组合结案及已验证历史外部组合卖腿指派进入 Wheel 的兼容语义（详见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）。
 
 标准生命周期：
 
@@ -88,33 +82,23 @@
 
 - 开仓机会监控只推荐候选，不记录真实成交，不修改持仓账本。
 - 排序用于推荐最优候选，不能替代硬风险阈值。
-- Combo Yield 使用独立的组合腿结构、组合资金关系和组合排序，不再作为 CSP overlay 扩展；仅支持 `same_expiry_pair` 同期两腿，不把不同期限的两腿压成单一组合年化或 scenario 指标。正式排序唯一存在于 domain / seal 时，Daily Brief 只读快照结果。
-- `candidate_pair_id` 标识推荐的两腿，`candidate_occurrence_id` 标识一次候选观察；真实分组 `strategy_group_id` 和成交意图 `pair_intent_id` 独立保存，不能互相回填。没有显式 intent 时只记录单腿，不猜测持仓关系。
-- 基础 CSP / CC 分类与真实关系分别表达：Combo 卖腿计入对应 CSP / CC，买腿独立；Wheel Call 计入 CC。同一 lot 的 Combo 与 Wheel 关系互斥，报告沿用已确认的批次关系。
-- 普通 CC 与 Wheel Call 共用同一账户、同一标的的持股容量，已确认的覆盖和预留同时约束两者。
-  候选扫描失败不释放这些占用；容量证据不可用时，该范围不能承诺新增 CC，正常零额度与证据不可用分别表达。
+- 基础 CSP / CC 分类与真实关系分别表达：Wheel Call 计入 CC；历史已确认 Combo 卖腿计入对应 CSP / CC、买腿独立，同一 lot 的历史 Combo 与 Wheel 关系互斥，报告沿用已确认的批次关系。
+- 普通 CC 与 Wheel Call 共用同一账户、同一标的的持股容量，普通 CSP 与 Wheel Put 共用同一物理账户可用担保现金；已确认的覆盖和预留同时约束两者。候选扫描失败不释放这些占用；容量证据不可用时，该范围不能承诺新增开仓，正常零额度与证据不可用分别表达。
 - 候选在最终数量下不再合格时，撤回其本轮额度，保留其他候选已确定的额度和顺序；不在本轮重新分配释放的容量。
 
-主要实现位置：
-
-- `src/application/pipeline_runtime.py`
-- `src/application/pipeline_watchlist.py`
-- `src/application/symbol_monitoring.py`
-- `src/application/sell_put_steps.py`
-- `src/application/sell_call_steps.py`
-- `domain/domain/insurance_underwriting.py`
-- `domain/domain/engine/candidate_engine.py`
+模块归属、两步额度分配与开仓运行链路见 [ARCHITECTURE.md](ARCHITECTURE.md#62-流程一普通开仓与-wheel-选约) 与 [API_INDEX.md](API_INDEX.md)。
 
 ### 2. 持仓管理
 
-定义：回答“已有仓位是否应该继续持有、关闭、接受指派、被行权或进入生命周期处理”。
+定义：回答“已有仓位是否存在基础到期/指派风险，是否应该继续持有、提前止盈、移仓或进入生命周期处理”。
 
 包含模块：
 
 - Trade Intake
 - Ledger / Position Lots
 - Position Lifecycle
-- Close Advice
+- Core Position Risk Alerts（核心基础持仓风险告警，独立于止盈/移仓开关）
+- Position Advice（内置 `position-advice`：提前止盈、Short Put 向下移仓、Covered Call 上滚，三者独立判定）
 - Position / Income Reports
 
 核心事实模型：
@@ -123,25 +107,17 @@
 trade_events
   -> projection
   -> position_lots
-  -> position context / close advice / reports
+  -> position context / core risk alerts & position advice / reports
 ```
 
 边界：
 
 - Ledger / projection 是持仓事实来源。
 - Feishu `option_positions` 不是 source of truth。
-- Close Advice 是持仓管理能力，不是开仓策略。它只对 short put/call
-  判断严格止盈平仓，不比较新候选，不生成 roll、replace 或 reallocate。
-- 除 `close` 外的可评估持仓统一为 `hold`；证据不全为 `not_evaluable`。
+- Position Advice 是持仓管理能力，不是开仓策略；内置于 `position-advice`（默认 `close_advice.enabled: false`，按需显式开启）。其中提前止盈（G2）支持账本批次与临时手工输入，仅产出 `close` / `hold` / `not_evaluable`；移仓建议（G3）同属该插件但独立计算与输出，仅接受单个未到期有效账本批次（且 CC 上滚前置校验原有 Call 持股覆盖 C2b）。
+- 核心持仓风险告警（G1，实现位于 `domain/domain/position_risk_alerts.py`）独立于 `close_advice.enabled`，关闭持仓建议插件后继续工作，且不建议买卖。
 
-主要实现位置：
-
-- `src/application/ledger/api.py`
-- `domain/domain/ledger/projection.py`
-- `src/application/positions/`
-- `src/application/trades/`
-- `src/application/close_advice_runner.py`
-- `domain/domain/close_advice.py`
+模块归属与持仓/成交运行流程见 [ARCHITECTURE.md](ARCHITECTURE.md#63-流程二持仓建议与基础风险告警) 与 [LEDGER_ARCHITECTURE.md](LEDGER_ARCHITECTURE.md)。
 
 ### 3. 运行与通知
 
@@ -162,8 +138,7 @@ trade_events
 tick
   -> config freshness / schedule guard / OpenD guard
   -> per-account account_run
-      -> required_data prefetch
-      -> event prefetch
+      -> required_data / earnings calendar prefetch
       -> scan pipeline
       -> close advice
   -> notification flow
@@ -177,69 +152,18 @@ tick
 - 通知是结果消费方，不反向影响扫描和 Close Advice 的决策。
 - 有副作用的外部通知、服务变更和持仓写入必须走显式权限边界。
 
-主要实现位置：
-
-- `src/application/multi_account_tick.py`
-- `src/application/account_run.py`
-- `src/application/tick_account_execution.py`
-- `src/application/tick_notification_flow.py`
-- `src/application/healthcheck.py`
-- `src/application/agent_tools/runtime_status_impl.py`
+详细 Tick 编排、事件预热与通知投递架构见 [ARCHITECTURE.md](ARCHITECTURE.md#61-现行运行入口与子流程骨架) 与 [ARCHITECTURE.md](ARCHITECTURE.md#32-入站消息通知投递与-bot-遗留分类处置)。
 
 ### 4. 配置与控制面
 
-定义：负责用户意图、系统默认值、runtime 快照、账户/标的管理，以及原生 CLI / 内置 Bot / Inbound 入口。
+定义：负责用户意图、系统默认值、runtime 快照、账户/标的管理，以及对外操作入口与入站控制边界。
 
-包含模块：
+产品边界：
 
-- `config.yaml` authoring config
-- generated runtime config
-- account / symbol management
-- CLI
-- 私有内部应用工具适配器（供原生 CLI 与内置 Bot 复用，不对外暴露 CLI Tool Gateway）
-- Inbound
-- settings / setup / service operations
-
-配置链路：
-
-```text
-system defaults
-  + config.yaml
-  -> build runtime config
-  -> validate
-  -> tick / scan / close advice / inbound
-```
-
-入口链路：
-
-```text
-./om (Human & External Agents; --version / --schema / --json)
-  -> src.interfaces.cli.main
-  -> application use cases
-
-Feishu / WeChat / Inbound
-  -> channel adapter
-  -> explicit command or permission response -> deterministic Control
-  -> all other text -> Bot Service -> Host -> Agent
-  -> private internal agent_tool_registry / application use cases
-```
-
-边界：
-
-- 原生 CLI 与 Inbound Bot 是入口和控制面，不拥有业务规则。
-- 对外入口统一为 `./om`：人工、外部 Agent 与脚本共用原生命令（`--version` / `--schema` / `--json`，见根目录 `SKILL.md`），内置消息助手用 `./om bot`（`om agent` / `om assistant` 保留 Bot 兼容别名）。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外退役。
+- 配置以 `config.yaml -> build -> runtime JSON` 为唯一人工编辑链；配置默认值集中于配置层，不散落到策略实现形成第二套控制面（详见 [CONFIGS.md](../CONFIGS.md)）。
+- 对外操作入口统一为原生 `./om` CLI（`--version` / `--schema` / `--json`，见根目录 [SKILL.md](../SKILL.md)）；旧外部 CLI Tool Gateway（`./om tools`、`./om-agent`）与旧进程内 `om_chat` 对话循环（`om bot run` / `eval`）已退役。
 - 写路径默认预演，结合乐观锁与明确提交参数控制；二次确认由外部 Agent 承担，OM 只输出客观元数据与预演影响。
-- 配置默认值应集中在配置层，不应散落到策略实现里形成第二套控制面。
-
-主要实现位置：
-
-- `src/application/config_defaults.py`
-- `src/application/config_yaml.py`
-- `src/application/config_validator.py`
-- `src/interfaces/cli/`
-- `src/application/agent_tool_registry.py`（内置 Bot 私有）
-- `src/application/bot/control/`
-- `src/application/inbound/`
+- 原生 CLI、现行确定性入站 Control、可选 Linux Mode B `/prompt`、Bot 遗留边界及 R2.3 去内部 Bot 退役路线统一以 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进) 为准，本文不重复定义技术调用链。
 
 ### 5. 研究与复盘
 
@@ -264,47 +188,25 @@ output_runs / required_data / sealed candidate snapshot / candidate trace
 - 候选判断必须基于 sealed snapshot、trace 和明确的数据缺口，不能从终态候选反推不存在的历史事实。
 - archive pull 默认只生成计划，只有显式 `--write` 才写本地归档；inventory 和 verify 检查本地归档。
 
-主要实现位置：
-
-- `src/application/research/`
-- `src/interfaces/cli/research.py`
-
-## 横向支撑能力
-
-横向支撑能力被多个产品域共享，但不单独构成产品域。
-
-| 支撑能力 | 定义 | 典型消费者 |
-|---|---|---|
-| 行情与 required data | 期权链、quote、DTE、IV、delta、multiplier 等开仓/平仓输入 | 开仓机会监控、Close Advice、Research |
-| Event Risk | 财报、除权等事件快照和状态 | 开仓机会监控、Research |
-| Portfolio / Ledger Context | 现金、正股、锁定股数、position lots、risk view | 开仓机会监控、持仓管理 |
-| Candidate Trace / Run Evidence | 开仓候选拒绝原因、排序证据、运行状态、审计事件 | 原生 `./om` 查询、内置 Bot、Research、排障 |
-| Close Report Evidence | 严格持仓决策、封存输入绑定、report manifest 和运行审计 | Daily Brief、Close Replay、人工查询 |
-| Storage | SQLite、`output_runs`、`output_shared`、reports、state | 全部产品域 |
-| External Adapters | OpenD/Futu、Feishu、exchange rate、subprocess | 运行与通知、数据采集、Inbound |
-| Domain Rules | 确定性策略、账本、通知、调度和 schema 决策 | Application use cases |
+模块归属与启动隔离边界见 [ARCHITECTURE.md](ARCHITECTURE.md#61-现行运行入口与子流程骨架)。
 
 ## 当前实现边界
 
-当前已对齐：
+技术架构基线（`v4.6.130` / `main@13a2ad23c`）、内置 7 项能力目录、端口与适配器布局、R2.2 42 项职责映射以及 R2.3 目标演进路线统一维护在 [ARCHITECTURE.md](ARCHITECTURE.md)，此处仅保留产品面范围边界摘要：
 
-- CSP / CC 的开仓语义已经从 `short_vol` 转为 `insurance_underwriting`。
-- 开仓配置不再接受 `strategy=short_vol`。
-- Combo Yield 已有独立开仓编排模块，不再由 `sell_put_steps.py` 拥有组合收益的 trace、summary 和 alert 决策；Funding Put 仍通过显式依赖复用 CSP underwriting。
-- 已有两腿（含历史错期组合）可用精确 lot id 原子登记 `pair_intent_id` 和共享 `strategy_group_id`，不做启发式匹配。
-- Close Advice 默认使用 `remaining_yield_capture.v4`，可显式回退至 v3。Delta 用于 v4 风险分级和临期持有保护。止盈不读取 `short_vol` thesis、事件或集中度。
-- Research 与生产执行保持分离。
+- CSP / CC 开仓语义已统一为 `insurance_underwriting`，不再接受 `strategy=short_vol`。
+- **Combo Yield（`sp_lc` / `cc_lp`）开仓扫描与事后组合配对写入已正式退役**，活动配置拒绝 `combo_yield`、`yield_enhancement` 与 `trade_intake.combo_reconciliation`，仅保留历史只读与在途结案兼容。
+- Position Advice 止盈默认使用 `remaining_yield_capture.v4`（可回退 `v3`），并与独立移仓建议共用内置 `position-advice`；核心持仓风险告警独立运行；Research 与生产执行保持分离。
 
 产品边界：
 
 ```text
-opening strategies
-  -> sell_put
-  -> covered_call
-  -> combo_yield
+opening strategies (active)
+  -> sell_put (CSP)
+  -> covered_call (CC)
+  -> wheel (Wheel Put / Wheel Call)
+  (retired opening: combo_yield — read-only history & settlement compat only)
 
 position management
-  -> ledger / lifecycle / close_advice / reports
+  -> ledger / lifecycle / core risk alerts / position_advice (close, roll_down, roll_up) / reports
 ```
-
-Combo Yield 详细开仓策略、authoring/runtime key、内部模块和函数名已对齐。旧 `yield_enhancement` 只存在于历史 ledger/artifact 的只读解释边界；活动配置、策略和账本写路径均不再接受或生成旧字段。

@@ -22,9 +22,9 @@ Native CLI discovery and invocation examples:
 
 Implementation ownership:
 - Native CLI dispatcher & machine schema: `src/interfaces/cli/main.py`, `src/interfaces/cli/cli_runtime.py`, `src/interfaces/cli/command_spec.py`, `src/interfaces/cli/registry.py`, `src/interfaces/cli/specs/`, and compatibility facade `src/interfaces/cli/schema_registry.py`
-- Internal Bot-private tool definitions: `src/application/agent_tools/<domain>.py`
-- Internal Bot-private registry & execution adapter: `src/application/agent_tool_registry.py`, `src/application/tool_execution.py`
-- Internal Bot write permission gate: `src/application/agent_tools/permissions.py`
+- Internal tool definitions & adapters (currently reused by deterministic Control and several native CLI handlers; planned for decoupling in [ARCHITECTURE.md](ARCHITECTURE.md#31-原生-om-cli-与内部工具耦合)): `src/application/agent_tools/<domain>.py`
+- Internal registry & execution adapter: `src/application/agent_tool_registry.py`, `src/application/tool_execution.py`
+- Internal write permission gate: `src/application/agent_tools/permissions.py`
 - Response contract & runtime config helpers: `src/application/agent_tool_contracts.py`, `src/application/agent_tool_config.py`
 - Runtime config initialization/account mutation helpers: `src/application/config_yaml_init.py`, `src/application/config_yaml_accounts.py`
 - Runtime tick is not a separate single-account / multi-account split. The live chain is `./om run tick` -> `src.application.multi_account_tick.run_tick`; pass one account for single-account execution or multiple accounts for multi-account execution.
@@ -72,8 +72,10 @@ Errors are normalized to stable codes such as:
 
 The canonical `project` toolset provides `project_context` (configuration/account
 and resource navigation) and `project_files` (list, literal search and paged read).
-The Bot Scene exposes both through the existing catalog; no shell, SQL, code
-execution or source-editing tool is added.
+These two internal tools remain excluded from the public `./om --schema` surface
+(`excluded_internal_tools: ["project_context", "project_files"]`; historically
+projected into the retired `om_chat` Scene); no shell, SQL, code execution, or
+source-editing tool is exposed.
 
 For `resource=project`, `list` returns only the requested directory's immediate
 allowed children, with `kind=file|directory`. Directory names have no trailing
@@ -235,7 +237,7 @@ intended SSH source; pruning still rechecks current source identity and both cop
 
 ## Inbound Remote Messages
 
-Human-facing names are `om bot` and `om channel feishu`. Legacy `assistant` / `inbound` aliases remain compatible; internal configuration keys are unchanged.
+Human-facing names are `om bot`, `om channel feishu`, and `om channel wechat-clawbot`. Legacy `assistant` / `inbound` aliases remain compatible; internal configuration keys are unchanged.
 
 Use `./om bot handle` when a remote messaging gateway needs to send user text into OM:
 
@@ -243,19 +245,23 @@ Use `./om bot handle` when a remote messaging gateway needs to send user text in
 ./om bot handle --text '/positions sy' --sender ou_xxx --channel feishu --message-id msg_xxx
 ```
 
-This is a controlled Inbound Bot message entrypoint, not a shell bridge. It performs sender allowlist checks, message
-idempotency, and SQLite audit. Explicit commands and pending-operation replies
-enter deterministic Control; every other message enters the single read-first
-`om_chat` Bot Scene when `bot.enabled` is true. Private `/prompt` and weekly
-post-analysis remain local-only optional capabilities (disabled when host `codex`
-is absent). Bot gets canonical pure-read tools selected by its scene from the
-internal Bot-private registry. Portfolio queries follow
-`portfolio_management.enabled`; no extra Bot toolset switch is required. Bot may request one validated deterministic Control
-preview; it cannot confirm, cancel, apply, or receive direct notification,
-config-write, ledger/trade, broker-write, service-control, or upgrade tools.
+This is a controlled Inbound message entrypoint, not a shell bridge. It performs sender allowlist checks, message
+idempotency, and SQLite audit. Explicit slash commands and pending-operation replies
+enter deterministic Control; strict private direct `/prompt <question>` enters the
+optional Linux + systemd Mode B analysis sandbox (`src/application/analysis/`,
+see [OM_PHASE1B_PRODUCTION_BASELINE.md](OM_PHASE1B_PRODUCTION_BASELINE.md)); other
+private text returns fixed help text (`UNKNOWN_PRIVATE_HELP_TEXT`) and non-private
+text is silently ignored. The legacy in-process `om_chat` LLM loop and
+`request_control_preview` meta-tool have been retired.
+`portfolio_management.enabled` gates only the two retained PM read operations;
+no extra Bot toolset switch exists. Optional `/prompt` analysis cannot confirm,
+cancel, apply, or receive direct notification, config-write, ledger/trade,
+broker-write, service-control, or upgrade tools. For the R2.3 target direction
+to phase out internal Bot while keeping notification channels and authorized
+business callbacks, see [ARCHITECTURE.md](ARCHITECTURE.md#32-入站消息通知投递与-bot-遗留分类处置).
 
-The Host persists structured conversation memory, durable runs, cancellation,
-durable run events, cancellation, and an idempotent reply outbox.
+The Host store (`src/application/bot/host_store.py`) persists durable runs,
+cancellation state, durable run events, and an idempotent reply outbox.
 These are Host governance mechanisms, not additional business-routing layers.
 
 Remote channels require:
@@ -354,8 +360,8 @@ Default service safety posture:
 
 `./om --schema` 与 `./om <resource> [action] --schema` 严格离线运行，不读取本地 `.env` 或用户运行记录，输出原生命令契约与 `side_effects` 元数据。`legacy_compat_entries` 为空，`excluded_internal_tools` 明确列出仅限内置 Bot 私有的 `project_context` 与 `project_files`。
 
-## 内置 Bot 私有工具门禁
+## 内部工具注册与写门禁边界
 
-`src/application/tool_execution.py`、`src/application/agent_tool_registry.py` 与 `src/application/agent_tools/*` 仅作为 OM 内置 Bot 与内部应用适配器的私有模块保留，不再作为外部 CLI Tool Gateway 暴露。内部写门禁仍由 `src/application/agent_tools/permissions.py` 与 `OM_AGENT_ENABLE_WRITE_TOOLS` 守护，内置 Bot 只消费纯读工具子集。
+`src/application/tool_execution.py`、`src/application/agent_tool_registry.py` 与 `src/application/agent_tools/*` 已不再作为外部 CLI Tool Gateway 暴露，目前作为内部模块仍被确定性 Control 与部分原生 CLI 处理器复用（目标解耦路线见 [ARCHITECTURE.md](ARCHITECTURE.md#31-原生-om-cli-与内部工具耦合)）。内部写门禁仍由 `src/application/agent_tools/permissions.py` 与 `OM_AGENT_ENABLE_WRITE_TOOLS` 守护。
 
 OpenClaw cron/readiness/profile workflows are retired from the public contract.

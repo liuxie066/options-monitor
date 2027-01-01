@@ -1,6 +1,6 @@
 # Bot / Python runtime / Scene v7
 
-> 历史设计。通用 Bot 模型入口已关闭，旧自研 Harness 兼容壳/工具/场景/记忆/迁移模块已移除；群聊插件仍依赖共享模型传输。模式 B 分析沙箱基线见 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)。
+> **历史设计档案（适用范围说明）**：通用 Bot 进程内模型对话入口（`om_chat` Scene、`om bot run` / `eval`、`om bot migrate`）及旧自研 Harness 壳/工具/场景/记忆/迁移模块均已退役，原 `group-query-bot` 插件亦已退役（`src/application/bot/runtime.py::request_model` 当前在 `src/` 中无活跃生产调用方）。本文仅「原消息重放与待发回复权限」与「保留边界」中的历史数据留存原则仍具现行参考价值，其余章节保留为历史设计档案；**全项目唯一的架构分层、模块归属、现行入口与 R2.3 Bot 退役路线统一见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)**，另见 [OM_AGENT_CAPABILITY_MAP.md](OM_AGENT_CAPABILITY_MAP.md)、[INBOUND_CONTROL.md](INBOUND_CONTROL.md) 与 [Phase 1b 生产基线](OM_PHASE1B_PRODUCTION_BASELINE.md)。
 
 当前组合入口：外部 CLI Tool Gateway（`./om tools`、`./om-agent`）已退役，外部调用统一使用原生 `./om` CLI（见 [`SKILL.md`](../SKILL.md)）；内置 Bot 私有内部工具注册表（`src/application/agent_tool_registry.py`）共 45 个内部工具、30 个纯读工具，组合工具仅保留 `portfolio_assignment_scenario` 和 `portfolio_greeks_stress`。`portfolio_query`、`portfolio_pnl_bridge`、`portfolio_cash_bridge` 已正式退役，Bot Control 与诊断清单同样不暴露这些入口。下文 29 工具 Scene 与模型发现机制是历史设计，不代表当前可用能力。
 
@@ -16,7 +16,7 @@ Control 的真人查询回复使用业务名称与中文状态，保留账本口
 
 `runtime.py` 直接使用现有 Python Chat Completions / Responses 适配器。没有历史上下文的首轮默认使用原生 `tool_choice=required` 要求一次工具调用；Host 对独立数字+P/C 简写或完整 put/call 词片段（如“腾讯put”“NVDA call”“卖put”）显式允许先澄清；明确的解释、过滤原因和报错查询仍优先读取，工具名单本身不改变默认值。已有上下文的追问由模型判断是否需要重读。Host 校验参数和固定范围，调用原有 OM 工具，返回脱敏结果；模型随后直接给出正文。没有 Pi 子进程、IPC、答案提交工具、claims 或证据编号准入。
 
-工具由现有 registry 与各领域 `TOOLS` 定义；Scene 按 [`om_chat.scene.json`](../src/application/bot/om_chat.scene.json) 的 `tool_selection.names` 投影 29 个业务只读工具，覆盖项目、诊断、报告、标的解析及组合读取。`position_advice_read` 不在本次清单内，`preview_notification` 和 `portfolio_cash_bridge` 仍退役。`option_positions_read` 保留原有 `action=events` 投影。渠道场景按身份追加 `bot_memory`，Control 仍按既有条件追加预览工具。工具继续拥有账户、配置、历史快照、分页和真实状态判断；Bot 不重新计算历史筛选结果。
+工具由现有 registry 与各领域 `TOOLS` 定义；历史 Scene 曾按已移除：`src/application/bot/om_chat.scene.json` 的 `tool_selection.names` 投影 29 个业务只读工具，覆盖项目、诊断、报告、标的解析及组合读取。`position_advice_read` 不在本次清单内，`preview_notification` 和 `portfolio_cash_bridge` 仍退役。`option_positions_read` 保留原有 `action=events` 投影。渠道场景按身份追加 `bot_memory`，Control 仍按既有条件追加预览工具。工具继续拥有账户、配置、历史快照、分页和真实状态判断；Bot 不重新计算历史筛选结果。
 
 ## 工具发现模式
 
@@ -143,7 +143,7 @@ worker 显式复制 ContextVar；应用在自身预算内保留已完成结果�
 
 旧 `pi_sessions.sqlite3`、迁移回执、备份和未知历史目录作为历史数据保留；新版不读取、重写、删除或自动转换这些数据，也不依据旧 Pi 回执决定 release 清理。未知历史目录及备份默认保留；含 `output_shared` 历史状态的 Python 发布目录也不自动删除。保留旧发布不等于允许重新激活旧 Node 运行时。
 
-`om bot migrate --host-db ...` 仅检查或迁移现有 Host schema，保留显式 `--dry-run` / `--apply` 和 apply 前 writer 停止要求；不再接受 `--pi-db`，也不导入旧 Pi 会话。 已完成的历史回执保持原样；未完成且含旧 Pi 清单的混合迁移会在打开数据库前拒绝，保留现场并要求操作者恢复，不能由新版直接标记为完成。
+历史命令 `om bot migrate --host-db ...`（现已从 CLI 移除）曾仅用于检查或迁移既有 Host schema，不接受 `--pi-db` 也不导入旧 Pi 会话；已完成的历史回执与未完成旧 Pi 混合迁移现场仍按“不自动转换、由操作者独立核对恢复”原则保留。
 
 ## 原消息重放与待发回复权限
 

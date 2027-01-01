@@ -25,10 +25,7 @@
 文件缺失或没有可解析列（零字节、纯空白）时失败，不生成提醒/变化报告，也不更新前次快照。
 含列头、零数据行的 CSV 仍是合法空结果；前次快照允许缺失或无列内容，表示尚无比较基线。
 
-Combo Yield 摘要及 canonical processor row 保留现有 `combo_yield_rank_key` 的排序输入，
-包括两腿 open interest、`put_assignment_margin_pct` 和原始 `annualized_net_credit_yield`。
-手工告警在各优先级内沿用该 owner 的排序，经过 summary CSV 不改变同等级候选顺序；
-不同优先级仍先按告警等级分组，缺失字段沿用原排序键的默认语义。
+历史说明（Combo Yield 开仓与 `combo_yield_rank_key` 已退役，见 `docs/public_surface_retirements.json` 与 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）：手工兼容告警与历史快照读取不再生成新的 Combo Yield 候选，仅保留历史只读与在途结案兼容。
 
 手工 compact CC 正文用同一已解析整数可卖数量生成标记及数量行：明确可卖 0 张时显示黄色标记，
 并保留上游以“当前”或“所需”开头的限制备注；其余 CC 沿用原有标记及省略备注的简约布局。
@@ -38,7 +35,7 @@ Combo Yield 摘要及 canonical processor row 保留现有 `combo_yield_rank_key
 
 以下生产核继续演进，但不得再建平行实现：
 
-- Candidate Engine、Cash-Secured Put (CSP) / Covered Call (CC) / Combo Yield steps；
+- Candidate Engine、Cash-Secured Put (CSP) / Covered Call (CC) / Wheel steps（原 Combo Yield 开仓 steps 已退役）；
 - Daily Brief service、repository、renderer；
 - ledger commands、queries、projection；
 - trade intake / lifecycle（migration 与 backfill 除外）；
@@ -91,5 +88,5 @@ account 子进程配置权威只绑定
 - 物理移除根目录 `om-agent`、旧网关包 `src.interfaces.agent`（含 `__init__` 与 `cli`）、旧安装脚本 `install_agent_plugin.sh` 与发布附件 `om-agent-spec.json`，并在 `docs/public_surface_retirements.json` 完成公开面退役登记。
 - 外部 Agent、人工与脚本统一通过原生 `./om` CLI（离线 `./om --version` / `./om --schema` / `./om <cmd> --schema` / `--json`）及仓库根目录 `SKILL.md` 交互；发布附件切换为 `om-schema.json`。
 - 调用已退役的 `./om tools ...` 在运行环境发现之前离线返回退出码 `2`：`--schema` 统一走 `handle_schema_request` 返回单一 `UNKNOWN_COMMAND` JSON；普通 `tools` 命令在 `--json` / `--format json` 下返回单一 `COMMAND_RETIRED` JSON，非 JSON 模式写 stderr。
-- 飞书确定性斜杠命令（`src/application/bot/control/`）与本机可选 `/prompt`（`src/application/analysis/`，无本机 `codex` 即关闭）完整保留；`agent_tool_registry` / `execute_tool` / `agent_tools/`（含 `project_context`、`project_files`）明确定位并收口为 OM 内置 Bot 私有内部模块，不对外作为 CLI Tool Gateway 暴露。
+- 飞书/微信确定性斜杠命令（`src/application/bot/control/`）与可选 Linux Mode B `/prompt`（`src/application/analysis/`）保留；`agent_tool_registry` / `execute_tool` / `agent_tools/`（含 `project_context`、`project_files`）不再对外作为 CLI Tool Gateway 暴露，目前作为内部模块仍由确定性 Control 与部分原生 CLI 处理器复用，目标解耦与退役路线见 [ARCHITECTURE.md](ARCHITECTURE.md#3-外部入口原生-cli入站通道与-bot-遗留演进)。
 - 跨版本升级迁移边界：已发布的旧控制器内部仍依赖 `om-agent` / `om-agent-spec.json`，无法直接由旧实例原地跨入阶段 3+；首次跨界须按 `docs/RELEASE_PROCESS.md` 约定由独立目录中的新控制器执行 `./om update apply`，受管实例确认无需回滚后再由操作者手动清理 `~/.local/bin/om-agent`。
