@@ -11,6 +11,14 @@ from ._common import _finite_float, _wheel_abs_delta_bounds
 from .events import _positive_int
 
 
+def _delta_reason_code(candidate: Mapping[str, Any]) -> str | None:
+    raw = candidate.get("delta_reason_code")
+    if not isinstance(raw, str):
+        return None
+    text = raw.strip()
+    return text or None
+
+
 def evaluate_wheel_call_cost_floor(
     *,
     strike: Any,
@@ -86,8 +94,12 @@ def evaluate_wheel_call_candidate(
     multiplier = _finite_float(result.get("multiplier"))
     hk = is_hk_symbol(batch.get("symbol"))
     delta = _finite_float(result.get("delta"))
-    if hk and result.get("delta_reason_code"):
+    delta_reason = _delta_reason_code(result)
+    if delta_reason is not None:
         delta = None
+        unavailable.append(delta_reason)
+    elif delta is None:
+        unavailable.append("delta_unavailable")
     strike = _finite_float(result.get("strike"))
     spot = _finite_float(result.get("spot"))
     net_premium_per_contract = _finite_float(
@@ -105,7 +117,6 @@ def evaluate_wheel_call_candidate(
     min_abs_delta, max_abs_delta = _wheel_abs_delta_bounds(wheel_policy)
     for field, value in (
         ("multiplier_unavailable", multiplier),
-        ("delta_unavailable", delta),
         ("strike_unavailable", strike),
         ("spot_unavailable", spot),
         ("candidate_net_premium_unavailable", net_premium_per_contract),
@@ -239,8 +250,12 @@ def evaluate_wheel_put_candidate(
     multiplier = _finite_float(result.get("multiplier"))
     hk = is_hk_symbol(branch.get("symbol"))
     delta = _finite_float(result.get("delta"))
-    if hk and result.get("delta_reason_code"):
+    delta_reason = _delta_reason_code(result)
+    if delta_reason is not None:
         delta = None
+        unavailable.append(delta_reason)
+    elif delta is None:
+        unavailable.append("delta_unavailable")
     strike = _finite_float(result.get("strike"))
     spot = _finite_float(result.get("spot"))
     net_premium_per_contract = _finite_float(
@@ -264,7 +279,6 @@ def evaluate_wheel_put_candidate(
     min_abs_delta, max_abs_delta = _wheel_abs_delta_bounds(wheel_policy)
     for field, value in (
         ("multiplier_unavailable", multiplier),
-        ("delta_unavailable", delta),
         ("strike_unavailable", strike),
         ("spot_unavailable", spot),
         ("candidate_net_premium_unavailable", net_premium_per_contract),

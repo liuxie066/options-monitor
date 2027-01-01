@@ -138,8 +138,14 @@ def test_daily_brief_cross_earnings_alternative_and_partial_cone_copy() -> None:
                 "currency": "USD",
             },
             "event_risk": {
-                "status": "ready",
-                "has_event": False,
+                "user_state": "confirmed_none",
+                "reliable": True,
+                "coverage": {
+                    "earnings": "complete",
+                    "earnings_hard": "complete",
+                    "earnings_soft": "complete",
+                },
+                "events": [],
                 "nonblocking_events": [],
                 "blocking_events": [],
             },

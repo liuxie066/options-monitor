@@ -173,8 +173,9 @@ class ShardReceipt:
     @pytest.hookimpl(optionalhook=True)
     def pytest_testnodedown(self, node, error):
         self.workers += 1
-        receipt = node.workeroutput.get("ci_collection")
-        if error or receipt is None:
+        workeroutput = getattr(node, "workeroutput", None)
+        receipt = workeroutput.get("ci_collection") if isinstance(workeroutput, dict) else None
+        if error or not isinstance(receipt, tuple) or len(receipt) != 2:
             self.errors.append("worker failed or omitted collection receipt")
             return
         full, selected = receipt

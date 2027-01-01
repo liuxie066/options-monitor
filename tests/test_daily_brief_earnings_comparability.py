@@ -255,7 +255,7 @@ def test_refresh_and_existing_transitions(tmp_path, before_event, after_event, e
 
 
 @pytest.mark.parametrize("options,state", [
-    ({"failure": "soft"}, "confirmed_none"), ({"failure": "all"}, "unknown"),
+    ({"failure": "soft"}, "unknown"), ({"failure": "all"}, "unknown"),
     ({"symbol": "AAPL"}, "confirmed_none"), ({"expiry": "2026-08-28"}, "confirmed_none"),
     ({"corrupt": {"source": "other"}}, "unknown"),
     ({"corrupt": {"policy_version": "legacy"}}, "unknown"),
@@ -297,7 +297,8 @@ def test_strict_scope_rejects_bad_shapes_without_relaxing_original_state(tmp_pat
     else:
         assert "evidence_snapshot_hash" not in risk
     if "earnings_hard_coverage_status" in changes or "earnings_soft_coverage_status" in changes:
-        assert risk["user_state"] == "confirmed_none"
+        assert risk["user_state"] == "unknown"
+        assert risk["reliable"] is False
 
 
 @pytest.mark.parametrize("window", [6, "6", "006"])
