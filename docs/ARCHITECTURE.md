@@ -729,4 +729,4 @@ flowchart TB
 - 共享源码入口与事实归属：[API_INDEX.md](API_INDEX.md)
 - 外部 Agent 原生 CLI 单一入口：[SKILL.md](../SKILL.md) 与 [TOOL_REFERENCE.md](TOOL_REFERENCE.md)
 - 现行能力面、控制面与 Bot 历史档案：[OM_AGENT_CAPABILITY_MAP.md](OM_AGENT_CAPABILITY_MAP.md)、[INBOUND_CONTROL.md](INBOUND_CONTROL.md)、[BOT_DESIGN.md](BOT_DESIGN.md)
-- 静态边界与门禁规范：[GUARDRAILS.md](GUARDRAILS.md)
+- 静态边界与门禁规范：[GUARDRAILS.md](https://github.com/liuxie066/options-monitor/blob/main/docs/GUARDRAILS.md)
