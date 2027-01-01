@@ -84,12 +84,14 @@ def setup_service(monkeypatch):
     rows = [_position(account="sample", lot_id="old", expiration=OLD_EXPIRY)]
     cfg = {"accounts": ["sample"], "portfolio": {"account": "sample", "broker": "富途"},
         "close_advice": {"enabled": True}}
+    from test_market_data_provider import _FixtureOptionChainPort, _FixtureQuotePort
     monkeypatch.setattr(service, "_read_holdings", lambda **_: deepcopy(rows))
-    monkeypatch.setattr(service, "resolve_market_data_provider", lambda _: provider)
+    monkeypatch.setattr(service, "resolve_market_quote_port", lambda *_a, **_kw: _FixtureQuotePort(provider))
+    monkeypatch.setattr(service, "resolve_option_chain_port", lambda *_a, **_kw: _FixtureOptionChainPort(provider))
     monkeypatch.setattr(service, "position_advice_plugin_status", lambda _: "available")
     monkeypatch.setattr(service, "require_position_advice_plugin", lambda: policy)
     monkeypatch.setattr(service, "assert_quality_allows", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(service, "rate_limited_opend_call", lambda **kwargs: kwargs["call"]())
+    monkeypatch.setattr(service, "rate_limited_market_call", lambda **kwargs: kwargs["call"]())
     monkeypatch.setattr("socket.create_connection", lambda *_args, **_kwargs: pytest.fail("unexpected network"))
     return provider, rows, cfg
 

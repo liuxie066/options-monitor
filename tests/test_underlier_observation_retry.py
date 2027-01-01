@@ -291,13 +291,19 @@ def test_prefill_and_required_data_debug_preserve_retry_evidence(tmp_path, clock
     )
     monkeypatch.setattr(prefetch, "freeze_required_data_planning_identity", lambda **_kwargs: identity)
     monkeypatch.setattr(futu_gateway, "build_ready_futu_quote_gateway", lambda **_kwargs: gateway)
+    real_get_obs = snapshots.get_underlier_observations_opend
     monkeypatch.setattr(
-        prefetch,
-        "get_underlier_observations_opend",
-        lambda gateway, codes, **kwargs: fetch(
-            tmp_path,
-            gateway,
-            codes=codes,
+        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
+        lambda gw, codes, **kwargs: real_get_obs(
+            gw,
+            codes,
+            market="US",
+            base_dir=tmp_path,
+            snapshot_limit=OpenDEndpointRateLimit(window_sec=30, max_calls=60, max_wait_sec=30),
+            snapshot_batch_size=2,
+            monotonic=lambda: gw.clock.now,
+            now_utc=lambda: NOW,
+            rate_limited_call=gw.limited,
             stop_monotonic=kwargs["stop_monotonic"],
             diagnostics=kwargs["diagnostics"],
         ),
@@ -310,8 +316,8 @@ def test_prefill_and_required_data_debug_preserve_retry_evidence(tmp_path, clock
         snapshot_batch_size=2,
         spot_observation_cache=cache,
     )
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *_args, **_kwargs: pytest.fail("must reuse observation"))
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: pytest.fail("must reuse observation"))
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
     bundle = planning.build_required_data_fetch_plan(
         base=tmp_path,
         required_data_dir=tmp_path,
@@ -352,7 +358,7 @@ def test_prefill_preserves_failure_and_skipped_observations_without_refetch(tmp_
     monkeypatch.setattr(
         futu_gateway, "build_ready_futu_quote_gateway", fail if failure == "gateway" else lambda **_kwargs: gateway
     )
-    monkeypatch.setattr(prefetch, "get_underlier_observations_opend", lambda *_args, **kwargs: fail())
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *_args, **kwargs: fail())
     cache = {}
     prefetch._prefill_spot_observation_cache(
         symbol_cfgs=[{"symbol": "NVDA", "fetch": {"source": "futu"}, "sell_put": {"enabled": True}}],

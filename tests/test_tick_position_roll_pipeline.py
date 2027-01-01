@@ -80,7 +80,8 @@ def _scheduled(tmp_path, monkeypatch, pipeline, *, option_type="put", shares=100
 
     monkeypatch.setattr(short_put_roll, "_read_holdings", forbidden)
     monkeypatch.setattr(short_put_roll, "load_account_portfolio_context", forbidden)
-    monkeypatch.setattr(short_put_roll, "resolve_market_data_provider", forbidden)
+    monkeypatch.setattr(short_put_roll, "resolve_market_quote_port", forbidden)
+    monkeypatch.setattr(short_put_roll, "resolve_option_chain_port", forbidden)
 
     def fetch(self, request, **kwargs):
         self.calls.append(("fetch", request))

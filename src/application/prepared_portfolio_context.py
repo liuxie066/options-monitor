@@ -22,8 +22,7 @@ from src.application.account_config import (
     normalize_account_label,
 )
 from src.application.config_loader import resolve_data_config_path
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context
-from src.application.broker_provider import resolve_broker_portfolio_provider
+from src.application.provider_admission import require_broker_portfolio_port
 from src.application.plugin_runtime import PluginUnavailableError
 from src.application.portfolio_assignment_scenario import prepare_position_sizing_evidence
 from src.application.portfolio_context_service import (
@@ -48,7 +47,7 @@ from functools import partial
 from src.application.payload_helpers import readable_json_bytes as _json_file_bytes
 from src.application.current_fx_run import load_run_fx_snapshot
 from src.application.runtime_trigger_context import resolve_tick_deadline, tick_subprocess_env
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.exchange_rates import (
     project_exchange_rate_snapshot,
 )
@@ -503,9 +502,9 @@ def _load_prepared_portfolio_context_artifacts(
     # Current execution supplies config; offline historical readers validate frozen receipts only.
     if expected_runtime_config is not None:
         try:
-            resolve_broker_portfolio_provider(
-                dict(expected_runtime_config), account=expected_account,
-                futu_provider=fetch_futu_portfolio_context,
+            require_broker_portfolio_port(
+                dict(expected_runtime_config),
+                account=expected_account,
             )
         except PluginUnavailableError as exc:
             raise PreparedPortfolioContextError(str(exc)) from exc
@@ -757,9 +756,7 @@ def run_worker(request_path: Path) -> int:
             account=account,
         )
         source = source_plan.requested_source
-        resolve_broker_portfolio_provider(
-            cfg, account=account, futu_provider=fetch_futu_portfolio_context,
-        )
+        require_broker_portfolio_port(cfg, account=account)
         fx_hash = request.get("fx_snapshot_sha256")
         if fx_hash is not None:
             fx_snapshot, sealed_hash = load_run_fx_snapshot(base=base, run_id=run_id)
@@ -776,7 +773,6 @@ def run_worker(request_path: Path) -> int:
                 log=logs.append,
                 runtime_config=cfg,
                 portfolio_source=str(source),
-                fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
                 required_position_asset_types=("stock",),
                 exchange_rate_cache_path=base / "output_shared" / "state" / "rate_cache.json",
                 **({"exchange_rate_observation": fx_observation} if fx_hash is not None else {}),

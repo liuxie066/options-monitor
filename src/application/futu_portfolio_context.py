@@ -17,9 +17,9 @@ from domain.domain.fetch_source import is_futu_fetch_source, normalize_fetch_sou
 from src.infrastructure.futu_gateway import (
     build_ready_futu_broker_gateway,
     build_ready_futu_quote_gateway,
-    check_fetch_control,
 )
-from src.infrastructure.futu_dataframe import futu_dataframe_records
+from src.infrastructure.fetch_control import check_fetch_control
+from src.infrastructure.tabular_records import dataframe_records
 from src.application.futu_quote_routing import resolve_futu_quote_route
 from src.application.futu_option_terms import _enrich_option_contract_terms
 from src.application.futu_position_book import evaluation_position_receipt, evidence_digest
@@ -277,7 +277,7 @@ def _dedup_balance_rows(
 def _rows(data: Any, *, strict: bool = False) -> list[dict[str, Any]]:
     if hasattr(data, "to_dict"):
         try:
-            recs = futu_dataframe_records(data)
+            recs = dataframe_records(data)
             if isinstance(recs, list):
                 if strict and any(not isinstance(row, dict) for row in recs):
                     raise ValueError("provider response contains malformed rows")
@@ -479,58 +479,13 @@ def _extract_net_cash_power(row: Mapping[str, Any]) -> dict[str, float]:
 
 
 def infer_futu_portfolio_settings(cfg: Mapping[str, Any] | Any, *, account: str | None = None) -> dict[str, Any]:
-    if not isinstance(cfg, Mapping):
-        return {}
+    from src.application.broker_identity import infer_futu_broker_settings_offline
 
-    # Build the base from portfolio.futu and fill only missing connection keys
-    # from a Futu symbol fetch. Account settings then override individual keys.
-    portfolio_cfg = cfg.get("portfolio")
-    out: dict[str, Any] = {}
-    if isinstance(portfolio_cfg, Mapping):
-        raw = portfolio_cfg.get("futu")
-        if isinstance(raw, Mapping):
-            out.update(dict(raw))
-
-    symbols = cfg.get("symbols") or cfg.get("watchlist") or []
-    if isinstance(symbols, list):
-        for item in symbols:
-            if not isinstance(item, Mapping):
-                continue
-            fetch = item.get("fetch")
-            if not isinstance(fetch, Mapping):
-                continue
-            src = normalize_fetch_source(fetch.get("source", "opend"))
-            if not is_futu_fetch_source(src):
-                continue
-            for key in (
-                "host",
-                "port",
-                "trd_env",
-                "acc_id",
-                "trd_market",
-                "cash_currency",
-            ):
-                if out.get(key) in (None, "") and fetch.get(key) not in (None, ""):
-                    out[key] = fetch.get(key)
-            if out.get("host") and out.get("port") and out.get("trd_env"):
-                break
-
-    account_key = normalize_account(account) if account else ""
-    if account_key:
-        account_settings = cfg.get("account_settings")
-        acc_cfg = (
-            account_settings.get(account_key)
-            if isinstance(account_settings, Mapping)
-            else None
-        )
-        futu_cfg = acc_cfg.get("futu") if isinstance(acc_cfg, Mapping) else None
-        if isinstance(futu_cfg, Mapping):
-            for key, value in futu_cfg.items():
-                if value not in (None, ""):
-                    out[str(key)] = value
-    if out.get("trd_env") not in (None, ""):
-        out["trd_env"] = _resolve_trd_env(out.get("trd_env"))
-    return out
+    return infer_futu_broker_settings_offline(
+        cfg,
+        account=account,
+        allow_shared_portfolio_in_multi_account=True,
+    )
 
 
 def _filter_rows_for_account_ids(
@@ -543,24 +498,24 @@ def _filter_rows_for_account_ids(
         return []
     out: list[dict[str, Any]] = []
     for row in rows:
-        row_env = _row_trd_env(row)
-        if trd_env and row_env and row_env != trd_env:
+        if not isinstance(row, Mapping):
             continue
-        acc_id = str(
-            _pick(
-                row,
-                "acc_id",
-                "account_id",
-                "trade_acc_id",
-                "trd_acc_id",
-                "accID",
-            )
-            or ""
-        ).strip()
-        if not acc_id:
+        row_envs = {
+            str(row.get(k) or "").strip().upper()
+            for k in ("trd_env", "trdEnv", "trade_env", "tradeEnv", "environment")
+            if str(row.get(k) or "").strip()
+        }
+        if len(row_envs) > 1 or (trd_env and row_envs and any(e != trd_env for e in row_envs)):
+            continue
+        row_accs = {
+            str(row.get(k) or "").strip()
+            for k in ("acc_id", "account_id", "futu_account_id", "trade_acc_id", "trd_acc_id", "accID")
+            if str(row.get(k) or "").strip()
+        }
+        if not row_accs:
             out.append(row)
             continue
-        if acc_id not in account_ids:
+        if len(row_accs) > 1 or any(a not in account_ids for a in row_accs):
             continue
         out.append(row)
     return out
@@ -957,6 +912,226 @@ def verified_shared_funding(balance_rows, *, account, account_id, environment, o
         return None
 
 
+def fetch_futu_daily_cash_flows(
+    gateway: Any,
+    *,
+    physical_account_id: str,
+    environment: str,
+    clearing_date: str,
+    deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> list[dict[str, Any]]:
+    """Read and validate one clearing day's Futu cash flows with strict scope checks."""
+    from src.application.broker_identity import normalize_broker_environment
+    from src.infrastructure.tabular_records import dataframe_records
+    from src.ports.errors import PortDataInvalidError
+
+    check_fetch_control(deadline, cancelled)
+    expected_acc = str(physical_account_id or "").strip()
+    expected_env = normalize_broker_environment(environment)
+    day = str(clearing_date or "").strip()
+    if not expected_acc or not day:
+        raise PortDataInvalidError(
+            "physical_account_id and clearing_date are required for cash flows",
+            provider="futu",
+        )
+    controls = {
+        k: v
+        for k, v in (("deadline", deadline), ("cancelled", cancelled))
+        if v is not None
+    }
+    rows = gateway.get_cash_flows(
+        acc_id=expected_acc,
+        trd_env=expected_env,
+        clearing_date=day,
+        **controls,
+    )
+    if hasattr(rows, "to_dict"):
+        rows = dataframe_records(rows)
+    if not isinstance(rows, list):
+        raise PortDataInvalidError(
+            f"cash_flow_invalid_response:{day}:{type(rows).__name__}",
+            provider="futu",
+        )
+    validated: list[dict[str, Any]] = []
+    for item in rows:
+        if not isinstance(item, Mapping):
+            raise PortDataInvalidError(
+                f"cash_flow_invalid_row:{day}:{type(item).__name__}",
+                provider="futu",
+            )
+        row = dict(item)
+        row_accs = {
+            str(row.get(k) or "").strip()
+            for k in ("acc_id", "account_id", "futu_account_id")
+            if str(row.get(k) or "").strip()
+        }
+        if row_accs and (len(row_accs) > 1 or any(a != expected_acc for a in row_accs)):
+            raise PortDataInvalidError(
+                f"cash_flow_scope_conflict:{day}:account_mismatch:{','.join(sorted(row_accs))}",
+                provider="futu",
+            )
+        row_envs = {
+            str(row.get(k) or "").strip().upper()
+            for k in ("trd_env", "environment")
+            if str(row.get(k) or "").strip()
+        }
+        if row_envs and (len(row_envs) > 1 or any(e != expected_env for e in row_envs)):
+            raise PortDataInvalidError(
+                f"cash_flow_scope_conflict:{day}:trd_env_mismatch:{','.join(sorted(row_envs))}",
+                provider="futu",
+            )
+        row_day = str(row.get("clearing_date") or "").strip()[:10]
+        if row_day and row_day != day:
+            raise PortDataInvalidError(
+                f"cash_flow_scope_conflict:{day}:clearing_date_mismatch:{row_day}",
+                provider="futu",
+            )
+        validated.append(row)
+    return validated
+
+
+def fetch_futu_fresh_cash_balance(
+    gateway: Any,
+    *,
+    cfg: Mapping[str, Any],
+    account: str,
+    physical_account_id: str,
+    environment: str,
+    currency: str = "CNH",
+    observed_at: str | None = None,
+    require_unmixed_raw: bool = True,
+    deadline: float | None = None,
+    cancelled: Callable[[], bool] | None = None,
+) -> dict[str, Any]:
+    """Withdrawal-only fresh Futu balance read with signed pending_asset validation."""
+    from src.application.broker_identity import normalize_broker_environment
+    from src.application.withdrawal_reserve import pending_cash_component
+
+    check_fetch_control(deadline, cancelled)
+    expected_acc = str(physical_account_id or "").strip()
+    expected_env = normalize_broker_environment(environment)
+    controls = {
+        k: v
+        for k, v in (("deadline", deadline), ("cancelled", cancelled))
+        if v is not None
+    }
+    raw_rows = _query_rows_for_account_ids(
+        gateway,
+        "get_account_balance",
+        [expected_acc],
+        trd_env=expected_env,
+        currency=currency,
+        refresh_cache=True,
+        **controls,
+    )
+    if not isinstance(raw_rows, list):
+        raise ValueError("current funds unavailable")
+    raw_row_count = len(raw_rows)
+    def _validate_balance_row_identity(row: Mapping[str, Any]) -> None:
+        row_accs = {
+            str(row.get(k) or "").strip()
+            for k in ("acc_id", "account_id", "futu_account_id", "trade_acc_id", "trd_acc_id", "accID")
+            if str(row.get(k) or "").strip()
+        }
+        if row_accs and (len(row_accs) > 1 or any(a != expected_acc for a in row_accs)):
+            raise ValueError("current funds account mismatch")
+        row_envs = {
+            str(row.get(k) or "").strip().upper()
+            for k in ("trd_env", "trdEnv", "trade_env", "tradeEnv", "environment")
+            if str(row.get(k) or "").strip()
+        }
+        if row_envs and (len(row_envs) > 1 or any(e != expected_env for e in row_envs)):
+            raise ValueError("current funds environment mismatch")
+
+    if require_unmixed_raw:
+        if raw_row_count != 1:
+            raise ValueError("current funds unavailable")
+        sole = raw_rows[0]
+        if not isinstance(sole, Mapping):
+            raise ValueError("current funds unavailable")
+        _validate_balance_row_identity(sole)
+    filtered = _filter_rows_for_account_ids(raw_rows, {expected_acc}, trd_env=expected_env)
+    if len(filtered) != 1:
+        raise ValueError("withdrawal funds snapshot unavailable")
+    _validate_balance_row_identity(filtered[0])
+    effective_observed_at = observed_at or datetime.now(timezone.utc).isoformat()
+    pending_value = pending_cash_component(filtered)
+    context = build_futu_portfolio_context(
+        balance_rows=filtered,
+        position_rows=[],
+        account=account,
+        cash_source_observed_at=effective_observed_at,
+        futu_account_id=expected_acc,
+        broker_account_identifiers=[expected_acc],
+        trd_env=expected_env,
+        capacity_market=str((cfg.get("_resolved") or {}).get("market", "us"))
+        if isinstance(cfg.get("_resolved"), Mapping)
+        else "us",
+    )
+    return {
+        "balance_rows": filtered,
+        "raw_row_count": raw_row_count,
+        "cash_source_observed_at": effective_observed_at,
+        "pending_asset": pending_value,
+        "portfolio_context": context,
+        "cash_balance_reliable": context.get("cash_balance_reliable") is True,
+    }
+
+
+class _FutuWithdrawalPortfolioPort:
+    """Narrow non-owning BrokerPortfolioPort view over an already-ready Futu gateway."""
+
+    broker_id = "futu"
+
+    def __init__(self, gateway: Any) -> None:
+        self._gateway = gateway
+
+    def fetch_daily_cash_flows(
+        self,
+        *,
+        physical_account_id: str,
+        environment: str,
+        clearing_date: str,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> list[dict[str, Any]]:
+        return fetch_futu_daily_cash_flows(
+            self._gateway,
+            physical_account_id=physical_account_id,
+            environment=environment,
+            clearing_date=clearing_date,
+            deadline=deadline,
+            cancelled=cancelled,
+        )
+
+    def fetch_fresh_cash_balance(
+        self,
+        *,
+        cfg: Mapping[str, Any],
+        account: str,
+        physical_account_id: str,
+        environment: str,
+        currency: str = "CNH",
+        observed_at: str | None = None,
+        require_unmixed_raw: bool = True,
+        deadline: float | None = None,
+        cancelled: Callable[[], bool] | None = None,
+    ) -> Mapping[str, Any]:
+        return fetch_futu_fresh_cash_balance(
+            self._gateway,
+            cfg=cfg,
+            account=account,
+            physical_account_id=physical_account_id,
+            environment=environment,
+            currency=currency,
+            observed_at=observed_at,
+            require_unmixed_raw=require_unmixed_raw,
+            deadline=deadline,
+            cancelled=cancelled,
+        )
+
+
 def fetch_futu_portfolio_context(
     *,
     cfg: Mapping[str, Any] | Any,
@@ -1010,35 +1185,30 @@ def fetch_futu_portfolio_context(
         )
         from src.application.withdrawal_reserve import observe as observe_withdrawals
 
+        portfolio_port = _FutuWithdrawalPortfolioPort(gateway)
         balance_count = len(balance_rows)
         balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)
         cash_observed_at = datetime.now(timezone.utc).isoformat()
 
         def refresh_withdrawal_funds():
             nonlocal balance_rows, balance_count, cash_observed_at
-            balance_rows = _query_rows_for_account_ids(
-                gateway, "get_account_balance", account_ids, trd_env=trd_env,
-                currency="CNH", refresh_cache=True, **controls,
+            fresh = portfolio_port.fetch_fresh_cash_balance(
+                cfg=cfg,
+                account=account,
+                physical_account_id=str(physical_account_id),
+                environment=trd_env,
+                currency="CNH",
+                require_unmixed_raw=False,
+                **controls,
             )
-            balance_count = len(balance_rows)
-            balance_rows = _filter_rows_for_account_ids(balance_rows, account_ids, trd_env=trd_env)
-            if len(balance_rows) != 1:
-                raise ValueError("withdrawal funds snapshot unavailable")
-            cash_observed_at = datetime.now(timezone.utc).isoformat()
-            refreshed = build_futu_portfolio_context(
-                balance_rows=balance_rows, position_rows=[], account=account,
-                cash_source_observed_at=cash_observed_at, futu_account_id=str(physical_account_id),
-                broker_account_identifiers=account_ids, trd_env=trd_env,
-                capacity_market=str(cfg.get("_resolved", {}).get("market", "us")),
-            )
-            from src.application.withdrawal_reserve import pending_cash_component
-
-            pending_cash_component(balance_rows)
-            return refreshed.get("cash_balance_reliable") is True
+            balance_rows = list(fresh["balance_rows"])
+            balance_count = int(fresh.get("raw_row_count", len(balance_rows)))
+            cash_observed_at = str(fresh["cash_source_observed_at"])
+            return fresh.get("cash_balance_reliable") is True
 
         withdrawal_summary = observe_withdrawals(
             cfg=cfg, account=account, account_id=physical_account_id,
-            environment=trd_env, gateway=gateway, controls=controls, persist=write_cache if persist_withdrawals is None else persist_withdrawals,
+            environment=trd_env, gateway=portfolio_port, controls=controls, persist=write_cache if persist_withdrawals is None else persist_withdrawals,
             funds_usable=len(balance_rows) == 1, refresh_funds=refresh_withdrawal_funds,
         )
         check_fetch_control(deadline, cancelled)

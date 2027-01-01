@@ -54,6 +54,7 @@ from src.application.trades.settlement_observation import (
     build_settlement_observation_collector,
 )
 from src.application.trades.settlement_attempts import (
+    CALLER_CONTROL_EXCEPTIONS,
     SETTLEMENT_COLLECTOR_CONTRACT_VERSION,
     SettlementAttemptOutcome,
     SETTLEMENT_OBSERVATION_CONTEXT_KEY,
@@ -519,14 +520,30 @@ def _bind_lifecycle_timing_with_quote_gateway(
     *,
     lifecycle_case: dict[str, Any],
     contract_metadata: dict[str, Any],
-    quote_gateway: Any | None,
+    quote_gateway: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None,
     now_ms: int,
     apply_changes: bool,
 ) -> dict[str, Any]:
-    if quote_gateway is None:
+    active_quote_session = quote_session
+    lazy_open_error: str | None = None
+    if active_quote_session is None and quote_port is not None and quote_session_opener is not None:
+        try:
+            active_quote_session = quote_session_opener()
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
+        except Exception as exc:
+            active_quote_session = None
+            lazy_open_error = f"{type(exc).__name__}: {exc}"
+    if quote_port is not None and active_quote_session is not None:
+        pass
+    elif quote_gateway is None:
         raise RuntimeError(
-            str(quote_dependency_error or "").strip()
+            lazy_open_error
+            or str(quote_dependency_error or "").strip()
             or "Futu quote dependency is unavailable"
         )
     expiration = date.fromisoformat(
@@ -539,11 +556,20 @@ def _bind_lifecycle_timing_with_quote_gateway(
         or contract_metadata.get("market")
         or ""
     ).strip().upper()
-    calendar_result = quote_gateway.get_trading_days_with_receipt(
-        market=market,
-        start=calendar_start,
-        end=calendar_end,
-    )
+    if quote_port is not None and active_quote_session is not None:
+        raw_cal = quote_port.get_trading_days(
+            active_quote_session,
+            market=market,
+            start=calendar_start,
+            end=calendar_end,
+        )
+        calendar_result = raw_cal.to_dict() if hasattr(raw_cal, "to_dict") else raw_cal
+    else:
+        calendar_result = quote_gateway.get_trading_days_with_receipt(
+            market=market,
+            start=calendar_start,
+            end=calendar_end,
+        )
     if (
         not isinstance(calendar_result, dict)
         or not bool(calendar_result.get("coverage_complete"))
@@ -575,13 +601,18 @@ def _retry_missing_timing_policies_for_due_candidates(
     repo: Any,
     *,
     candidates_by_id: dict[str, dict[str, Any]],
-    quote_gateway: Any | None,
+    quote_gateway: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None,
     now_ms: int,
 ) -> bool:
-    if quote_gateway is None:
+    if quote_gateway is None and not (
+        quote_port is not None and (quote_session is not None or quote_session_opener is not None)
+    ):
         return False
-    rebound_any = False
+    eligible: list[tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]] = []
     for candidate in candidates_by_id.values():
         if isinstance(candidate.get("timing_policy"), dict):
             continue
@@ -599,12 +630,29 @@ def _retry_missing_timing_policies_for_due_candidates(
         )
         if not isinstance(pending_metadata, dict) or not pending_metadata:
             continue
+        eligible.append((lifecycle_case, derived_summary, pending_metadata, case_status))
+    if not eligible:
+        return False
+    active_quote_session = quote_session
+    if active_quote_session is None and quote_port is not None and quote_session_opener is not None:
+        try:
+            active_quote_session = quote_session_opener()
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
+        except Exception:
+            return False
+    if quote_gateway is None and active_quote_session is None:
+        return False
+    rebound_any = False
+    for lifecycle_case, derived_summary, pending_metadata, case_status in eligible:
         try:
             _bind_lifecycle_timing_with_quote_gateway(
                 repo,
                 lifecycle_case=dict(lifecycle_case),
                 contract_metadata=dict(pending_metadata),
                 quote_gateway=quote_gateway,
+                quote_port=quote_port,
+                quote_session=active_quote_session,
                 quote_dependency_error=quote_dependency_error,
                 now_ms=int(now_ms),
                 apply_changes=True,
@@ -632,6 +680,8 @@ def _retry_missing_timing_policies_for_due_candidates(
                     public_transition=None,
                 )
             rebound_any = True
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
         except Exception:
             continue
     return rebound_any
@@ -644,6 +694,9 @@ def ensure_lifecycle_timing_after_intake(
     result: dict[str, Any],
     gateway: Any | None = None,
     quote_gateway: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None = None,
     now_ms: int,
     apply_changes: bool,
@@ -681,10 +734,15 @@ def ensure_lifecycle_timing_after_intake(
                 lifecycle_case=lifecycle_case,
                 contract_metadata=contract_metadata,
                 quote_gateway=quote_gateway,
+                quote_port=quote_port,
+                quote_session=quote_session,
+                quote_session_opener=quote_session_opener,
                 quote_dependency_error=quote_dependency_error,
                 now_ms=int(now_ms),
                 apply_changes=apply_changes,
             )
+        except CALLER_CONTROL_EXCEPTIONS:
+            raise
         except Exception as exc:
             failure = {
                 "schema_version": "lifecycle_timing_binding_result.v1",
@@ -750,6 +808,11 @@ def reconcile_due_lifecycle_cases_for_source(
     gateway: Any | None = None,
     broker_gateway: Any | None = None,
     quote_gateway: Any | None = None,
+    trade_history_port: Any | None = None,
+    portfolio_port: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None = None,
     trd_env: str = "REAL",
     now_ms: int,
@@ -774,6 +837,11 @@ def reconcile_due_lifecycle_cases_for_source(
             gateway=gateway,
             broker_gateway=broker_gateway,
             quote_gateway=quote_gateway,
+            trade_history_port=trade_history_port,
+            portfolio_port=portfolio_port,
+            quote_port=quote_port,
+            quote_session=quote_session,
+            quote_session_opener=quote_session_opener,
             quote_dependency_error=quote_dependency_error,
             trd_env=trd_env,
             now_ms=now_ms,
@@ -806,6 +874,11 @@ def _reconcile_due_lifecycle_cases_for_source(
     gateway: Any | None = None,
     broker_gateway: Any | None = None,
     quote_gateway: Any | None = None,
+    trade_history_port: Any | None = None,
+    portfolio_port: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     quote_dependency_error: str | None = None,
     trd_env: str = "REAL",
     now_ms: int,
@@ -851,6 +924,11 @@ def _reconcile_due_lifecycle_cases_for_source(
                     gateway=gateway,
                     broker_gateway=broker_gateway,
                     quote_gateway=quote_gateway,
+                    trade_history_port=trade_history_port,
+                    portfolio_port=portfolio_port,
+                    quote_port=quote_port,
+                    quote_session=quote_session,
+                    quote_session_opener=quote_session_opener,
                     quote_dependency_error=quote_dependency_error,
                     futu_account_ids=account_ids,
                     trd_env=trd_env,
@@ -903,6 +981,9 @@ def _reconcile_due_lifecycle_cases_for_source(
         repo,
         candidates_by_id=candidates_by_id,
         quote_gateway=effective_quote_gateway,
+        quote_port=quote_port,
+        quote_session=quote_session,
+        quote_session_opener=quote_session_opener,
         quote_dependency_error=quote_dependency_error,
         now_ms=int(now_ms),
     ):
@@ -2028,6 +2109,8 @@ def _reconcile_due_lifecycle_cases_for_source(
                                 or ""
                             ).strip() or None
                     lease_error = lease_guard.renew_now()
+                except CALLER_CONTROL_EXCEPTIONS:
+                    raise
                 except Exception as exc:
                     if provider_start_error is not None:
                         lease_error = provider_start_error

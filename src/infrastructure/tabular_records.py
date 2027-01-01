@@ -1,9 +1,13 @@
-"""Convert Futu SDK frames without per-column pandas row iteration."""
+"""Convert tabular DataFrame objects to plain record dicts lazily."""
 
 from __future__ import annotations
 
 from math import copysign
 from typing import Any, Iterator
+
+
+__all__ = ["dataframe_records"]
+
 
 def _object_rows(frame: Any) -> Iterator[list[Any]]:
     # Bound temporary boxed arrays and row lists while building the records.
@@ -15,10 +19,11 @@ def _object_rows(frame: Any) -> Iterator[list[Any]]:
         yield from frame.iloc[start:start + batch_size].to_numpy(dtype=object).tolist()
 
 
-def futu_dataframe_records(frame: Any) -> list[dict[str, Any]]:
+def dataframe_records(frame: Any) -> list[dict[str, Any]]:
     import numpy as np
     import pandas as pd
     from pandas.api.types import is_extension_array_dtype
+
     if not isinstance(frame, pd.DataFrame) or not len(frame.columns) or not frame.columns.is_unique:
         return frame.to_dict(orient="records")
     dtypes = frame.dtypes

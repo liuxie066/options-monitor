@@ -1031,8 +1031,7 @@ def test_get_portfolio_context_materializes_futu_account(monkeypatch, tmp_path: 
     cfg_path = _write_healthcheck_config(tmp_path, cfg=_public_cfg_with_futu("portfolio.runtime.json", market="hk"), file_name="config.hk.json")
     monkeypatch.setattr(pipeline_context, "_persist_source_snapshot", lambda *_args: None)
     monkeypatch.setattr(
-        pipeline_context,
-        "fetch_futu_portfolio_context",
+        "src.application.futu_portfolio_context.fetch_futu_portfolio_context",
         lambda **_kwargs: {
             "filters": {"broker": "富途", "account": "user1"},
             "cash_by_currency": {"HKD": 10000.0},
@@ -1369,7 +1368,7 @@ def _assigned_stock_refresh_case(monkeypatch, tmp_path, *, elapsed_ms=1000, outc
 
     monkeypatch.setattr(operations_impl, "datetime", Clock)
     monkeypatch.setattr(opend_market_snapshot_fetching, "datetime", Clock)
-    monkeypatch.setattr(assigned_stock_quotes, "build_ready_futu_quote_gateway", gateway)
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", gateway)
     _patch_agent_tool_dependencies(monkeypatch, refresh_assigned_stock_quotes=refresh)
     case.facts = lambda: {
         "trade_events": ledger_api.trade_event_log(repo),

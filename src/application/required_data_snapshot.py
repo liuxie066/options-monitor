@@ -1674,6 +1674,55 @@ def _validate_physical_binding(
     expected: Mapping[str, Any],
     subject: str,
 ) -> None:
+    expected_route_key = str(expected.get("route_key") or "").strip()
+    if expected_route_key:
+        actual_source = _normalize_source(observed.get("source"))
+        expected_source = _normalize_source(expected.get("source"))
+        if not actual_source or not expected_source or actual_source != expected_source:
+            raise SourceReceiptError(
+                f"required-data {subject} physical binding mismatch"
+            )
+        actual_route_key = str(observed.get("route_key") or "").strip()
+        if subject == "operational fetch policy":
+            if not actual_route_key:
+                raise SourceReceiptError(
+                    f"required-data {subject} physical binding is invalid"
+                )
+            if actual_route_key != expected_route_key:
+                raise SourceReceiptError(
+                    f"required-data {subject} physical binding mismatch"
+                )
+        else:
+            if actual_route_key:
+                if actual_route_key != expected_route_key:
+                    raise SourceReceiptError(
+                        f"required-data {subject} physical binding mismatch"
+                    )
+            else:
+                has_legacy_addr = (
+                    bool(str(observed.get("host") or "").strip())
+                    and isinstance(observed.get("port"), int)
+                    and not isinstance(observed.get("port"), bool)
+                )
+                if not has_legacy_addr:
+                    raise SourceReceiptError(
+                        f"required-data {subject} physical binding is invalid"
+                    )
+        if "host" in expected and "port" in expected:
+            actual_port = observed.get("port")
+            expected_port = expected.get("port")
+            if (
+                isinstance(actual_port, bool)
+                or not isinstance(actual_port, int)
+                or isinstance(expected_port, bool)
+                or not isinstance(expected_port, int)
+                or str(observed.get("host") or "").strip() != str(expected.get("host") or "").strip()
+                or actual_port != expected_port
+            ):
+                raise SourceReceiptError(
+                    f"required-data {subject} physical binding mismatch"
+                )
+        return
     actual_port = observed.get("port")
     expected_port = expected.get("port")
     if (

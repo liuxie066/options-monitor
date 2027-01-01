@@ -9,7 +9,7 @@ from typing import Any, Callable
 from domain.domain.fetch_source import is_futu_fetch_source, resolve_symbol_fetch_source
 from domain.domain.symbol_identity import symbol_market
 from domain.domain.tool_boundary import normalize_tool_execution_payload
-from src.infrastructure.opend_retcodes import classify_opend_error
+from src.application.provider_admission import is_market_rate_limit_error
 
 
 DispatchFn = Callable[[dict[str, Any]], dict[str, Any]]
@@ -80,7 +80,7 @@ def _extract_opend_rate_limit_items(payload: dict[str, Any], *, symbol: str | No
     out: list[dict[str, Any]] = []
     seen: set[tuple[str, str, str, str, str]] = set()
     for candidate in candidates:
-        if not isinstance(candidate, dict) or not classify_opend_error(candidate).is_rate_limit:
+        if not isinstance(candidate, dict) or not is_market_rate_limit_error(candidate):
             continue
         if candidate is payload and has_nested_detail:
             continue
@@ -107,7 +107,7 @@ def _extract_opend_rate_limit_items(payload: dict[str, Any], *, symbol: str | No
 
 
 def _is_rate_limit_detail_candidate(payload: dict[str, Any]) -> bool:
-    if not isinstance(payload, dict) or not classify_opend_error(payload).is_rate_limit:
+    if not isinstance(payload, dict) or not is_market_rate_limit_error(payload):
         return False
     if str(payload.get("expiration") or "").strip():
         return True
@@ -121,9 +121,9 @@ def _has_nested_rate_limit_items(payload: dict[str, Any]) -> bool:
         if not isinstance(items, list):
             continue
         for item in items:
-            if isinstance(item, dict) and classify_opend_error(item).is_rate_limit:
+            if isinstance(item, dict) and is_market_rate_limit_error(item):
                 return True
-            if not isinstance(item, dict) and classify_opend_error({"message": str(item or "")}).is_rate_limit:
+            if not isinstance(item, dict) and is_market_rate_limit_error({"message": str(item or "")}):
                 return True
     return False
 

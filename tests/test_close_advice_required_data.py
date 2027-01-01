@@ -486,8 +486,7 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
     )
     symbol_cfg = merged["symbols"][0]
     monkeypatch.setattr(
-        planning,
-        "get_underlier_spot",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
         lambda *_args, **_kwargs: 110.0,
     )
     monkeypatch.setattr(
@@ -495,8 +494,7 @@ def test_position_only_requirement_creates_one_exact_prefetch_plan(
         lambda _market: date(2026, 7, 29),
     )
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: [],
     )
     bundle = planning.build_required_data_fetch_plan(

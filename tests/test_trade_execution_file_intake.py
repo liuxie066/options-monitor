@@ -48,7 +48,7 @@ def test_file_defaults_to_read_only_and_never_fetches_provider(tmp_path, monkeyp
     def provider(**_kwargs):
         pytest.fail("file intake must stay offline")
     monkeypatch.setattr("src.application.trades.normalizer.resolve_multiplier_with_source_and_diagnostics", provider)
-    monkeypatch.setattr("src.application.trades.auto_intake.enrich_trade_push_payload_with_account_id", provider)
+    monkeypatch.setattr("src.application.trades.futu_detail_lookup.enrich_trade_push_payload_with_account_id", provider)
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     result = run_execution_file(_write(tmp_path / "trades.jsonl", [_execution()]),
                                 process_payload_fn=_core(tmp_path, repo), configured_accounts=[BINDING])

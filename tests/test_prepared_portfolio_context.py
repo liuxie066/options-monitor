@@ -1332,7 +1332,7 @@ def test_failed_cash_evidence_survives_real_worker_manifest_and_brief(tmp_path, 
     def fail(**kwargs):
         calls.append(kwargs)
         raise RuntimeError("offline fixture")
-    monkeypatch.setattr(prepared, "fetch_futu_portfolio_context", fail)
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fail)
     class RealWorker(_CompletedWorker):
         def __init__(self, command, **kwargs):
             assert prepared.run_worker(Path(command[-1])) == 0
@@ -1425,7 +1425,7 @@ def _prepare_cached_holdings_receipts(tmp_path, monkeypatch, *, run_id, ages):
             return dict(cached[kwargs["account"]])
         raise OSError("synthetic holdings refresh failure")
 
-    monkeypatch.setattr(prepared, "fetch_futu_portfolio_context", failed_refresh)
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", failed_refresh)
     authorities, states, cached, cache_bytes = {}, {}, {}, {}
     for account, age in ages.items():
         data_path = tmp_path / f"{account}.data.json"

@@ -315,8 +315,7 @@ def _prepare_run(
 
     expirations = sorted({expiration for expiration, _side in chain_specs})
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *_args, **_kwargs: list(expirations),
     )
 

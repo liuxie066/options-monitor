@@ -11,6 +11,9 @@ class _FetchControlTimeout(TimeoutError):
     """Keep parent cancellation/deadline separate from provider timeout errors."""
 
 
+FetchControlTimeout = _FetchControlTimeout
+
+
 def check_fetch_control(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
@@ -41,3 +44,12 @@ def wait_fetch_control(
         if deadline is not None:
             remaining = min(remaining, max(0.0, deadline - time.monotonic()))
         time.sleep(min(remaining, 0.05) if cancelled is not None else remaining)
+
+
+__all__ = [
+    "FetchControlTimeout",
+    "SUPERVISED_SUBPROCESS_PARENT_ENV",
+    "_FetchControlTimeout",
+    "check_fetch_control",
+    "wait_fetch_control",
+]

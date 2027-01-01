@@ -4,7 +4,8 @@ from __future__ import annotations
 import logging
 from typing import Any, Callable, Iterable
 
-from src.infrastructure.futu_gateway import FutuGateway, check_fetch_control
+from src.infrastructure.futu_gateway import FutuGateway
+from src.infrastructure.fetch_control import check_fetch_control
 
 LOG = logging.getLogger(__name__)
 

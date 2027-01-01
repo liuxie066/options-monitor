@@ -22,7 +22,8 @@ from src.application.option_chain_fetching import (
     fetch_option_chains,
     prune_option_chain_cache,
 )
-from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call, check_fetch_control
+from src.infrastructure.futu_gateway import build_ready_futu_quote_gateway, retry_futu_gateway_call
+from src.infrastructure.fetch_control import check_fetch_control
 
 
 REPO_ROOT = Path(__file__).resolve().parents[2]

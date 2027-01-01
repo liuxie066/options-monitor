@@ -79,7 +79,7 @@ def test_execute_required_data_maps_the_flag_to_the_symbol_fetch(monkeypatch):
         captured["request"] = request
         return {"rows": []}
 
-    monkeypatch.setattr(fetching, "fetch_symbol_request", fake_fetch)
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fake_fetch)
     fetching.execute_required_data_opend(
         base=Path("/tmp"),
         request=fetching.RequiredDataFetchRequest(

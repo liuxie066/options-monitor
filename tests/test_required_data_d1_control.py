@@ -205,9 +205,9 @@ def test_prefetch_subprocess_control_uses_existing_runner_and_not_plan_identity(
         "symbol": "AAPL", "sell_put": {"enabled": True, "min_dte": 7, "max_dte": 50, "max_strike": 200},
     }])
     monkeypatch.setattr(prefetch, "_prefill_spot_observation_cache", lambda **kwargs: ({}, set()))
-    monkeypatch.setattr(prefetch, "prefetch_market_earnings_calendars", lambda **kwargs: {})
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 100.0)
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *args, **kwargs: ["2026-08-28"])
+    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **kwargs: {})
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *args, **kwargs: ["2026-08-28"])
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda market: date(2026, 8, 4))
     def command(cmd, **kwargs):
         assert kwargs["deadline"] == deadline and kwargs["cancelled"] is cancelled

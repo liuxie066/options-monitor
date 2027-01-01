@@ -1,12 +1,23 @@
 from __future__ import annotations
 
+import asyncio
+import concurrent.futures
 import hashlib
 import importlib.metadata
 import json
 from dataclasses import dataclass
-from typing import Any, Mapping
+from typing import Any, Callable, Mapping
 
 from domain.domain.lifecycle_timing import EFFECTIVE_TIMING_SCHEMA
+from src.infrastructure.fetch_control import FetchControlTimeout
+from src.ports.errors import PortError, PortErrorCode
+
+
+CALLER_CONTROL_EXCEPTIONS = (
+    asyncio.CancelledError,
+    concurrent.futures.CancelledError,
+    FetchControlTimeout,
+)
 
 
 SETTLEMENT_COLLECTOR_NAME = "settlement_observation"
@@ -16,16 +27,23 @@ SETTLEMENT_OBSERVATION_CONTEXT_KEY = "_settlement_observation_context"
 
 
 _DEFAULT_REQUIREMENTS = {
-    "broker.history_deals": ("broker", "get_history_deals"),
-    "broker.history_orders": ("broker", "get_history_orders"),
+    "broker.history_deals": ("trade_history", "fetch_history_deals_receipt"),
+    "broker.history_orders": ("trade_history", "fetch_history_orders_receipt"),
     "broker.fresh_positions": (
-        "broker",
-        "get_positions_with_receipt",
+        "portfolio",
+        "fetch_fresh_positions_receipt",
     ),
     "quote.trading_calendar": (
         "quote",
-        "get_trading_days_with_receipt",
+        "get_trading_days",
     ),
+}
+
+_LEGACY_GATEWAY_REQUIREMENTS = {
+    "broker.history_deals": ("broker", "get_history_deals"),
+    "broker.history_orders": ("broker", "get_history_orders"),
+    "broker.fresh_positions": ("broker", "get_positions_with_receipt"),
+    "quote.trading_calendar": ("quote_gateway", "get_trading_days_with_receipt"),
 }
 
 # Safe initial boundary: no provider code is treated as a permanent account
@@ -43,8 +61,47 @@ _PROVIDER_ERROR_CLASS_BY_CODE = {
 _RETRYABLE_PROVIDER_ERROR_CLASSES = frozenset(_PROVIDER_ERROR_CLASS_BY_CODE.values())
 
 
+_PORT_ERROR_CODE_TO_PROVIDER_CODE = {
+    PortErrorCode.RATE_LIMITED: "RATE_LIMIT",
+    PortErrorCode.TIMEOUT: "TIMEOUT",
+    PortErrorCode.AUTH_REQUIRED: "AUTH_EXPIRED",
+    PortErrorCode.UNREACHABLE: "PROVIDER_UNAVAILABLE",
+}
+
+
 def provider_error_class(provider_code: str) -> str:
     return _PROVIDER_ERROR_CLASS_BY_CODE.get(str(provider_code or "").strip().upper(), "unknown")
+
+
+def extract_provider_error_metadata(exc: Exception) -> tuple[str | None, str, int | None]:
+    """Extract (provider_code, error_class, retry_after_ms) without blanket-retrying PortError."""
+    if isinstance(exc, PortError):
+        raw_provider_code = str(exc.provider_code or "").strip().upper()
+        if raw_provider_code:
+            provider_code = raw_provider_code
+        elif exc.code in _PORT_ERROR_CODE_TO_PROVIDER_CODE:
+            provider_code = _PORT_ERROR_CODE_TO_PROVIDER_CODE[exc.code]
+        else:
+            provider_code = str(exc.code.value).strip().upper()
+        error_class = provider_error_class(provider_code)
+        if error_class == "unknown" and exc.code in _PORT_ERROR_CODE_TO_PROVIDER_CODE:
+            mapped = _PORT_ERROR_CODE_TO_PROVIDER_CODE[exc.code]
+            error_class = provider_error_class(mapped)
+        return provider_code or None, error_class, _nonnegative_int(exc.retry_after_ms)
+
+    raw_code = getattr(exc, "code", None)
+    if raw_code is not None and hasattr(raw_code, "value"):
+        provider_code = str(raw_code.value or "").strip().upper()
+    else:
+        provider_code = str(raw_code or "").strip().upper()
+    error_class = provider_error_class(provider_code)
+    if (
+        error_class == "unknown"
+        and isinstance(exc, TimeoutError)
+        and not isinstance(exc, FetchControlTimeout)
+    ):
+        error_class = "timeout"
+    return provider_code or None, error_class, _nonnegative_int(getattr(exc, "retry_after_ms", None))
 
 
 @dataclass(frozen=True)
@@ -67,7 +124,7 @@ class SettlementCapabilitySnapshot:
     @property
     def supported(self) -> bool:
         return all(
-            state == "supported"
+            state in {"supported", "optional_unavailable"}
             for state in self.capabilities.values()
         )
 
@@ -77,7 +134,7 @@ class SettlementCapabilitySnapshot:
             sorted(
                 key
                 for key, state in self.capabilities.items()
-                if state != "supported"
+                if state == "missing_static"
             )
         )
 
@@ -134,30 +191,58 @@ class SettlementAttemptOutcome:
 
 def inspect_settlement_capabilities(
     *,
-    broker_gateway: Any | None,
-    quote_gateway: Any | None,
+    broker_gateway: Any | None = None,
+    quote_gateway: Any | None = None,
+    trade_history_port: Any | None = None,
+    portfolio_port: Any | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    quote_session_opener: Callable[[], Any] | None = None,
     contract: SettlementCollectorContract,
     additional_requirements: Mapping[str, tuple[str, str]] | None = None,
 ) -> SettlementCapabilitySnapshot:
+    extra = dict(additional_requirements or {})
     requirements = {
         **_DEFAULT_REQUIREMENTS,
-        **dict(additional_requirements or {}),
+        **extra,
     }
-    gateways = {"broker": broker_gateway, "quote": quote_gateway}
+    quote_attached = quote_session is not None or quote_session_opener is not None
+    roles = {
+        "trade_history": trade_history_port,
+        "portfolio": portfolio_port,
+        "quote": quote_port if quote_attached else None,
+        "broker": broker_gateway or trade_history_port or portfolio_port,
+        "quote_gateway": quote_gateway,
+    }
     capabilities: dict[str, str] = {}
     for key in contract.required_capability_keys:
         requirement = requirements.get(key)
         if requirement is None:
             capabilities[key] = "missing_static"
             continue
-        gateway_name, method_name = requirement
-        gateway = gateways.get(gateway_name)
-        capabilities[key] = (
-            "supported"
-            if gateway is not None
-            and callable(getattr(gateway, method_name, None))
-            else "missing_static"
-        )
+        role_name, method_name = requirement
+        target = roles.get(role_name)
+        supported = target is not None and callable(getattr(target, method_name, None))
+        if not supported and key not in extra and key in _LEGACY_GATEWAY_REQUIREMENTS:
+            legacy_role, legacy_method = _LEGACY_GATEWAY_REQUIREMENTS[key]
+            legacy_target = roles.get(legacy_role)
+            supported = legacy_target is not None and callable(
+                getattr(legacy_target, legacy_method, None)
+            )
+        if supported:
+            capabilities[key] = "supported"
+        elif (
+            key == "quote.trading_calendar"
+            and key not in extra
+            and not quote_attached
+            and quote_gateway is None
+            and (quote_port is None or callable(getattr(quote_port, "get_trading_days", None)))
+        ):
+            # Optional quote dependency not configured/attached: preserve broker receipts and
+            # report trading_calendar as dependency_unavailable instead of static block.
+            capabilities[key] = "optional_unavailable"
+        else:
+            capabilities[key] = "missing_static"
     try:
         sdk_version = importlib.metadata.version("futu-api")
     except importlib.metadata.PackageNotFoundError:
@@ -294,22 +379,18 @@ def classify_exception_outcome(
     contract: SettlementCollectorContract,
     capability: SettlementCapabilitySnapshot,
 ) -> SettlementAttemptOutcome:
-    provider_code = str(getattr(exc, "code", "") or "").strip().upper()
-    error_class = provider_error_class(provider_code)
-    if provider_code in EXPLICIT_ACCOUNT_BLOCK_PROVIDER_CODES:
+    if isinstance(exc, CALLER_CONTROL_EXCEPTIONS):
+        raise exc
+    provider_code, error_class, retry_after = extract_provider_error_metadata(exc)
+    if provider_code and provider_code in EXPLICIT_ACCOUNT_BLOCK_PROVIDER_CODES:
         kind = "blocked_account_explicit"
         reason = "provider_account_capability_blocked"
-    elif error_class != "unknown" or isinstance(exc, TimeoutError):
+    elif error_class != "unknown":
         kind = "retryable_error"
         reason = "provider_query_retryable"
-        if isinstance(exc, TimeoutError):
-            error_class = "timeout"
     else:
         kind = "unknown_error"
         reason = "provider_query_unknown"
-    retry_after = _nonnegative_int(
-        getattr(exc, "retry_after_ms", None)
-    )
     return SettlementAttemptOutcome(
         kind=kind,
         source_id=source_id,
@@ -318,7 +399,7 @@ def classify_exception_outcome(
         contract_version=contract.contract_version,
         capability_fingerprint=capability.capability_fingerprint,
         reason_code=reason,
-        provider_code=provider_code or None,
+        provider_code=provider_code,
         error_class=error_class,
         retry_after_ms=retry_after,
         query_errors=({"source": "collector", "error": f"{type(exc).__name__}: {exc}"},),

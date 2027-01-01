@@ -262,6 +262,7 @@ import threading
 import time
 
 from src.application.trades import auto_intake, process_supervisor
+from src.infrastructure import futu_history_deals, futu_trade_push
 
 
 class _FakeTransportListener:
@@ -289,8 +290,8 @@ class _FakeHistoryClient:
         return None
 
 
-auto_intake.OpenDTradePushListener = _FakeTransportListener
-auto_intake.OpenDHistoryDealClient = _FakeHistoryClient
+futu_trade_push.OpenDTradePushListener = _FakeTransportListener
+futu_history_deals.OpenDHistoryDealClient = _FakeHistoryClient
 process_supervisor._trade_intake_child(sys.argv[1:])
 """,
         encoding="utf-8",

@@ -31,6 +31,11 @@ def test_legacy_infra_service_wrappers_are_removed() -> None:
 
 def test_trading_calendar_endpoint_uses_canonical_profile_resolved_route(monkeypatch) -> None:
     import src.application.multi_account_tick as tick
+    from src.application.provider_admission import (
+        override_market_provider_for_test,
+        project_market_quote_route_offline,
+    )
+    from src.ports.market_quote import TradingCalendarReceipt
 
     cfg = {
         "_generated": {"market": "us"},
@@ -50,17 +55,51 @@ def test_trading_calendar_endpoint_uses_canonical_profile_resolved_route(monkeyp
     }
 
     captured: dict[str, object] = {}
-    monkeypatch.setattr(
-        tick,
-        "trading_day_via_futu",
-        lambda **kwargs: captured.update(kwargs) or (True, "US"),
-    )
-    assert tick._is_trading_day_guard_for_market(cfg, "US") == (True, "US")
+
+    class _Session:
+        def close(self) -> None:
+            return None
+
+    class _Port:
+        provider_name = "opend"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "opend"
+
+        def resolve_route(self, config, *, market=None, symbol=None, config_key=None):
+            return project_market_quote_route_offline(config, market=market, symbol=symbol, config_key=config_key)
+
+        def open_session(self, route=None, *, config=None, pool=None, chain_cache=True, deadline=None, cancelled=None):
+            assert route is not None
+            captured["host"] = route.opaque_binding.get("host")
+            captured["port"] = route.opaque_binding.get("port")
+            return _Session()
+
+        def get_trading_days(self, session, *, market, start, end, **controls):
+            captured["market"] = market
+            return TradingCalendarReceipt(
+                source="opend",
+                market=market,
+                start=start,
+                end=end,
+                rows=({"time": start, "trade_date_type": "WHOLE"},),
+                coverage_complete=True,
+                pagination_complete=True,
+                page_count=1,
+                retcode=0,
+            )
+
+    with override_market_provider_for_test("opend", quote_port=_Port()):
+        assert tick._is_trading_day_guard_for_market(cfg, "US") == (True, "US")
     assert captured == {"host": "quote.local", "port": 11111, "market": "US"}
 
 
 def test_trading_calendar_endpoint_fails_closed_on_route_conflict(monkeypatch) -> None:
     import src.application.multi_account_tick as tick
+    from src.application.provider_admission import (
+        override_market_provider_for_test,
+        project_market_quote_route_offline,
+    )
 
     cfg = {
         "_generated": {"market": "us"},
@@ -76,14 +115,20 @@ def test_trading_calendar_endpoint_fails_closed_on_route_conflict(monkeypatch) -
         ],
     }
 
-    monkeypatch.setattr(
-        tick,
-        "trading_day_via_futu",
-        lambda **_kwargs: (_ for _ in ()).throw(
-            AssertionError("conflicting route must not open OpenD")
-        ),
-    )
-    assert tick._is_trading_day_guard_for_market(cfg, "US") == (None, "US")
+    class _Port:
+        provider_name = "opend"
+
+        def source_name(self, *, legacy_alias: str | None = None) -> str:
+            return "opend"
+
+        def resolve_route(self, config, *, market=None, symbol=None, config_key=None):
+            return project_market_quote_route_offline(config, market=market, symbol=symbol, config_key=config_key)
+
+        def open_session(self, route=None, *, config=None, pool=None, chain_cache=True, deadline=None, cancelled=None):
+            raise AssertionError("conflicting route must not open OpenD")
+
+    with override_market_provider_for_test("opend", quote_port=_Port()):
+        assert tick._is_trading_day_guard_for_market(cfg, "US") == (None, "US")
 
 
 def test_trading_day_via_futu_port_closed_returns_unavailable_without_sdk_context(monkeypatch) -> None:

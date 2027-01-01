@@ -3,7 +3,7 @@ from __future__ import annotations
 import hashlib
 from copy import deepcopy
 from pathlib import Path
-from typing import Any
+from typing import Any, Mapping
 
 import yaml
 
@@ -25,6 +25,13 @@ def normalize_config_market(value: str) -> str:
     if market not in MARKETS:
         raise AgentToolError(code="INPUT_ERROR", message="market must be us or hk")
     return market
+
+
+def runtime_config_market(config: Mapping[str, Any], *, fallback: str | None = None) -> str:
+    generated = config.get("_generated")
+    raw = generated.get("market") if isinstance(generated, Mapping) else None
+    value = str(raw or config.get("market") or fallback or "").strip().upper()
+    return value
 
 
 def normalize_trd_env(value: Any) -> str:

@@ -54,9 +54,9 @@ def test_refresh_assigned_stock_quote_snapshots_reuses_gateway(monkeypatch, tmp_
         calls.append({"gateway_kwargs": dict(kwargs)})
         return gateway
 
-    monkeypatch.setattr(mod, "build_ready_futu_quote_gateway", _build_gateway)
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", _build_gateway)
 
-    monkeypatch.setattr(mod, "get_underlier_observations", lambda gw, codes, **kw:
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda gw, codes, **kw:
                         calls.append({"codes": codes}) or {codes[0]: _ready()})
     result = _refresh(mod, cfg={"symbols": [{"symbol": "NVDA",
                                              "fetch": {"source": "futu", "host": "127.0.0.2", "port": 22222}}]},
@@ -102,9 +102,9 @@ def test_refresh_assigned_stock_quote_snapshots_separates_alias_and_state_base_d
         calls.append({"stage": "snapshot", "code": codes[0], "base_dir": kwargs.get("base_dir")})
         return {codes[0]: _ready(101.0)}
 
-    monkeypatch.setattr(mod, "build_ready_futu_quote_gateway", lambda **_kwargs: _Gateway())
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kwargs: _Gateway())
     monkeypatch.setattr(mod, "normalize_underlier", _normalize_underlier)
-    monkeypatch.setattr(mod, "get_underlier_observations", _observe)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", _observe)
 
     result = _refresh(mod, cfg={"symbols": [{"symbol": "NVDA", "fetch": {"source": "futu"}}]},
                       base_dir=alias_base_dir, state_base_dir=state_base_dir, now_ms=lambda: 1795618800000)
@@ -126,7 +126,7 @@ def test_refresh_assigned_stock_quote_snapshots_degrades_when_price_missing(monk
         def close(self) -> None:
             return None
 
-    monkeypatch.setattr(mod, "build_ready_futu_quote_gateway", lambda **_kwargs: _Gateway())
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_kwargs: _Gateway())
 
     result = _refresh(mod, cfg={"symbols": [{"symbol": "NVDA", "fetch": {"source": "futu"}}]}, base_dir=tmp_path)
 
@@ -145,8 +145,7 @@ def test_assigned_stock_complete_explicit_override_does_not_require_canonical_ro
     calls: list[dict[str, Any]] = []
 
     monkeypatch.setattr(
-        mod,
-        "build_ready_futu_quote_gateway",
+        "src.infrastructure.futu_gateway.build_ready_futu_quote_gateway",
         lambda **kwargs: calls.append(kwargs) or _ListGateway(),
     )
     result = _refresh(mod, shares=1, cfg={}, host="diagnostic", port=22222, base_dir=tmp_path)
@@ -162,8 +161,7 @@ def test_assigned_stock_partial_override_overlays_canonical_route(monkeypatch, t
     calls: list[dict[str, Any]] = []
 
     monkeypatch.setattr(
-        mod,
-        "build_ready_futu_quote_gateway",
+        "src.infrastructure.futu_gateway.build_ready_futu_quote_gateway",
         lambda **kwargs: calls.append(kwargs) or _ListGateway(),
     )
     result = _refresh(mod, shares=1, cfg={"symbols": [{"symbol": "NVDA", "fetch": {"source": "futu", "host": "canonical",
@@ -188,8 +186,8 @@ def test_evidence_refresh_keeps_market_time_and_revalidates(monkeypatch, tmp_pat
                       'sec_status': 'NORMAL', 'suspension': False},
         market_state_row={'code': 'US.NVDA', 'market_state': 'MORNING'}, now_utc=clock,
     )
-    monkeypatch.setattr(mod, 'build_ready_futu_quote_gateway', lambda **kw: _ListGateway())
-    monkeypatch.setattr(mod, 'get_underlier_observations', lambda *a, **kw: {'US.NVDA': observation})
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **kw: _ListGateway())
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend", lambda *a, **kw: {'US.NVDA': observation})
     result = _refresh(mod, cfg={}, host='localhost', port=11111, base_dir=tmp_path,
                       now_ms=lambda: stamp)
     quote = result.quote_snapshots[0]

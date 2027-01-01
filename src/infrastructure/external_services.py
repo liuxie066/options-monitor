@@ -11,7 +11,8 @@ from pathlib import Path
 from typing import Any, Callable
 from zoneinfo import ZoneInfo
 
-from src.infrastructure.futu_gateway import build_futu_gateway, check_fetch_control
+from src.infrastructure.futu_gateway import build_futu_gateway
+from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.opend_watchdog import classify_watchdog_result, port_open
 
 

@@ -106,7 +106,15 @@ def test_longbridge_loader_does_not_call_futu_or_reuse_its_cache(tmp_path, monke
     import src.application.portfolio_context_service as service
     from tests.cash_evidence_helpers import cash_portfolio
     calls = []
-    monkeypatch.setattr(service, "resolve_broker_portfolio_provider", lambda *args, **kwargs: lambda **params: calls.append(params) or observation())
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        service,
+        "require_broker_portfolio_port",
+        lambda *args, **kwargs: SimpleNamespace(
+            broker_id="longbridge",
+            fetch_portfolio_context=lambda **params: calls.append(params) or observation(),
+        ),
+    )
     result = load_account_portfolio_context(
         market="富途", account="lb", state_dir=tmp_path, log=lambda _: None,
         runtime_config=config(), portfolio_source="auto", write_cache=False,
@@ -214,8 +222,15 @@ def test_cached_context_revalidates_current_env_file_over_process_credentials(tm
     # The process retains the old, previously bound token throughout file rotation.
     ctx = observation()
     calls = []
-    monkeypatch.setattr(service, "resolve_broker_portfolio_provider",
-        lambda *args, **kwargs: lambda **params: calls.append(params) or {})
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        service,
+        "require_broker_portfolio_port",
+        lambda *args, **kwargs: SimpleNamespace(
+            broker_id="longbridge",
+            fetch_portfolio_context=lambda **params: calls.append(params) or {},
+        ),
+    )
     result = load_account_portfolio_context(
         market="长桥", account="lb", state_dir=tmp_path, log=lambda _: None,
         runtime_config=config(), portfolio_source="auto", write_cache=False,

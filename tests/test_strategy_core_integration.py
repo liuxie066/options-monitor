@@ -171,7 +171,7 @@ def test_put_underwriting_ranks_accepted_contracts_once_per_symbol(frozen_scan, 
     final_frames = []
     output_conversions = []
     enrich = sell_put_steps.enrich_and_filter_sell_put_underwriting
-    convert = sell_put_steps.futu_dataframe_records
+    convert = sell_put_steps.dataframe_records
 
     def capture_frame(**kwargs):
         frame = enrich(**kwargs)
@@ -186,7 +186,7 @@ def test_put_underwriting_ranks_accepted_contracts_once_per_symbol(frozen_scan, 
         return records
 
     monkeypatch.setattr(sell_put_steps, "enrich_and_filter_sell_put_underwriting", capture_frame)
-    monkeypatch.setattr(sell_put_steps, "futu_dataframe_records", count_final_conversion)
+    monkeypatch.setattr(sell_put_steps, "dataframe_records", count_final_conversion)
     finals, decisions, _ = _run_puts(frozen_scan)
     assert sizes == [2, 2]
     assert len(finals) == 4 and len(decisions) == 5

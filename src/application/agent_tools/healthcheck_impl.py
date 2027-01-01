@@ -442,11 +442,11 @@ def run_healthcheck_tool(
             continue
         if account_type == "longbridge":
             from src.application.account_config import resolve_account_longbridge_settings
-            from src.infrastructure.longbridge_gateway import credential_binding_fingerprint
+            from src.application.broker_identity import compute_longbridge_credential_binding_sha256
 
             settings = resolve_account_longbridge_settings(cfg, account=account)
             try:
-                bound = credential_binding_fingerprint(settings, environ=effective_env.values) == settings.get("credential_binding_sha256")
+                bound = compute_longbridge_credential_binding_sha256(settings, environ=effective_env.values) == settings.get("credential_binding_sha256")
             except ValueError:
                 bound = False
             identity = {"broker_account_id": mask_account_id(settings["account_id"]),

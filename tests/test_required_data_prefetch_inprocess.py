@@ -15,6 +15,9 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
+from src.application.earnings_calendar import (
+    prefetch_market_earnings_calendars as _REAL_PREFETCH_MARKET_EARNINGS_CALENDARS,
+)
 from src.application.multi_tick import required_data_prefetch as mod
 from src.application.required_data_prefetch_planning import strategy_prefetch_kwargs
 from src.infrastructure.private_storage import exclusive_private_file_lock
@@ -61,20 +64,18 @@ def _upcoming_expirations(*, offsets_days: tuple[int, ...] = (21, 49)) -> list[s
 def _keep_prefetch_planning_offline(monkeypatch: pytest.MonkeyPatch) -> None:
     import src.application.required_data_planning as planning
 
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: 100.0)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: 100.0)
     monkeypatch.setattr(
         mod,
         "_prefill_spot_observation_cache",
         lambda **_kwargs: ({}, set()),
     )
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: _upcoming_expirations(),
     )
     monkeypatch.setattr(
-        mod,
-        "prefetch_market_earnings_calendars",
+        "src.application.earnings_calendar.prefetch_market_earnings_calendars",
         lambda **kwargs: {
             "schema_version": "opend_earnings_calendar.v1",
             "source": "opend",
@@ -110,13 +111,11 @@ def _patch_0700_plan_discovery(
     import src.application.required_data_planning as planning
 
     monkeypatch.setattr(
-        planning,
-        "get_underlier_spot",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observation",
         lambda *args, **kwargs: spot,
     )
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: list(expirations or ["2026-06-29"]),
     )
     fixed_trading_date = lambda market: date(2026, 6, 8)
@@ -288,8 +287,7 @@ def _patch_us_budget_plan_discovery(monkeypatch) -> None:
     import src.application.required_data_planning as planning
 
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: [
             "2026-06-19",
             "2026-07-17",
@@ -606,7 +604,7 @@ def test_prefetch_builds_complete_global_plan_before_first_chain_fetch(
         events.append(f"fetch:{symbol}")
         return _strict_success_rows_for_fetch(symbol, kwargs)
 
-    monkeypatch.setattr(planning, "list_option_expirations", discover)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", discover)
     fixed_trading_date = lambda market: date(2026, 6, 1)
     monkeypatch.setattr(chain_fetching, "get_trading_date", fixed_trading_date)
     monkeypatch.setattr(opend_utils, "get_trading_date", fixed_trading_date)
@@ -685,8 +683,11 @@ def test_prefetch_fetches_earnings_once_per_market_for_shared_symbols(
         "build_ready_futu_quote_gateway",
         build_earnings_gateway,
     )
-    from src.application.market_data_provider import prefetch_market_earnings_calendars
-    monkeypatch.setattr(mod, "prefetch_market_earnings_calendars", prefetch_market_earnings_calendars)
+    monkeypatch.setattr(
+        earnings_mod,
+        "prefetch_market_earnings_calendars",
+        _REAL_PREFETCH_MARKET_EARNINGS_CALENDARS,
+    )
     _patch_success_finalizer(monkeypatch)
     monkeypatch.setattr(
         mod,
@@ -732,7 +733,7 @@ def test_prefetch_fails_closed_when_global_expiration_discovery_is_incomplete(
 
     monkeypatch.setattr(mod, "resolve_watchlist_config", lambda cfg: watchlist)
     monkeypatch.setattr(
-        "src.application.required_data_planning.list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("discovery unavailable")),
     )
     monkeypatch.setattr(
@@ -1096,8 +1097,7 @@ def test_prefetch_required_data_subprocess_mode_preserves_existing_dispatch(tmp_
         lambda **_kwargs: _Gateway(),
     )
     monkeypatch.setattr(
-        mod,
-        "get_underlier_observations_opend",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
         lambda _gateway, codes, **kwargs: {
             code: OpeningUnderlierObservation(
                 schema_version="opening_underlier_observation.v1",
@@ -1209,8 +1209,8 @@ def test_prefetch_success_empty_uses_single_frozen_discovery_and_no_chain_fetch(
 
         return inner
 
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *args, **kwargs: None)
-    monkeypatch.setattr(planning, "list_option_expirations", discover)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *args, **kwargs: None)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", discover)
     monkeypatch.setattr(
         opend_utils,
         "get_trading_date",
@@ -2737,8 +2737,7 @@ def test_spot_prefill_batches_by_binding_and_market(
     # shared fixture they would track the real clock, drift past `max_dte` relative
     # to this fixed 2026-09-04, and leave the symbols with no valid expiration.
     monkeypatch.setattr(
-        planning,
-        "list_option_expirations",
+        "src.application.opend_symbol_chain_fetching.list_option_expirations",
         lambda *args, **kwargs: ["2026-09-25", "2026-10-23"],
     )
     monkeypatch.setattr(
@@ -2929,9 +2928,11 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
         lambda _symbol: SimpleNamespace(futu_code="US.NVDA"),
     )
 
+    from src.infrastructure import futu_gateway as _futu_gw
+
     class Pool:
         def get_gateway(self, **_kwargs):
-            return object.__new__(mod.futu_gateway.FutuGateway) if native_deadline else object()
+            return object.__new__(_futu_gw.FutuGateway) if native_deadline else object()
 
         def mark_success(self):
             pass
@@ -2942,7 +2943,7 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
         def close_registered(self):
             pass
 
-    monkeypatch.setattr(mod, "ThreadLocalFutuGatewayPool", Pool)
+    monkeypatch.setattr("src.infrastructure.futu_gateway_pool.ThreadLocalFutuGatewayPool", Pool)
 
     statuses = ["cache", "fetched", "stale_cache"]
 
@@ -2962,7 +2963,7 @@ def test_opening_chain_warmup_reuses_exact_plan_and_accounts_for_each_shard(
             to_meta=lambda: {"status": status},
         )
 
-    monkeypatch.setattr(mod, "fetch_option_chains", fetch_option_chains)
+    monkeypatch.setattr("src.application.option_chain_fetching.fetch_option_chains", fetch_option_chains)
     stop = (datetime.now(timezone.utc) + timedelta(seconds=30)).isoformat().replace("+00:00", "Z")
 
     summary = mod._warm_required_data_chain_cache_inprocess(
@@ -3056,8 +3057,7 @@ def test_opening_chain_warmup_discards_failed_symbol_tasks_and_continues(
         build_prefill_gateway,
     )
     monkeypatch.setattr(
-        mod,
-        "get_underlier_observations_opend",
+        "src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
         lambda _gateway, codes, **kwargs: {
             code: OpeningUnderlierObservation(
                 schema_version="opening_underlier_observation.v1",
@@ -3136,7 +3136,7 @@ def test_opening_chain_warmup_discards_failed_symbol_tasks_and_continues(
             to_meta=lambda: {"status": "fetched"},
         )
 
-    monkeypatch.setattr(mod, "fetch_option_chains", fetch_option_chains)
+    monkeypatch.setattr("src.application.option_chain_fetching.fetch_option_chains", fetch_option_chains)
     stop = (
         datetime.now(timezone.utc) + timedelta(seconds=30)
     ).isoformat().replace("+00:00", "Z")
@@ -3350,8 +3350,8 @@ def test_infeasible_opening_window_preserves_public_prefetch_other_symbol_dispat
     import src.application.required_data_planning as planning
 
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda _market: date(2026, 7, 27))
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *_args, **_kwargs: spot)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_args, **_kwargs: spot)
     watchlist = [{
         "symbol": "NVDA", "fetch": {"source": "futu", "host": "127.0.0.1", "port": 11111},
         "sell_put": {"enabled": side == "put", "min_dte": 7, "max_dte": 45,
@@ -3407,7 +3407,7 @@ def test_cross_account_empty_openings_merge_without_poisoning_exact_holdings(mon
     import src.application.required_data_planning as planning
 
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda _market: date(2026, 7, 27))
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_args, **_kwargs: ["2026-08-21"])
     sources = [{
         "symbol": "NVDA", "fetch": {"source": "futu", "host": "127.0.0.1", "port": 11111},
         "sell_put": {"enabled": True, "min_dte": 7, "max_dte": 45,

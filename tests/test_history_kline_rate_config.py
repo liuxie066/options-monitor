@@ -99,8 +99,8 @@ def acquisition(monkeypatch, tmp_path):
     monkeypatch.setattr(short_vol_metrics, "atomic_write_json", retained_json)
     monkeypatch.setattr(opend_utils, "load_runtime_symbol_aliases", lambda *_a, **_k: {})
     monkeypatch.setattr(opend_utils, "get_trading_date", lambda *_a, **_k: today)
-    monkeypatch.setattr(planning, "list_option_expirations", lambda *_a, **_k: [expiry])
-    monkeypatch.setattr(planning, "get_underlier_spot", lambda *_a, **_k: observation)
+    monkeypatch.setattr("src.application.opend_symbol_chain_fetching.list_option_expirations", lambda *_a, **_k: [expiry])
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observation", lambda *_a, **_k: observation)
     monkeypatch.setattr(fetching, "build_ready_futu_quote_gateway", lambda **_k: provider)
     monkeypatch.setattr(fetching, "get_underlier_observation_opend", lambda *_a, **_k: observation)
 
@@ -138,7 +138,6 @@ def acquisition(monkeypatch, tmp_path):
         return payload
 
     monkeypatch.setattr(fetching, "fetch_symbol_request", observed)
-    monkeypatch.setattr(requests, "fetch_symbol_request", observed)
 
     def publish(**kwargs):
         state.publications.append(kwargs)
@@ -152,9 +151,9 @@ def acquisition(monkeypatch, tmp_path):
     monkeypatch.setattr(scheduled, "finalize_required_data_quote_candidate", publish)
     monkeypatch.setattr(scheduled.state_repo, "append_source_snapshot_event", lambda *_a, **_k: None)
     monkeypatch.setattr(scheduled, "find_fresh_required_data_quote_receipts", lambda **_k: [])
-    monkeypatch.setattr(scheduled, "prefetch_market_earnings_calendars", lambda **_k: {})
-    monkeypatch.setattr(scheduled.futu_gateway, "build_ready_futu_quote_gateway", lambda **_k: provider)
-    monkeypatch.setattr(scheduled, "get_underlier_observations_opend",
+    monkeypatch.setattr("src.application.earnings_calendar.prefetch_market_earnings_calendars", lambda **_k: {})
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", lambda **_k: provider)
+    monkeypatch.setattr("src.application.opend_market_snapshot_fetching.get_underlier_observations_opend",
                         lambda *_a, **_k: {"US.NVDA": observation})
     pool = SimpleNamespace(get_gateway=lambda **_k: provider, mark_success=lambda: None,
         mark_failure=lambda *_a: None, close_current_thread=lambda: None,

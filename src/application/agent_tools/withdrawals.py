@@ -5,23 +5,30 @@ from src.application.withdrawal_correction import correction
 
 
 def handle(payload):
-    from src.application.futu_portfolio_context import infer_futu_portfolio_settings
     from src.application.account_config import resolve_futu_account_ids
-    from src.infrastructure.futu_gateway import build_ready_futu_broker_gateway
+    from src.application.broker_identity import infer_futu_broker_settings_offline
+    from src.application.provider_admission import require_broker_portfolio_port
 
     _, cfg = load_runtime_config(config_key=payload.get("config_key"), config_path=payload.get("config_path"))
     account = payload["account"]
     if payload.get("confirm") and (not payload.get("expected_hash") or not payload.get("operation_id")):
         raise ValueError("confirmation requires preview hash and operation ID")
-    settings = infer_futu_portfolio_settings(cfg, account=account)
+    settings = infer_futu_broker_settings_offline(cfg, account=account)
     ids = resolve_futu_account_ids(cfg, account=account)
     if len(ids) != 1:
         raise ValueError("exactly one broker account required")
+    host = str(settings.get("host") or "").strip()
+    port = settings.get("port")
+    if not host or port in (None, ""):
+        raise ValueError("futu broker host/port binding unavailable")
     environment = settings.get("trd_env", "REAL")
+
     def gateway_factory():
-        return build_ready_futu_broker_gateway(
-            host=settings["host"], port=int(settings["port"]), expected_account_ids=set(ids),
-            trd_env=environment, is_option_chain_cache_enabled=False,
+        return require_broker_portfolio_port(
+            cfg,
+            account=account,
+            broker_id="futu",
+            route_binding={"host": host, "port": int(port)},
         )
 
     result = correction(cfg=cfg, account=account, account_id=next(iter(ids)), environment=environment,

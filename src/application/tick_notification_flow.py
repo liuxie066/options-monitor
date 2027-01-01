@@ -68,7 +68,7 @@ from src.application.daily_decision_brief_repository import (
     record_daily_brief_fanout_plan,
 )
 from src.application.tick_brief_preparation import TickBriefPreparation
-from src.infrastructure.futu_gateway import _FetchControlTimeout, check_fetch_control, wait_fetch_control
+from src.infrastructure.fetch_control import _FetchControlTimeout, check_fetch_control, wait_fetch_control
 from src.application.multi_tick.misc import _safe_runlog_data, parse_hhmm
 from src.application.multi_tick.bot_perception_event import build_notification_perception_event
 from src.application.multi_tick_audit import daily_brief_timing_scope, record_tick_latency

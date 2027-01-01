@@ -14,7 +14,7 @@ import pandas as pd
 
 from domain.domain.sell_call_config import resolve_effective_sell_call_min_strike
 from domain.domain.symbol_identity import symbol_market
-from src.application.market_data_provider import resolve_market_data_provider, market_data_source
+from src.application.provider_admission import market_data_source, resolve_market_data_provider_name
 from src.application.required_data_snapshot import assert_required_data_source, assert_required_data_discovery_scope
 from src.application.required_data_coverage import covered_required_data_frame
 from src.application.opend_symbol_outputs import SUCCESS_EMPTY_REASON_CODES
@@ -305,7 +305,7 @@ def run_symbol_monitoring(
         except (pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as exc:
             raise FrozenRequiredDataUnavailable(symbol=symbol, reason="required_data_invalid") from exc
 
-    market_data_provider = resolve_market_data_provider(runtime_config).name
+    market_data_provider = resolve_market_data_provider_name(runtime_config)
     if not frozen_required_data and market_data_provider == "opend":
         try:
             deps.apply_multiplier_cache_fn(

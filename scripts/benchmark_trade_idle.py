@@ -27,6 +27,7 @@ def _worker(with_frames: bool, seconds: int) -> None:
 
     sys.addaudithook(reject_external_io)
     from src.application.trades import auto_intake as intake
+    from src.infrastructure import futu_trade_push
     from src.application.bot.control import attribution_operations
     from src.application.trades import attribution  # noqa: F401 - idle recovery imports
 
@@ -57,7 +58,7 @@ def _worker(with_frames: bool, seconds: int) -> None:
         retries[int(path.parent.name)] += 1
         return []
 
-    class OfflineListener(intake.OpenDTradePushListener):
+    class OfflineListener(futu_trade_push.OpenDTradePushListener):
         def start(self, *, cancel_event, on_wait):
             index = self.port - 1
 
@@ -70,7 +71,7 @@ def _worker(with_frames: bool, seconds: int) -> None:
             self._ctx = SimpleNamespace(get_global_state=health, close=lambda: None)
 
     # These replacements live only in the disposable simulation child.
-    intake.OpenDTradePushListener = OfflineListener
+    futu_trade_push.OpenDTradePushListener = OfflineListener
     intake._refresh_lifecycle_delivery_status = lambda *args, **kwargs: None
     intake.trade_inbox_summary = lambda path: {"pending_count": 0}
     intake.list_retryable_trade_payloads = empty_retry

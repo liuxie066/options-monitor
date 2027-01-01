@@ -1030,9 +1030,15 @@ def test_capacity_worker_uses_shared_cash_reader_without_writes(tmp_path, monkey
         raise RuntimeError("FX unavailable")
     # This test covers the shared reader and no-write contract, with a fake
     # broker provider; plugin availability has its own contract tests.
-    monkeypatch.setattr("src.application.portfolio_context_service.resolve_broker_portfolio_provider",
-                        lambda _config, *, account, futu_provider: futu_provider)
-    monkeypatch.setattr(capacity, "fetch_futu_portfolio_context", fetch)
+    from types import SimpleNamespace
+    monkeypatch.setattr(
+        "src.application.portfolio_context_service.require_broker_portfolio_port",
+        lambda _config, *, account, futu_provider=None, **_kw: SimpleNamespace(
+            broker_id="futu",
+            fetch_portfolio_context=lambda **params: (futu_provider or fetch)(**params),
+        ),
+    )
+    monkeypatch.setattr("src.application.futu_portfolio_context.fetch_futu_portfolio_context", fetch)
     monkeypatch.setattr(capacity, "current_exchange_rate_snapshot", fx)
     class Connection:
         def send(self, value):

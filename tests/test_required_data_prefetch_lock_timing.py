@@ -1,5 +1,6 @@
 from contextlib import contextmanager
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,7 +21,7 @@ def test_lock_timing_preserves_boundaries_result_and_exceptions(
     result = {'sentinel': object()}
     monkeypatch.setattr(audit, 'monotonic', lambda: clock[0])
     monkeypatch.setattr(prefetch, 'check_fetch_control', lambda *_: None)
-    monkeypatch.setattr(prefetch, 'require_market_data_provider', lambda *_: None)
+    monkeypatch.setattr(prefetch, 'require_market_quote_port', lambda *_, **__: SimpleNamespace(provider_name="opend"))
 
     class Log:
         def safe_event(self, step, status, **kw):

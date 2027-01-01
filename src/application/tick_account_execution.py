@@ -62,7 +62,7 @@ from src.application.ledger.api import (
     resolve_position_data_config_path,
 )
 from src.application.quality.gate import QualityGateBlocked, assert_quality_allows
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 from src.application.required_data_snapshot import (
     retire_required_data_snapshot_shadows,
     seal_required_data_snapshot,

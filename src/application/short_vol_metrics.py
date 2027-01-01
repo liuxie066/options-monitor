@@ -6,21 +6,22 @@ from datetime import date, timedelta
 import hashlib
 import json
 from pathlib import Path
-from typing import Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 
-import pandas as pd
+if TYPE_CHECKING:
+    import pandas as pd
 
 from domain.domain.vol_estimators import (
     evaluate_rv_jump_contamination,
     evaluate_vol_regime_diagnostics,
 )
-from src.application.opend_call_coordinator import rate_limited_opend_call
+from src.application.provider_admission import rate_limited_market_call
 from src.application.scheduled_market_calendar import (
     REVIEWED_SCHEDULED_CALENDARS as _SCHEDULED_CALENDARS,
     load_reviewed_scheduled_calendar,
 )
+from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.io_utils import atomic_write_json
-from src.infrastructure.futu_gateway import check_fetch_control
 
 
 TRADING_DAYS_PER_YEAR = 252
@@ -229,6 +230,9 @@ def fetch_realized_volatility_snapshot(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     facts_cache: dict[str, Any] | None = None,
+    provider_source: str = "opend",
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
 ) -> RealizedVolatilitySnapshot:
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
@@ -284,10 +288,15 @@ def fetch_realized_volatility_snapshot(
             calendar_evidence={**calendar_evidence, "status": "unavailable"},
         )
 
+    source_tag = str(provider_source or "opend").strip() or "opend"
+    cal_cache_key = "calendar" if source_tag == "opend" else f"calendar:{source_tag}"
+    cal_future_cache_key = "calendar_future" if source_tag == "opend" else f"calendar_future:{source_tag}"
+    active_session = quote_session if quote_session is not None else gateway
     try:
         calendar_rows = _provider_calendar_rows(gateway, market=market_code,
             trading_year=trading_day.year, start=history_start, end=calendar_end,
-            facts_cache=facts_cache, cache_key="calendar", deadline=deadline, cancelled=cancelled)
+            facts_cache=facts_cache, cache_key=cal_cache_key, deadline=deadline, cancelled=cancelled,
+            quote_port=quote_port, quote_session=active_session, expected_source=source_tag)
         calendar_dates = _trading_calendar_dates(calendar_rows)
     except Exception as exc:
         check_fetch_control(deadline, cancelled)
@@ -304,7 +313,7 @@ def fetch_realized_volatility_snapshot(
     provider_end = calendar_end
     calendar_evidence = {
         **calendar_evidence,
-        "sources": [{"source": "opend", "coverage_start": history_start.isoformat(),
+        "sources": [{"source": source_tag, "coverage_start": history_start.isoformat(),
             "coverage_end": provider_end.isoformat(), "input_hash": _hash_values(calendar_rows)}],
         "session_count": len(calendar_dates),
         "input_hash": _hash_values([item.isoformat() for item in calendar_dates]),
@@ -329,12 +338,13 @@ def fetch_realized_volatility_snapshot(
             try:
                 future_rows = _provider_calendar_rows(gateway, market=market_code,
                     trading_year=trading_day.year, start=future_start, end=future_end,
-                    accepts_rows=lambda rows: bool(rows) and _future_calendar_agrees(rows, schedule),
-                    facts_cache=facts_cache, cache_key="calendar_future", deadline=deadline, cancelled=cancelled)
+                    accepts_rows=lambda rows: _future_calendar_agrees(rows, schedule),
+                    facts_cache=facts_cache, cache_key=cal_future_cache_key, deadline=deadline, cancelled=cancelled,
+                    quote_port=quote_port, quote_session=active_session, expected_source=source_tag)
             except Exception as exc:
                 check_fetch_control(deadline, cancelled)
                 future_reason = f"trading_calendar_error:{type(exc).__name__}"
-                calendar_evidence["future_opend"] = {"source": "opend", "start": future_start.isoformat(),
+                calendar_evidence["future_opend"] = {"source": source_tag, "start": future_start.isoformat(),
                     "end": future_end.isoformat(), "status": "error", "reason": future_reason}
             else:
                 if not _future_calendar_agrees(future_rows, schedule):
@@ -344,7 +354,7 @@ def fetch_realized_volatility_snapshot(
                     calendar_dates.extend(day for day in schedule if day <= future_end)
                     calendar_dates = sorted(set(calendar_dates))
                 calendar_evidence["future_opend"] = {
-                    "source": "opend", "start": future_start.isoformat(), "end": future_end.isoformat(),
+                    "source": source_tag, "start": future_start.isoformat(), "end": future_end.isoformat(),
                     "status": "rows" if future_rows else "empty", "input_hash": _hash_values(future_rows),
                 }
             calendar_evidence["sources"].append({**source_evidence,
@@ -367,6 +377,9 @@ def fetch_realized_volatility_snapshot(
             history_kline_max_wait_sec=history_kline_max_wait_sec,
             history_kline_window_sec=history_kline_window_sec,
             history_kline_max_calls=history_kline_max_calls,
+            provider_source=source_tag,
+            quote_port=quote_port,
+            quote_session=active_session,
             **controls,
         )
     except Exception as exc:
@@ -430,13 +443,16 @@ def qfq_history_cache_path(
     *,
     market: str,
     underlier_code: str,
+    provider_source: str = "opend",
 ) -> Path:
     safe_market = str(market or "").strip().upper() or "UNKNOWN"
     safe_underlier = str(underlier_code or "").strip().upper().replace(".", "_")
+    safe_source = str(provider_source or "opend").strip().lower() or "opend"
+    bucket = "opend_qfq_history" if safe_source == "opend" else f"{safe_source}_qfq_history"
     return (
         Path(base_dir)
         / "cache"
-        / "opend_qfq_history"
+        / bucket
         / safe_market
         / f"{safe_underlier}.json"
     )
@@ -520,11 +536,68 @@ def _rows(value: Any) -> list[dict[str, Any]]:
     return []
 
 
+def _validate_port_calendar_receipt(
+    response: Any,
+    *,
+    market: str,
+    query_start: date,
+    query_end: date,
+    expected_source: str | None = None,
+) -> list[dict[str, Any]]:
+    if not isinstance(response, Mapping):
+        raise ValueError("trading calendar receipt must be a mapping")
+    if (
+        response.get("retcode") != 0
+        or response.get("coverage_complete") is not True
+        or response.get("pagination_complete") is not True
+    ):
+        raise ValueError("trading calendar receipt incomplete or failed")
+    page_count = response.get("page_count")
+    if isinstance(page_count, bool) or not isinstance(page_count, int) or page_count < 1:
+        raise ValueError("trading calendar receipt page_count invalid")
+    if response.get("stale") is True or response.get("fallback_cache") is True:
+        raise ValueError("trading calendar receipt is stale or fallback cache")
+    for err_key in ("error_code", "error_message", "error", "error_class"):
+        if str(response.get(err_key) or "").strip():
+            raise ValueError(f"trading calendar receipt reported error ({err_key})")
+    rec_market = str(response.get("market") or "").strip().upper()
+    if rec_market and rec_market != str(market).strip().upper():
+        raise ValueError(f"trading calendar market mismatch: {rec_market} != {market}")
+    if "market" in response and not rec_market:
+        raise ValueError("trading calendar receipt missing market")
+    rec_start = str(response.get("start") or "").strip()
+    rec_end = str(response.get("end") or "").strip()
+    if rec_start and rec_start != query_start.isoformat():
+        raise ValueError(f"trading calendar start mismatch: {rec_start} != {query_start.isoformat()}")
+    if rec_end and rec_end != query_end.isoformat():
+        raise ValueError(f"trading calendar end mismatch: {rec_end} != {query_end.isoformat()}")
+    if expected_source:
+        rec_source = str(response.get("source") or "").strip()
+        if rec_source and rec_source != str(expected_source).strip():
+            raise ValueError(f"trading calendar source mismatch: {rec_source} != {expected_source}")
+    raw_rows = response.get("rows")
+    if not isinstance(raw_rows, list) or any(not isinstance(row, Mapping) for row in raw_rows):
+        raise ValueError("trading calendar rows must be a list of mappings")
+    normalized = [dict(row) for row in raw_rows]
+    for row in normalized:
+        day_text = _calendar_row_date(row)
+        try:
+            day_val = date.fromisoformat(day_text)
+        except ValueError as exc:
+            raise ValueError(f"trading calendar row date invalid: {day_text!r}") from exc
+        if day_val.isoformat() != day_text or not (query_start <= day_val <= query_end):
+            raise ValueError("trading calendar row is outside requested range")
+    return normalized
+
+
 def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
         start: date, end: date, facts_cache: dict[str, Any] | None, cache_key: str,
         deadline: float | None, cancelled: Callable[[], bool] | None,
         accepts_rows: Callable[[list[dict[str, Any]]], bool] | None = None,
         _shared_read: bool = False,
+        quote_port: Any | None = None,
+        quote_session: Any | None = None,
+        expected_source: str | None = None,
 ) -> list[dict[str, Any]]:
     shared = facts_cache.get("shared_calendar") if facts_cache is not None else None
     if shared is not None:
@@ -534,6 +607,8 @@ def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
                 gateway, market=market, trading_year=trading_year, start=start, end=end,
                 facts_cache=shared, cache_key=cache_key, deadline=deadline, cancelled=cancelled,
                 accepts_rows=accepts_rows, _shared_read=True,
+                quote_port=quote_port, quote_session=quote_session,
+                expected_source=expected_source,
             )
     cached = facts_cache.get(cache_key) if facts_cache is not None else None
     if not isinstance(cached, dict) or cached.get("market") != market or cached.get("trading_year") != trading_year:
@@ -547,32 +622,62 @@ def _provider_calendar_rows(gateway: Any, *, market: str, trading_year: int,
         if end > cached["end"]:
             ranges.append((cached["end"] + timedelta(days=1), end))
     cacheable = True
+    is_future_calendar = cache_key == "calendar_future" or cache_key.startswith("calendar_future:")
+    controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     for query_start, query_end in ranges:
         check_fetch_control(deadline, cancelled)
+        used_port = False
         try:
             if facts_cache is not None and "diagnostics" in facts_cache:
                 calls = facts_cache["diagnostics"].setdefault("opend_calls", {})
                 calls["trading_days"] = calls.get("trading_days", 0) + 1
-            response = gateway.get_trading_days(market=market, start=query_start.isoformat(), end=query_end.isoformat())
+            if quote_port is not None and quote_session is not None and (
+                getattr(quote_port, "provider_name", None) != "opend"
+                or hasattr(getattr(quote_session, "raw_session", quote_session), "get_trading_days_with_receipt")
+            ):
+                used_port = True
+                receipt = quote_port.get_trading_days(
+                    quote_session,
+                    market=market,
+                    start=query_start.isoformat(),
+                    end=query_end.isoformat(),
+                    allow_tabular_rows=True,
+                    **controls,
+                )
+                response = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
+            else:
+                response = gateway.get_trading_days(
+                    market=market,
+                    start=query_start.isoformat(),
+                    end=query_end.isoformat(),
+                )
         finally:
             check_fetch_control(deadline, cancelled)
-        incoming = _rows(response)
-        if cache_key == "calendar_future":
-            container = response.get("rows") if isinstance(response, dict) else response
-            if (not isinstance(container, list) and not hasattr(container, "to_dict")
-                    or isinstance(container, list) and any(not isinstance(row, dict) for row in container)):
-                raise ValueError("future trading calendar rows are malformed")
-            if any(not query_start.isoformat() <= _calendar_row_date(row) <= query_end.isoformat() for row in incoming):
-                raise ValueError("future trading calendar row is outside requested range")
-        if _shared_read:
-            from_day, to_day = query_start.isoformat(), query_end.isoformat()
-            observed = [row for row in incoming if from_day <= _calendar_row_date(row) <= to_day]
-            accepted = accepts_rows(observed) if accepts_rows is not None else bool(_trading_calendar_dates(observed))
-            if not accepted:
-                cacheable = False
+        if used_port:
+            incoming = _validate_port_calendar_receipt(
+                response,
+                market=market,
+                query_start=query_start,
+                query_end=query_end,
+                expected_source=expected_source,
+            )
+        else:
+            incoming = _rows(response)
+            if is_future_calendar:
+                container = response.get("rows") if isinstance(response, dict) else response
+                if (not isinstance(container, list) and not hasattr(container, "to_dict")
+                        or isinstance(container, list) and any(not isinstance(row, dict) for row in container)):
+                    raise ValueError("future trading calendar rows are malformed")
+                if any(not query_start.isoformat() <= _calendar_row_date(row) <= query_end.isoformat() for row in incoming):
+                    raise ValueError("future trading calendar row is outside requested range")
+        from_day, to_day = query_start.isoformat(), query_end.isoformat()
+        observed = [row for row in incoming if from_day <= _calendar_row_date(row) <= to_day]
+        accepted = accepts_rows(observed) if accepts_rows is not None else bool(_trading_calendar_dates(observed))
+        if not accepted:
+            cacheable = False
         rows.extend(incoming)
-    if facts_cache is not None and cacheable:
-        # A response must be usable before advertising coverage to other underliers.
+    if facts_cache is not None and ranges and cacheable:
+        # A response must pass full semantic validation before committing coverage.
         facts_cache[cache_key] = {"market": market, "trading_year": trading_year,
             "start": min(start, cached["start"]) if cached else start,
             "end": max(end, cached["end"]) if cached else end, "rows": rows}
@@ -653,8 +758,55 @@ def _fetch_qfq_history_rows(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     diagnostics: dict[str, Any] | None = None,
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
+    expected_source: str | None = None,
 ) -> list[dict[str, Any]]:
     check_fetch_control(deadline, cancelled)
+    if quote_port is not None and quote_session is not None:
+        series = quote_port.fetch_historical_closes(
+            quote_session,
+            code=str(underlier_code),
+            start=start.isoformat(),
+            end=end.isoformat(),
+            adjusted=True,
+            fields=["time_key", "open", "high", "low", "close"],
+            max_count=300,
+            base_dir=base_dir,
+            max_wait_sec=history_kline_max_wait_sec,
+            window_sec=history_kline_window_sec,
+            max_calls=history_kline_max_calls,
+            deadline=deadline,
+            cancelled=cancelled,
+            diagnostics=diagnostics,
+        )
+        if getattr(series, "pagination_complete", False) is not True:
+            raise RuntimeError("history kline pagination incomplete")
+        series_code = str(getattr(series, "code", "") or "").strip()
+        if series_code != str(underlier_code).strip():
+            raise ValueError(f"QFQ history series code mismatch: {series_code!r} != {underlier_code!r}")
+        series_autype = str(getattr(series, "autype", "") or "").strip().upper()
+        if series_autype != "QFQ":
+            raise ValueError(f"QFQ history series autype mismatch: {series_autype!r} != 'QFQ'")
+        if expected_source:
+            series_source = str(getattr(series, "source", "") or "").strip()
+            if series_source != str(expected_source).strip():
+                raise ValueError(
+                    f"QFQ history series source mismatch: {series_source!r} != {expected_source!r}"
+                )
+        raw_rows = [dict(row) for row in getattr(series, "rows", ())]
+        if any(
+            not isinstance(row.get("code"), str)
+            or not row["code"]
+            or row["code"] != underlier_code
+            for row in raw_rows
+        ):
+            raise ValueError("QFQ history security identity invalid")
+        return _normalize_history_rows(
+            raw_rows,
+            start=start,
+            completed_before=end,
+        )
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     raw_rows: list[dict[str, Any]] = []
     page_req_key = None
@@ -677,7 +829,7 @@ def _fetch_qfq_history_rows(
             )
         try:
             result = (
-                rate_limited_opend_call(
+                rate_limited_market_call(
                     base_dir=base_dir,
                     endpoint="history_kline",
                     max_wait_sec=history_kline_max_wait_sec,
@@ -796,11 +948,16 @@ def _load_refresh_qfq_history(
     deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
     facts_cache: dict[str, Any] | None = None,
+    provider_source: str = "opend",
+    quote_port: Any | None = None,
+    quote_session: Any | None = None,
 ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
     check_fetch_control(deadline, cancelled)
+    source_tag = str(provider_source or "opend").strip() or "opend"
+    history_cache_key = "history" if source_tag == "opend" else f"history:{source_tag}"
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     diagnostics = facts_cache.get("diagnostics") if facts_cache is not None else None
-    cached_fact = facts_cache.get("history") if facts_cache is not None else None
+    cached_fact = facts_cache.get(history_cache_key) if facts_cache is not None else None
     if cached_fact is not None:
         covered_start, cached_rows, evidence = cached_fact
         if history_start < covered_start:
@@ -808,20 +965,22 @@ def _load_refresh_qfq_history(
                 gateway, underlier_code=underlier_code, start=history_start, end=covered_start,
                 base_dir=base_dir, history_kline_max_wait_sec=history_kline_max_wait_sec,
                 history_kline_window_sec=history_kline_window_sec,
-                history_kline_max_calls=history_kline_max_calls, diagnostics=diagnostics, **controls,
+                history_kline_max_calls=history_kline_max_calls, diagnostics=diagnostics,
+                quote_port=quote_port, quote_session=quote_session, **controls,
             )
             cached_rows = [*prefix, *cached_rows]
             covered_start = history_start
         check_fetch_control(deadline, cancelled)
         required_rows = _normalize_history_rows(cached_rows, start=history_start, completed_before=trading_day)
         evidence = {**evidence, "session_count": len(required_rows), "input_hash": _hash_values(required_rows)}
-        facts_cache["history"] = (covered_start, cached_rows, evidence)
+        facts_cache[history_cache_key] = (covered_start, cached_rows, evidence)
         return required_rows, evidence
     cache_path = (
         qfq_history_cache_path(
             base_dir,
             market=market,
             underlier_code=underlier_code,
+            provider_source=source_tag,
         )
         if base_dir is not None
         else None
@@ -831,6 +990,7 @@ def _load_refresh_qfq_history(
         market=market,
         underlier_code=underlier_code,
         completed_before=trading_day,
+        provider_source=source_tag,
     )
     cached_dates = [date.fromisoformat(str(item["date"])) for item in cached_rows]
     cache_lacks_required_horizon = bool(
@@ -854,6 +1014,9 @@ def _load_refresh_qfq_history(
         history_kline_max_calls=history_kline_max_calls,
         **controls,
         diagnostics=diagnostics,
+        quote_port=quote_port,
+        quote_session=quote_session,
+        expected_source=source_tag,
     )
     revision_detected = _history_revision_detected(
         cached_rows,
@@ -873,6 +1036,9 @@ def _load_refresh_qfq_history(
             history_kline_max_calls=history_kline_max_calls,
             **controls,
             diagnostics=diagnostics,
+            quote_port=quote_port,
+            quote_session=quote_session,
+            expected_source=source_tag,
         )
     cached_merged = _merge_history_rows(
         ([] if revision_detected else cached_rows),
@@ -897,6 +1063,7 @@ def _load_refresh_qfq_history(
             cache_path,
             {
                 "schema_version": QFQ_HISTORY_CACHE_SCHEMA,
+                "source": source_tag,
                 "market": market,
                 "underlier_code": underlier_code,
                 "autype": QFQ_HISTORY_AUTYPE,
@@ -908,12 +1075,18 @@ def _load_refresh_qfq_history(
             sort_keys=True,
         )
         cache_status = "refreshed" if cached_rows else "created"
+    cache_identity = (
+        f"{market}:{underlier_code}:{QFQ_HISTORY_AUTYPE}"
+        if source_tag == "opend"
+        else f"{source_tag}:{market}:{underlier_code}:{QFQ_HISTORY_AUTYPE}"
+    )
     evidence = {
         "status": "ok",
+        "source": source_tag,
         "market": market,
         "underlier_code": underlier_code,
         "autype": QFQ_HISTORY_AUTYPE,
-        "cache_identity": f"{market}:{underlier_code}:{QFQ_HISTORY_AUTYPE}",
+        "cache_identity": cache_identity,
         "cache_status": cache_status,
         "refresh_start": refresh_start.isoformat(),
         "completed_before": trading_day.isoformat(),
@@ -925,7 +1098,7 @@ def _load_refresh_qfq_history(
     }
     check_fetch_control(deadline, cancelled)
     if facts_cache is not None:
-        facts_cache["history"] = (history_start, required_rows, dict(evidence))
+        facts_cache[history_cache_key] = (history_start, required_rows, dict(evidence))
     return required_rows, evidence
 
 
@@ -935,6 +1108,7 @@ def _load_qfq_history_cache(
     market: str,
     underlier_code: str,
     completed_before: date,
+    provider_source: str = "opend",
 ) -> tuple[list[dict[str, Any]], date | None]:
     if path is None or not path.exists():
         return [], None
@@ -942,9 +1116,12 @@ def _load_qfq_history_cache(
         payload = json.loads(path.read_text(encoding="utf-8"))
     except Exception:
         return [], None
+    expected_source = str(provider_source or "opend").strip().lower() or "opend"
+    raw_source = str(payload.get("source") or "opend").strip().lower() or "opend"
     if (
         not isinstance(payload, dict)
         or payload.get("schema_version") != QFQ_HISTORY_CACHE_SCHEMA
+        or raw_source != expected_source
         or str(payload.get("market") or "").strip().upper() != market
         or str(payload.get("underlier_code") or "").strip().upper()
         != underlier_code.upper()

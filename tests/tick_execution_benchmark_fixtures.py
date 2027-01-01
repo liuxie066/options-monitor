@@ -258,7 +258,8 @@ class InlinePortfolioWorker:
 def offline_tick_boundaries(base, *, scenario, trace):
     from src.application import multi_account_tick as tick, prepared_portfolio_context as prepared
     from src.application import tick_account_execution as execution
-    from src.application import market_data_provider as market
+    from src.application import provider_admission as admission
+    from src.application import futu_portfolio_context as futu_pc
     from src.infrastructure import external_services
     from src.application import tick_guard_flow
     from src.application import multi_tick_watchdog
@@ -277,7 +278,7 @@ def offline_tick_boundaries(base, *, scenario, trace):
     provider = FrozenMarketProvider(scenario, trace, spec)
     observations = json.loads((base / "frozen_portfolio.json").read_text())
     original_prepare = prepared.prepare_portfolio_contexts
-    original_portfolio = prepared.fetch_futu_portfolio_context
+    original_portfolio = futu_pc.fetch_futu_portfolio_context
     fx_pairs = {"schema_version": 2, "pairs": {pair: {"rate": rate, "source": "tencent_quote",
         "quote_at_utc": NOW.isoformat(), "observed_at_utc": NOW.isoformat()}
         for pair, rate in (("USDCNY", 7.2), ("HKDCNY", 0.92))}}
@@ -297,7 +298,15 @@ def offline_tick_boundaries(base, *, scenario, trace):
         raise AssertionError("offline benchmark attempted an unhandled child process")
     with ExitStack() as stack:
         stack.enter_context(patch.dict(os.environ, {"OM_RUNTIME_ROOT": str(base), "PYTHONDONTWRITEBYTECODE": "1", "OM_FEISHU_BOT_USER_OPEN_ID": "ou_offline_tick_fixture", "OM_SECRET_BACKEND": "env", "OM_TRIGGER_SOURCE": "cron", "OM_TRIGGER_JOB_ID": "offline-tick-benchmark"}))
-        stack.enter_context(patch.dict(market._BUILTIN_PROVIDERS, {"opend": provider}))
+        from test_market_data_provider import _FixtureOptionChainPort, _FixtureQuotePort
+        fixture_entry = admission._RegisteredMarketProviderEntry(
+            "opend",
+            quote_factory=lambda: _FixtureQuotePort(provider),
+            chain_factory=lambda: _FixtureOptionChainPort(provider),
+            require_quote_fn=lambda: _FixtureQuotePort(provider),
+            require_chain_fn=lambda: _FixtureOptionChainPort(provider),
+        )
+        stack.enter_context(patch.dict(admission._REGISTERED_MARKET_PROVIDERS, {"opend": fixture_entry}))
         stack.enter_context(patch.object(socket.socket, "connect", forbidden_network))
         stack.enter_context(patch.object(socket.socket, "connect_ex", forbidden_network))
         stack.enter_context(patch.object(socket.socket, "sendto", forbidden_network))
@@ -308,7 +317,7 @@ def offline_tick_boundaries(base, *, scenario, trace):
         stack.enter_context(patch.object(external_services, "run_command", _cli_command))
         stack.enter_context(patch.object(exchange_rates, "fetch_market_exchange_rates", lambda **kwargs: deepcopy(fx_pairs)))
         stack.enter_context(patch("time.time", return_value=NOW.timestamp()))
-        stack.enter_context(patch.object(tick, "trading_day_via_futu", lambda **kwargs: (True, "offline frozen HK calendar")))
+        stack.enter_context(patch.object(tick, "_is_trading_day_guard_for_market", lambda *args, **kwargs: (True, "HK")))
         stack.enter_context(patch("src.infrastructure.run_log.create_run_id", return_value=RUN_ID))
         stack.enter_context(patch.object(execution, "prepare_portfolio_contexts", prepare))
         # Provider adapter is frozen; the prepared-worker envelope and validators remain real.

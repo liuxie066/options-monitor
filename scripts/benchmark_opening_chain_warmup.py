@@ -273,6 +273,11 @@ class FakeProvider:
                     option_types=request.option_types)
         return chains.fetch_option_chains(**kwargs)
 
+    def build_fetch_symbol_request(self, **kwargs: Any) -> Any:
+        from src.application.opend_symbol_fetching import FetchSymbolRequest
+
+        return FetchSymbolRequest(**kwargs)
+
     def fetch_symbol_request(self, request: Any) -> dict[str, Any]:
         import pandas as pd
         from src.application import opend_market_snapshot_fetching as snapshots
@@ -466,12 +471,25 @@ def _offline_transport(provider: FakeProvider) -> Iterator[None]:
         self._cv.wait = lambda timeout=None: clock.advance(timeout or 0.0)
 
     with ExitStack() as stack:
+        from src.application.provider_admission import (
+            _OpenDMarketQuoteAdapter,
+            _OpenDOptionChainAdapter,
+            override_market_provider_for_test,
+        )
+
         stack.enter_context(_network_trap(provider))
+        stack.enter_context(
+            override_market_provider_for_test(
+                getattr(provider, "name", "opend"),
+                quote_port=_OpenDMarketQuoteAdapter(provider),
+                option_chain_port=_OpenDOptionChainAdapter(provider),
+            )
+        )
         # A reused temporary path must not retain a gate bound to another
         # fixture's virtual clock. Restore the real registry on context exit.
         stack.enter_context(_patch_target("src.application.option_chain_fetching._RATE_GATE_CACHE", {}))
         for target, replacement in (
-            ("src.application.market_data_provider.resolve_market_data_provider", lambda _cfg=None: provider),
+            ("src.application.provider_admission.resolve_market_data_provider_name", lambda _cfg=None: getattr(provider, "name", "opend")),
             ("src.application.opend_symbol_chain_fetching.build_ready_futu_quote_gateway", provider.open_quote_gateway),
             ("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", provider.open_quote_gateway),
             ("src.application.opend_utils.get_trading_date", lambda _market: provider.trading_date),

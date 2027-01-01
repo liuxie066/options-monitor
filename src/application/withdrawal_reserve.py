@@ -96,16 +96,40 @@ def collect_flows(gateway, sources, previous, *, account_id, environment, today,
     result = []
     current = min(dates)
     while current <= today:
-        rows = gateway.get_cash_flows(acc_id=account_id, trd_env=environment,
-                                      clearing_date=current.isoformat(), **controls)
-        if hasattr(rows, "to_dict"):
-            rows = rows.to_dict("records")
+        if hasattr(gateway, "fetch_daily_cash_flows"):
+            rows = gateway.fetch_daily_cash_flows(
+                physical_account_id=str(account_id),
+                environment=environment,
+                clearing_date=current.isoformat(),
+                **controls,
+            )
+        else:
+            rows = gateway.get_cash_flows(acc_id=account_id, trd_env=environment,
+                                          clearing_date=current.isoformat(), **controls)
+            if hasattr(rows, "to_dict"):
+                rows = rows.to_dict("records")
         if not isinstance(rows, list):
             raise ValueError("invalid broker cash flow response")
+        expected_acc = str(account_id)
+        expected_env = str(environment).strip().upper()
         for row in rows:
-            if (str(row.get("acc_id", account_id)) != str(account_id)
-                    or row.get("trd_env", environment) != environment
-                    or row.get("clearing_date") != current.isoformat()):
+            if not isinstance(row, dict):
+                raise ValueError("invalid broker cash flow row")
+            row_accs = {
+                str(row.get(k) or "").strip()
+                for k in ("acc_id", "account_id", "futu_account_id")
+                if str(row.get(k) or "").strip()
+            }
+            row_envs = {
+                str(row.get(k) or "").strip().upper()
+                for k in ("trd_env", "environment")
+                if str(row.get(k) or "").strip()
+            }
+            if (
+                (row_accs and (len(row_accs) > 1 or any(a != expected_acc for a in row_accs)))
+                or (row_envs and (len(row_envs) > 1 or any(e != expected_env for e in row_envs)))
+                or row.get("clearing_date") != current.isoformat()
+            ):
                 raise ValueError("broker cash flow scope mismatch")
             result.append(row)
         current += timedelta(days=1)

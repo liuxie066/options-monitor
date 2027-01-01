@@ -147,7 +147,8 @@ def test_future_conflicts_preserve_current_year_and_typed_cache(tmp_path, rows, 
     assert result.term_matched["2027-12-30"].reason == "calendar_source_conflict"
     assert result.term_matched["2028-01-28"].reason == "calendar_coverage_incomplete"
     assert result.trading_calendar_evidence["status"] == "ok"
-    assert cache["calendar_future"]["rows"] == rows
+    assert result.trading_calendar_evidence["future_opend"]["status"] == "rows"
+    assert "calendar_future" not in cache
     assert all(row["time"] <= "2026-12-31" for row in cache["calendar"]["rows"])
 
 

@@ -144,8 +144,8 @@ def execution(monkeypatch, tmp_path):
 
     state.execute = execute
     monkeypatch.setattr(app, "_prepare", prepare)
-    monkeypatch.setattr(app, "build_ready_futu_quote_gateway", gateway)
-    monkeypatch.setattr(app, "fetch_symbol_request", fetch)
+    monkeypatch.setattr("src.infrastructure.futu_gateway.build_ready_futu_quote_gateway", gateway)
+    monkeypatch.setattr("src.application.opend_symbol_fetching.fetch_symbol_request", fetch)
     monkeypatch.setattr(app, "current_exchange_rate_snapshot", fx)
     return state
 
@@ -311,7 +311,8 @@ def test_final_stale_recheck_removes_candidates_and_recounts_without_refetch(exe
 @pytest.mark.parametrize("stop", ["deadline", "cancelled"])
 def test_late_financial_fetch_preserves_prior_query_and_closes_after_sdk_returns(execution, monkeypatch, stop):
     entered, release, returned, cancelled = (threading.Event() for _ in range(4))
-    original_fetch = app.fetch_symbol_request
+    from src.application import opend_symbol_fetching as _osf
+    original_fetch = _osf.fetch_symbol_request
     responses = []
 
     def fetch(request):
@@ -320,7 +321,7 @@ def test_late_financial_fetch_preserves_prior_query_and_closes_after_sdk_returns
             assert release.wait(3), "test failed to release blocked financial SDK"
         return original_fetch(request)
 
-    monkeypatch.setattr(app, "fetch_symbol_request", fetch)
+    monkeypatch.setattr(_osf, "fetch_symbol_request", fetch)
 
     def run():
         try:

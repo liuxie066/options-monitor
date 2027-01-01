@@ -277,7 +277,7 @@ def test_same_run_quote_recovery_cannot_erase_missing_total_cash_assets(broker_i
             })
         return [], ['NVDA: Futu quote unavailable (underlier_quote_stale)']
     monkeypatch.setattr(app, '_read_futu_quotes', _reject_nvda)
-    monkeypatch.setattr(app, 'resolve_futu_quote_route', lambda _cfg: SimpleNamespace(ok=True, status='ok', host='127.0.0.1', port=11111))
+    monkeypatch.setattr("src.application.futu_quote_routing.resolve_futu_quote_route", lambda _cfg: SimpleNamespace(ok=True, status='ok', host='127.0.0.1', port=11111))
     context['position_sizing_evidence'] = collect(broker_inputs)
     fresh_dt = now - timedelta(seconds=5)
     entry = {

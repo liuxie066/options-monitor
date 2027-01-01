@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import argparse
+from concurrent.futures import CancelledError
 from contextlib import ExitStack
 from copy import deepcopy
 from dataclasses import dataclass, replace
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
 from functools import partial
 import importlib
 import json
@@ -12,7 +13,7 @@ import os
 import sys
 from pathlib import Path
 from time import monotonic
-from typing import TYPE_CHECKING, Any, Callable, Iterable
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Mapping
 from zoneinfo import ZoneInfo
 
 if TYPE_CHECKING:
@@ -79,13 +80,11 @@ from src.application.tick_scheduler_context import (
     build_tick_scheduler_context,
 )
 from src.application.experience_mode import validate_experience_request
-from src.application.futu_quote_routing import resolve_futu_quote_route
-from src.application.market_data_provider import require_market_data_provider
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.application.provider_admission import require_market_quote_port
+from src.infrastructure.fetch_control import check_fetch_control
 from src.infrastructure.external_services import (
     run_opend_watchdog,
     run_scan_scheduler_cli,
-    trading_day_via_futu,
 )
 
 from domain.storage.repositories import state_repo
@@ -121,7 +120,7 @@ _LAZY_IMPORTS: dict[str, tuple[str, str]] = {
     "finalize_multi_tick_run": ("src.application.multi_tick_finalization", "finalize_multi_tick_run"),
     "finalize_no_account_notification": ("src.application.multi_tick_finalization", "finalize_no_account_notification"),
     "merge_scan_outcomes": ("src.application.multi_tick_finalization", "merge_scan_outcomes"),
-    "trading_calendar_dates": ("src.application.opend_market_snapshot_fetching", "trading_calendar_dates"),
+    "trading_calendar_dates": ("domain.domain.performance.strategy_evaluation", "trading_calendar_dates"),
 }
 
 
@@ -226,6 +225,61 @@ def _experience_scan_completed(
     return requested == completed
 
 
+def _parse_trading_day_guard_receipt(
+    response: Any,
+    *,
+    market: str,
+    day_text: str,
+) -> bool | None:
+    if not isinstance(response, Mapping) or (
+        response.get("retcode") != 0
+        or response.get("coverage_complete") is not True
+        or response.get("pagination_complete") is not True
+        or response.get("page_count") != 1
+        or response.get("stale") is True
+        or response.get("fallback_cache") is True
+    ):
+        return None
+    for err_key in ("error_code", "error_message", "error", "error_class"):
+        if str(response.get(err_key) or "").strip():
+            return None
+    expected_market = str(market or "").strip().upper()
+    rec_market = str(response.get("market") or "").strip().upper()
+    if "market" in response and rec_market != expected_market:
+        return None
+    rec_start = str(response.get("start") or "").strip()
+    rec_end = str(response.get("end") or "").strip()
+    if ("start" in response and rec_start != day_text) or ("end" in response and rec_end != day_text):
+        return None
+    rows = response.get("rows")
+    if hasattr(rows, "to_dict"):
+        rows = rows.to_dict("records")
+    if not isinstance(rows, list) or any(not isinstance(row, Mapping) for row in rows):
+        return None
+    seen_state: bool | None = None
+    for row in rows:
+        raw = row.get("time") or row.get("date") or row.get("trade_date")
+        if not isinstance(raw, str):
+            return None
+        try:
+            parsed = date.fromisoformat(raw)
+        except ValueError:
+            return None
+        if parsed.isoformat() != raw or raw != day_text:
+            return None
+        kind = str(row.get("trade_date_type") or "").strip().upper()
+        if kind in {"WHOLE", "MORNING", "AFTERNOON", "TRADING"}:
+            row_state = True
+        elif kind in {"CLOSED", "HOLIDAY", "NONE", "NON_TRADING"}:
+            row_state = False
+        else:
+            return None
+        if seen_state is not None and seen_state != row_state:
+            return None
+        seen_state = row_state
+    return bool(seen_state) if seen_state is not None else False
+
+
 def _is_trading_day_guard_for_market(
     cfg: dict[str, Any], market: str, *, deadline: float | None = None,
     cancelled: Callable[[], bool] | None = None,
@@ -237,35 +291,33 @@ def _is_trading_day_guard_for_market(
     check_fetch_control(deadline, cancelled)
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     market_used = str(market or "").strip().upper() or "US"
-    provider = require_market_data_provider(cfg)
-    if provider.name != "opend":
-        gateway = None
-        try:
-            route = provider.resolve_quote_route(cfg, market=market_used)
-            if not route.ok or route.host is None or route.port is None:
-                return None, market_used
-            day = datetime.now(ZoneInfo({"US": "America/New_York", "HK": "Asia/Hong_Kong"}.get(
-                market_used, "UTC"))).date()
-            gateway = provider.open_quote_gateway(host=str(route.host), port=int(route.port))
-            response = provider.get_trading_days_with_receipt(
-                gateway, market=market_used, start=day.isoformat(), end=day.isoformat(), **controls)
-            check_fetch_control(deadline, cancelled)
-            return day.isoformat() in _lazy("trading_calendar_dates")(response, start=day, end=day, allow_empty=True), market_used
-        except Exception:
-            check_fetch_control(deadline, cancelled)
+    quote_port = require_market_quote_port(cfg)
+    session = None
+    try:
+        route = quote_port.resolve_route(cfg, market=market_used)
+        if not route.ok:
             return None, market_used
-        finally:
-            if gateway is not None:
-                gateway.close()
-    route = resolve_futu_quote_route(cfg, market=market_used)
-    if not route.ok or route.host is None or route.port is None:
+        day = datetime.now(ZoneInfo({
+            "US": "America/New_York",
+            "HK": "Asia/Hong_Kong",
+            "CN": "Asia/Shanghai",
+        }.get(market_used, "UTC"))).date()
+        day_text = day.isoformat()
+        session = quote_port.open_session(route, chain_cache=False, **controls)
+        receipt = quote_port.get_trading_days(
+            session, market=market_used, start=day_text, end=day_text, **controls,
+        )
+        response = receipt.to_dict() if hasattr(receipt, "to_dict") else receipt
+        check_fetch_control(deadline, cancelled)
+        return _parse_trading_day_guard_receipt(response, market=market_used, day_text=day_text), market_used
+    except (TimeoutError, CancelledError):
+        raise
+    except Exception:
+        check_fetch_control(deadline, cancelled)
         return None, market_used
-    return trading_day_via_futu(
-        host=str(route.host),
-        port=int(route.port),
-        market=market_used,
-        **controls,
-    )
+    finally:
+        if session is not None:
+            session.close()
 
 
 def _opening_chain_warmup_context(

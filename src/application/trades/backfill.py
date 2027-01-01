@@ -15,7 +15,30 @@ from src.application.trades.deal_identity import (
     completed_ledger_deal_keys,
     structured_deal_keys_from_assigned_stock_event,
 )
-from src.infrastructure.futu_history_deals import fetch_opend_history_deals
+def _default_history_deals_fetcher(
+    *,
+    host: str,
+    port: int,
+    futu_account_ids: list[str],
+    lookback_hours: float,
+    now: datetime | None = None,
+    targeted_deals: list[dict[str, str]] | None = None,
+) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    from src.application.provider_admission import open_broker_trade_history_port
+
+    history_port = open_broker_trade_history_port(
+        broker_id="futu",
+        route_binding={"host": host, "port": port},
+    )
+    try:
+        return history_port.fetch_history_deals(
+            physical_account_ids=futu_account_ids,
+            lookback_hours=lookback_hours,
+            now=now,
+            targeted_deals=targeted_deals,
+        )
+    finally:
+        history_port.close()
 from src.application.trades.order_fee_sync import fee_target_from_trusted_payload
 from src.application.trades.lifecycle_reconciliation import discover_lifecycle_cases
 from src.application.trades.inbox_authority import resolve_execution_inbox_path
@@ -142,7 +165,7 @@ def run_history_backfill(
     process_lock: Any | None = None,
     inbox_path: Path | None = None,
     checkpoint_path: Path | None = None,
-    history_deals_fn: Callable[..., tuple[list[dict[str, Any]], dict[str, Any]]] = fetch_opend_history_deals,
+    history_deals_fn: Callable[..., tuple[list[dict[str, Any]], dict[str, Any]]] = _default_history_deals_fetcher,
     enqueue_fee_target_fn: Callable[[tuple[str, str, str, str]], Any] | None = None,
     now_fn: Callable[[], datetime] | None = None,
 ) -> dict[str, Any]:

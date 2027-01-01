@@ -14,7 +14,11 @@ from domain.domain.candidate_defaults import (
     resolve_candidate_window,
 )
 from domain.domain.fetch_source import is_futu_fetch_source, resolve_symbol_fetch_source
-from src.application.market_data_provider import market_data_source, resolve_market_data_provider
+from src.application.provider_admission import (
+    market_data_source,
+    resolve_market_data_provider_name,
+    resolve_market_quote_port,
+)
 from src.application.strategy_policy import (
     SELL_CALL_FAMILY,
     SELL_PUT_FAMILY,
@@ -189,14 +193,14 @@ def merge_close_advice_requirements_into_prefetch_config(
             requirements_by_symbol.setdefault(symbol, []).append(requirement)
 
     candidate_indexes_by_symbol: dict[str, list[int]] = {}
-    candidate_routes_by_symbol: dict[str, set[tuple[str, str, int]]] = {}
+    candidate_routes_by_symbol: dict[str, set[tuple[str, str, int, str]]] = {}
     for index, item in enumerate(source_items):
         symbol = _symbol_key(str(item.get("symbol") or ""))
         if not symbol:
             continue
         candidate_indexes_by_symbol.setdefault(symbol, []).append(index)
         candidate_routes_by_symbol.setdefault(symbol, set()).add(
-            _candidate_binding_tuple(item, provider=resolve_market_data_provider(candidate_config).name)
+            _candidate_binding_tuple(item, provider=resolve_market_data_provider_name(candidate_config))
         )
 
     diagnostics: list[dict[str, Any]] = []
@@ -215,7 +219,7 @@ def merge_close_advice_requirements_into_prefetch_config(
         indexes = candidate_indexes_by_symbol.get(symbol, [])
         accepted: list[dict[str, Any]] = []
         rejected: list[dict[str, Any]] = []
-        preserved_binding: tuple[str, str, int] | None = None
+        preserved_binding: tuple[str, str, int, str] | None = None
         position_only_conflict = False
         candidate_route_ambiguous = len(candidate_routes) > 1
 
@@ -238,16 +242,22 @@ def merge_close_advice_requirements_into_prefetch_config(
             }
             if len(position_routes) == 1 and ready_requirements:
                 binding = dict(ready_requirements[0]["fetch_binding"])
-                position_only = {
+                fetch_section: dict[str, Any] = {"source": binding["source"]}
+                if binding.get("host"):
+                    fetch_section["host"] = binding["host"]
+                if binding.get("port") not in (None, ""):
+                    fetch_section["port"] = int(binding["port"])
+                if binding.get("route_key"):
+                    fetch_section["route_key"] = str(binding["route_key"])
+                position_only: dict[str, Any] = {
                     "symbol": symbol,
-                    "fetch": {
-                        "source": binding["source"],
-                        "host": binding["host"],
-                        "port": int(binding["port"]),
-                    },
+                    "fetch": fetch_section,
                     "sell_put": {"enabled": False},
                     "sell_call": {"enabled": False},
                 }
+                if binding.get("route_key"):
+                    position_only["_sealed_fetch_binding_route_key"] = str(binding["route_key"])
+                    position_only["_prefetch_route_key"] = str(binding["route_key"])
                 _append_position_requirements(
                     position_only,
                     ready_requirements,
@@ -268,18 +278,19 @@ def merge_close_advice_requirements_into_prefetch_config(
                 ),
                 reason="required_data_route_conflict",
             )
+        preserved_binding_dict: dict[str, Any] | None = None
+        if preserved_binding is not None:
+            preserved_binding_dict = {"source": preserved_binding[0]}
+            if preserved_binding[1]:
+                preserved_binding_dict["host"] = preserved_binding[1]
+            if preserved_binding[2]:
+                preserved_binding_dict["port"] = preserved_binding[2]
+            if preserved_binding[3]:
+                preserved_binding_dict["route_key"] = preserved_binding[3]
         diagnostics.append(
             {
                 "symbol": symbol,
-                "preserved_candidate_binding": (
-                    {
-                        "source": preserved_binding[0],
-                        "host": preserved_binding[1],
-                        "port": preserved_binding[2],
-                    }
-                    if preserved_binding is not None
-                    else None
-                ),
+                "preserved_candidate_binding": preserved_binding_dict,
                 "accepted_requirement_ids": sorted(
                     str(item.get("requirement_id") or "")
                     for item in accepted
@@ -320,7 +331,7 @@ def merge_wheel_requirements_into_prefetch_config(
         for item in resolve_watchlist_config(candidate_config)
         if isinstance(item, dict)
     ]
-    provider_name = resolve_market_data_provider(base_config).name
+    provider_name = resolve_market_data_provider_name(base_config)
     by_route = {
         (canonical_symbol(item.get("symbol")) or _symbol_key(str(item.get("symbol") or "")),
          _candidate_binding_tuple(item, provider=provider_name)): item
@@ -331,7 +342,7 @@ def merge_wheel_requirements_into_prefetch_config(
         if allowed_symbols is not None
         else None
     )
-    demands: dict[tuple[str, tuple[str, str, int], str], dict[str, Any]] = {}
+    demands: dict[tuple[str, tuple[str, str, int, str], str], dict[str, Any]] = {}
     for account in sorted(account_configs):
         config = account_configs[account]
         policy = resolve_wheel_config(config, account)
@@ -374,8 +385,9 @@ def merge_wheel_requirements_into_prefetch_config(
                 continue
             route = (
                 str(binding["source"]),
-                _physical_host(binding["host"]),
-                int(binding["port"]),
+                _physical_host(binding.get("host")),
+                _to_int(binding.get("port"), 0),
+                str(binding.get("route_key") or "").strip(),
             )
             key = (symbol, route, direction)
             current = demands.setdefault(
@@ -398,12 +410,22 @@ def merge_wheel_requirements_into_prefetch_config(
     for (symbol, route, direction), demand in sorted(demands.items()):
         item = by_route.get((symbol, route))
         if item is None:
+            fetch_section = {"source": route[0]}
+            if route[1]:
+                fetch_section["host"] = route[1]
+            if route[2]:
+                fetch_section["port"] = route[2]
+            if route[3]:
+                fetch_section["route_key"] = route[3]
             item = {
                 "symbol": symbol,
-                "fetch": {"source": route[0], "host": route[1], "port": route[2]},
+                "fetch": fetch_section,
                 "sell_put": {"enabled": False},
                 "sell_call": {"enabled": False},
             }
+            if route[3]:
+                item["_sealed_fetch_binding_route_key"] = route[3]
+                item["_prefetch_route_key"] = route[3]
             items.append(item)
             by_route[(symbol, route)] = item
         item[f"_wheel_{direction}"] = demand
@@ -414,24 +436,65 @@ def merge_wheel_requirements_into_prefetch_config(
 def _candidate_binding_tuple(
     symbol_cfg: dict[str, Any],
     *, provider: str = "opend",
-) -> tuple[str, str, int]:
+) -> tuple[str, str, int, str]:
     fetch_cfg = _as_dict(symbol_cfg.get("fetch"))
     source, _decision = resolve_symbol_fetch_source(fetch_cfg)
+    if str(provider or "opend").strip().lower() == "opend":
+        host = _physical_host(fetch_cfg.get("host") or "127.0.0.1")
+        port = _to_int(fetch_cfg.get("port") or 11111, 11111)
+        return (
+            market_data_source(provider, source),
+            host,
+            port,
+            "",
+        )
+    symbol = _symbol_key(str(symbol_cfg.get("symbol") or ""))
+    if symbol:
+        route = resolve_market_quote_port(provider=provider).resolve_route(
+            {
+                "market_data": {"provider": provider},
+                "symbols": [dict(symbol_cfg)],
+            },
+            symbol=symbol,
+        )
+        if not route.ok:
+            sealed_rk = str(symbol_cfg.get("_sealed_fetch_binding_route_key") or "").strip()
+            if sealed_rk and route.status == "missing":
+                return (
+                    market_data_source(provider, source),
+                    "",
+                    0,
+                    sealed_rk,
+                )
+            return (
+                market_data_source(provider, source),
+                "",
+                0,
+                f"__unavailable__:{route.status}",
+            )
+        return (
+            str(route.source).strip().lower(),
+            "",
+            0,
+            route.neutral_route_key(),
+        )
     return (
         market_data_source(provider, source),
-        _physical_host(fetch_cfg.get("host") or "127.0.0.1"),
-        _to_int(fetch_cfg.get("port") or 11111, 11111),
+        "",
+        0,
+        "",
     )
 
 
 def _requirement_binding_tuple(
     requirement: dict[str, Any],
-) -> tuple[str, str, int]:
+) -> tuple[str, str, int, str]:
     binding = _as_dict(requirement.get("fetch_binding"))
     return (
         str(binding.get("source") or "").strip().lower(),
         _physical_host(binding.get("host")),
         _to_int(binding.get("port"), 0),
+        str(binding.get("route_key") or "").strip(),
     )
 
 
@@ -524,7 +587,7 @@ def _stable_symbol_config_key(symbol_cfg: dict[str, Any]) -> tuple[str, str, str
     )
     return (
         str(symbol_cfg.get("symbol") or "").strip().upper(),
-        f"{fetch.get('source') or ''}:{fetch.get('host') or ''}:{fetch.get('port') or ''}",
+        f"{fetch.get('source') or ''}:{fetch.get('host') or ''}:{fetch.get('port') or ''}:{fetch.get('route_key') or ''}",
         canonical,
     )
 
@@ -534,6 +597,7 @@ class PrefetchSymbolPlan:
     symbol_cfgs: list[dict[str, Any]]
     requested_symbols: list[str]
     deduped_groups: list[dict[str, Any]]
+    route_conflicts: tuple[dict[str, Any], ...] = ()
 
     @property
     def requested_count(self) -> int:
@@ -548,12 +612,15 @@ class PrefetchSymbolPlan:
         return max(0, self.requested_count - self.unique_count)
 
     def summary(self) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "requested_count": self.requested_count,
             "unique_count": self.unique_count,
             "deduped_count": self.deduped_count,
             "deduped_groups": [dict(group) for group in self.deduped_groups],
         }
+        if self.route_conflicts:
+            payload["route_conflicts"] = [dict(item) for item in self.route_conflicts]
+        return payload
 
 
 @dataclass(frozen=True)
@@ -604,21 +671,39 @@ class PrefetchBudgetPlan:
         }
 
 
-def build_prefetch_symbol_plan(symbol_cfgs: list[dict[str, Any]]) -> PrefetchSymbolPlan:
+def build_prefetch_symbol_plan(
+    symbol_cfgs: list[dict[str, Any]],
+    *,
+    market_data_provider: str = "opend",
+) -> PrefetchSymbolPlan:
     requested_symbols = [
         str(item.get("symbol") or "").strip()
         for item in symbol_cfgs
         if isinstance(item, dict) and str(item.get("symbol") or "").strip()
     ]
+    is_non_opend = str(market_data_provider or "opend").strip().lower() != "opend"
     groups: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    group_route_keys: dict[tuple[Any, ...], str] = {}
+    routes_by_symbol: dict[str, set[str]] = {}
     for idx, cfg in enumerate(symbol_cfgs):
-        key = _dedupe_key(cfg, idx=idx)
+        key, resolved_rk = _dedupe_key(
+            cfg,
+            idx=idx,
+            market_data_provider=market_data_provider,
+        )
         groups.setdefault(key, []).append(cfg)
+        if resolved_rk is not None:
+            group_route_keys[key] = resolved_rk
+            sym_key = _symbol_key(str((cfg or {}).get("symbol") or ""))
+            if sym_key:
+                routes_by_symbol.setdefault(sym_key, set()).add(resolved_rk)
 
     merged_cfgs: list[dict[str, Any]] = []
     deduped_groups: list[dict[str, Any]] = []
-    for items in groups.values():
+    for key, items in groups.items():
         merged = merge_prefetch_symbol_configs(items)
+        if is_non_opend and key in group_route_keys:
+            merged["_prefetch_route_key"] = group_route_keys[key]
         merged_cfgs.append(merged)
         if len(items) > 1:
             deduped_groups.append(
@@ -633,10 +718,21 @@ def build_prefetch_symbol_plan(symbol_cfgs: list[dict[str, Any]]) -> PrefetchSym
                 }
             )
 
+    route_conflicts = tuple(
+        {
+            "symbol": sym,
+            "route_keys": sorted(rkeys),
+            "reason": "required_data_route_conflict",
+        }
+        for sym, rkeys in sorted(routes_by_symbol.items())
+        if len(rkeys) > 1
+    )
+
     return PrefetchSymbolPlan(
         symbol_cfgs=merged_cfgs,
         requested_symbols=requested_symbols,
         deduped_groups=deduped_groups,
+        route_conflicts=route_conflicts,
     )
 
 
@@ -896,15 +992,48 @@ def _strategy_payload(
     }
 
 
-def _dedupe_key(symbol_cfg: dict[str, Any], *, idx: int) -> tuple[Any, ...]:
+def _dedupe_key(
+    symbol_cfg: dict[str, Any],
+    *,
+    idx: int,
+    market_data_provider: str = "opend",
+) -> tuple[tuple[Any, ...], str | None]:
     symbol = str((symbol_cfg or {}).get("symbol") or "").strip()
     if not symbol:
-        return ("empty", idx)
+        return ("empty", idx), None
     fetch_cfg = _as_dict((symbol_cfg or {}).get("fetch"))
     source, _decision = resolve_symbol_fetch_source(fetch_cfg)
+    if str(market_data_provider or "opend").strip().lower() != "opend":
+        quote_port = resolve_market_quote_port(provider=market_data_provider)
+        route = quote_port.resolve_route(
+            {
+                "market_data": {"provider": market_data_provider},
+                "symbols": [dict(symbol_cfg)],
+            },
+            symbol=symbol,
+        )
+        if route.ok:
+            rk = route.neutral_route_key()
+            return (
+                "symbol_route",
+                _symbol_key(symbol),
+                route.provider,
+                str(route.source).strip().lower(),
+                rk,
+            ), rk
+        sealed_rk = str((symbol_cfg or {}).get("_sealed_fetch_binding_route_key") or "").strip()
+        if sealed_rk and route.status == "missing":
+            return (
+                "symbol_route",
+                _symbol_key(symbol),
+                quote_port.provider_name,
+                market_data_source(market_data_provider, source),
+                sealed_rk,
+            ), sealed_rk
+        return ("route_unavailable", _symbol_key(symbol), idx), f"__unavailable__:{idx}"
     host = _physical_host(fetch_cfg.get("host") or "127.0.0.1")
     port = _to_int(fetch_cfg.get("port") or 11111, 11111)
-    return ("symbol", _symbol_key(symbol), source, host, int(port))
+    return ("symbol", _symbol_key(symbol), source, host, int(port)), None
 
 
 def _symbol_key(symbol: str) -> str:

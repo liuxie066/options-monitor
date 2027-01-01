@@ -24,7 +24,6 @@ from src.application.account_config import (
     resolve_funds_account_broker,
 )
 from src.application.config_loader import resolve_data_config_path
-from src.application.futu_portfolio_context import fetch_futu_portfolio_context
 from src.application.portfolio_assignment_scenario import prepare_position_sizing_evidence
 from src.infrastructure.io_utils import atomic_write_json, is_fresh, load_cached_json
 from domain.domain.portfolio_scope import portfolio_scope_id
@@ -151,7 +150,6 @@ def load_portfolio_context(
             log=log,
             runtime_config=runtime_config,
             portfolio_source=portfolio_source,
-            fetch_futu_portfolio_context_fn=fetch_futu_portfolio_context,
             required_position_asset_types=("stock",),
             exchange_rate_cache_path=(shared_state_dir / "rate_cache.json" if shared_state_dir else shared_exchange_rate_cache_path(runtime_root)),
             **({"exchange_rate_observation": exchange_rate_observation} if exchange_rate_observation is not _PORTFOLIO_FX_NOT_PROVIDED else {}),

@@ -16,10 +16,11 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Mapping
 
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 
 from domain.domain.symbol_identity import symbol_market
-from src.application.market_data_provider import resolve_market_data_provider
+from src.application.provider_admission import resolve_market_quote_port
+from src.ports.market_quote import MarketQuoteRoute
 from src.application.opend_utils import normalize_underlier
 from src.application.required_data_fetching import (
     RequiredDataFetchRequest,
@@ -131,7 +132,7 @@ def refresh_roll_quote_evidence(
     state and quote rights are observed after the quote receipt so the
     evaluation's ``state_time >= snapshot`` coherence rule still holds.
     """
-    provider = resolve_market_data_provider(dict(config))
+    quote_port = resolve_market_quote_port(dict(config))
     controls = {"deadline": deadline, "cancelled": cancelled} if deadline is not None or cancelled is not None else {}
     rows_by_symbol: dict[str, list[dict[str, Any]]] = {}
     market_state: dict[str, dict[str, Any]] = {}
@@ -146,21 +147,48 @@ def refresh_roll_quote_evidence(
         if not symbol or not expirations:
             reason_codes.append("quote_refresh_target_invalid")
             continue
+        target_route_key = str(target.get("route_key") or "").strip() or None
+        target_host = str(target.get("host") or "").strip()
+        target_port = target.get("port")
+        default_source = (
+            quote_port.source_name()
+            if callable(getattr(quote_port, "source_name", None))
+            else str(getattr(quote_port, "provider_name", "opend") or "opend")
+        )
+        target_source = str(target.get("source") or default_source).strip() or default_source
+        is_opend = str(quote_port.provider_name or "opend").strip().lower() == "opend"
+        opaque_binding: dict[str, Any] = (
+            {"host": target_host or "127.0.0.1", "port": int(target_port or 11111)}
+            if is_opend
+            else (
+                {"host": target_host, "port": int(target_port)}
+                if target_host and target_port not in (None, "")
+                else {}
+            )
+        )
+        refresh_route = MarketQuoteRoute(
+            provider=quote_port.provider_name,
+            source=target_source,
+            status="ok",
+            route_key=target_route_key,
+            opaque_binding=opaque_binding,
+        )
         try:
             payload = execute_required_data_opend(
                 base=Path(base_dir),
                 request=RequiredDataFetchRequest(
                     symbol=symbol,
                     limit_expirations=max(1, len(expirations)),
-                    host=str(target.get("host") or "127.0.0.1"),
-                    port=int(target.get("port") or 11111),
+                    host=target_host or ("127.0.0.1" if is_opend else ""),
+                    port=int(target_port) if target_port not in (None, "") else (11111 if is_opend else 0),
                     option_types="put",
                     min_strike=target.get("min_strike"),
                     max_strike=target.get("max_strike"),
                     explicit_expirations=expirations,
                     trading_date=target.get("trading_date"),
                     chain_cache=True,
-                    market_data_provider=provider.name,
+                    market_data_provider=quote_port.provider_name,
+                    route=refresh_route,
                     deadline=deadline,
                     cancelled=cancelled,
                 ),
@@ -190,11 +218,7 @@ def refresh_roll_quote_evidence(
         received = _received_after(datetime.now(timezone.utc), rows)
         check_fetch_control(deadline, cancelled)
         try:
-            gateway = provider.open_quote_gateway(
-                host=str(target.get("host") or "127.0.0.1"),
-                port=int(target.get("port") or 11111),
-                **controls,
-            )
+            gateway = quote_port.open_session(refresh_route, **controls)
         except Exception:
             check_fetch_control(deadline, cancelled)
             gateway = None
@@ -203,7 +227,7 @@ def refresh_roll_quote_evidence(
             continue
         try:
             state = _market_state_receipt(
-                provider, gateway, symbol=symbol, received=received,
+                quote_port, gateway, symbol=symbol, received=received,
                 deadline=deadline, cancelled=cancelled,
             )
             if state is not None:
@@ -212,7 +236,7 @@ def refresh_roll_quote_evidence(
                 reason_codes.append("quote_refresh_state_unavailable")
             if market and market not in quote_rights:
                 rights = _quote_rights_receipt(
-                    provider, gateway, market=market, received=received,
+                    quote_port, gateway, market=market, received=received,
                     deadline=deadline, cancelled=cancelled,
                 )
                 if rights is not None:

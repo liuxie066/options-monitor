@@ -58,7 +58,7 @@ from src.application.opening_candidate_snapshot import (
 from src.application.candidate_snapshot_manifest import (
     publish_candidate_snapshot_manifest,
 )
-from src.infrastructure.futu_gateway import check_fetch_control
+from src.infrastructure.fetch_control import check_fetch_control
 from src.application.required_data_snapshot import (
     FrozenRequiredDataBatch,
     resolve_frozen_required_data_csv_bytes_batch,

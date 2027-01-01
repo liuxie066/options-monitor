@@ -327,7 +327,7 @@ def test_trade_events_fee_sync_defaults_to_dry_run(monkeypatch, tmp_path: Path, 
             )
         },
     )
-    monkeypatch.setattr(cli, "OpenDHistoryDealClient", _Client)
+    monkeypatch.setattr("src.infrastructure.futu_history_deals.OpenDHistoryDealClient", _Client)
 
     def _sync(_repo, **kwargs):  # type: ignore[no-untyped-def]
         calls.append({"sync": kwargs})
