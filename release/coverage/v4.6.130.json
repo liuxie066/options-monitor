@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.130",
+  "base": {
+    "tag": "v4.6.129",
+    "commit": "8604eb89469a2b057547691b52d68bbfccf2e857"
+  },
+  "reviewed_head": "08ca14fcbf01ed47008ef305925036de7e2dd08e",
+  "commits": [
+    {
+      "sha": "82a5e76526fbbc8020ee6fc5b44a8b833e0760b9",
+      "subject": "fix(service-drift): require LoadState for retired unit checks and disable stale property cache"
+    },
+    {
+      "sha": "08ca14fcbf01ed47008ef305925036de7e2dd08e",
+      "subject": "Merge pull request #1684 from liuxie066/cindy/steady-panini"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复 Linux 真实 `systemd` 下 `service drift` 预取属性缺 `LoadState` 且未绕过读取缓存，导致已退役自动升级单元被持续误报仍在加载的问题（#1684）。",
+      "commits": [
+        "82a5e76526fbbc8020ee6fc5b44a8b833e0760b9",
+        "08ca14fcbf01ed47008ef305925036de7e2dd08e"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "82a5e76526fbbc8020ee6fc5b44a8b833e0760b9",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1684"
+      ]
+    },
+    {
+      "commit": "08ca14fcbf01ed47008ef305925036de7e2dd08e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1684"
+      ]
+    }
+  ]
+}
