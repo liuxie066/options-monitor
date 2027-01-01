@@ -97,7 +97,12 @@ from src.application.required_data_snapshot import (
     seal_required_data_snapshot,
 )
 from src.application.sell_put_strategy_risk import enrich_and_filter_sell_put_underwriting
-from src.infrastructure.exchange_rates import CurrencyConverter, ExchangeRates
+from src.infrastructure.exchange_rates import (
+    CurrencyConverter,
+    ExchangeRates,
+    calendar_evidence,
+    quote_session_start,
+)
 from cash_evidence_helpers import cash_portfolio
 from tests.test_daily_decision_brief_service import (
     _earnings_evidence,
@@ -110,16 +115,50 @@ from tests.test_sell_put_strategy_risk import _candidate
 def _fx_observation(
     *, hkd: float | None = 0.9, usd: float | None = 7.2, now: datetime | None = None
 ) -> dict[str, Any]:
-    ts = (now or datetime.now(timezone.utc)).isoformat()
+    now_dt = now if now is not None else datetime.now(timezone.utc)
+    if now_dt.tzinfo is None or now_dt.utcoffset() is None:
+        raise ValueError(f"FX observation timestamp must be timezone-aware: {now_dt!r}")
+    now_dt = now_dt.astimezone(timezone.utc)
+    cal = calendar_evidence()
+    supported_years = set(cal.get("years") or ())
+    cn_tz = _MARKET_TZ["CN"]
+    local_dt = now_dt.astimezone(cn_tz)
+    if local_dt.year not in supported_years:
+        raise ValueError(f"no verified FX calendar evidence for {now_dt.isoformat()}")
+
+    if quote_session_start(now_dt) is not None:
+        quote_dt = now_dt
+        quality = "fresh"
+    else:
+        quote_dt = None
+        local_day = local_dt.date()
+        has_full_closure = (
+            quote_session_start(datetime(local_day.year, local_day.month, local_day.day, 12, 0, tzinfo=cn_tz)) is None
+        )
+        for offset in range(1, 32):
+            day = local_day - timedelta(days=offset)
+            if day.year not in supported_years:
+                break
+            candidate = quote_session_start(datetime(day.year, day.month, day.day, 12, 0, tzinfo=cn_tz))
+            if candidate is not None and candidate <= local_dt:
+                quote_dt = candidate.astimezone(timezone.utc)
+                break
+            has_full_closure = True
+        if quote_dt is None:
+            raise ValueError(f"no verified FX trading session found within 31 days before {now_dt.isoformat()}")
+        quality = "holiday_carried" if has_full_closure else "fresh"
+
+    quote_ts = quote_dt.isoformat()
+    obs_ts = now_dt.isoformat()
     pairs: dict[str, Any] = {}
     rates: dict[str, float] = {}
     if hkd is not None:
         pairs["HKDCNY"] = {
             "rate": hkd,
             "source": "tencent_quote",
-            "quote_at_utc": ts,
-            "observed_at_utc": ts,
-            "quality": "fresh",
+            "quote_at_utc": quote_ts,
+            "observed_at_utc": obs_ts,
+            "quality": quality,
             "display_eligible": True,
             "capacity_eligible": True,
         }
@@ -128,9 +167,9 @@ def _fx_observation(
         pairs["USDCNY"] = {
             "rate": usd,
             "source": "tencent_quote",
-            "quote_at_utc": ts,
-            "observed_at_utc": ts,
-            "quality": "fresh",
+            "quote_at_utc": quote_ts,
+            "observed_at_utc": obs_ts,
+            "quality": quality,
             "display_eligible": True,
             "capacity_eligible": True,
         }
@@ -138,9 +177,10 @@ def _fx_observation(
     return {
         "schema_version": 2,
         "source": "tencent_quote",
-        "timestamp": ts,
-        "observed_at": ts,
-        "evaluated_at_utc": ts,
+        "timestamp": quote_ts if pairs else "",
+        "observed_at": obs_ts,
+        "evaluated_at_utc": obs_ts,
+        "calendar": cal,
         "pairs": pairs,
         "rates": rates,
     }
