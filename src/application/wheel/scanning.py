@@ -3,6 +3,7 @@ from domain.domain.symbol_identity import canonical_symbol
 from domain.domain.wheel.config import resolve_wheel_symbol_policy, WHEEL_POLICY_FIELDS, WHEEL_CALL_DEFAULTS, WHEEL_PUT_DEFAULTS
 
 import logging
+import os
 from datetime import datetime, timezone
 from io import BytesIO
 from pathlib import Path
@@ -101,13 +102,51 @@ def _batch_economics(batch: Mapping[str, Any], stock: Mapping[str, Any]) -> dict
     }
 
 
-def _frames_from_snapshot(
+def _normalize_optional_input_root(value: Path | str | None) -> Path | None:
+    if value is None:
+        return None
+    if isinstance(value, Path):
+        return value.resolve()
+    text = str(value).strip()
+    return Path(text).resolve() if text else None
+
+
+def _frozen_entry_input_root(
+    entry: Mapping[str, Any],
+    manifest: Mapping[str, Any] | None = None,
+) -> Path | None:
+    raw_root = str(entry.get("required_data_root") or "").strip()
+    if raw_root:
+        return Path(raw_root).resolve()
+    manifest_path = str(entry.get("manifest_path") or "").strip()
+    root_relpath = (
+        str(manifest.get("required_data_root_relpath") or "").strip()
+        if isinstance(manifest, Mapping)
+        else ""
+    )
+    if manifest_path and root_relpath:
+        return (Path(manifest_path).parent / root_relpath).resolve()
+    return None
+
+
+def _mapping_input_root(snapshot: Mapping[str, Any]) -> Path | None:
+    raw_root = snapshot.get("input_root") or snapshot.get("required_data_root")
+    if isinstance(raw_root, (Path, str)):
+        return _normalize_optional_input_root(raw_root)
+    return None
+
+
+def _resolve_snapshot_frames_and_roots(
     snapshot: FrozenRequiredDataBatch | Mapping[str, Any],
     symbols: list[str],
-) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    *,
+    input_root: Path | str | None = None,
+) -> tuple[dict[str, pd.DataFrame], dict[str, str], dict[str, Path | None]]:
+    explicit_root = _normalize_optional_input_root(input_root)
     if isinstance(snapshot, FrozenRequiredDataBatch):
         frames: dict[str, pd.DataFrame] = {}
         unavailable: dict[str, str] = {}
+        input_roots: dict[str, Path | None] = {}
         for symbol in symbols:
             try:
                 entry, csv_bytes = snapshot.resolve(symbol)
@@ -117,9 +156,10 @@ def _frames_from_snapshot(
                 frames[symbol] = covered_required_data_frame(frame, coverage)
                 if coverage and coverage.get("status") == "partial":
                     frames[symbol].attrs["required_data_coverage"] = coverage
+                input_roots[symbol] = _frozen_entry_input_root(entry, snapshot.manifest) or explicit_root
             except (FrozenRequiredDataUnavailable, pd.errors.ParserError, pd.errors.EmptyDataError, UnicodeDecodeError) as exc:
                 unavailable[symbol] = getattr(exc, "reason", "required_data_invalid")
-        return frames, unavailable
+        return frames, unavailable, input_roots
     supplied = snapshot.get("frames") if isinstance(snapshot, Mapping) else None
     supplied = supplied if isinstance(supplied, Mapping) else snapshot
     frames = {
@@ -127,9 +167,20 @@ def _frames_from_snapshot(
         for symbol, frame in supplied.items()
         if isinstance(frame, pd.DataFrame)
     }
-    return frames, {
-        symbol: "symbol_entry_missing" for symbol in symbols if symbol not in frames
-    }
+    resolved_root = explicit_root or (_mapping_input_root(snapshot) if isinstance(snapshot, Mapping) else None)
+    return (
+        frames,
+        {symbol: "symbol_entry_missing" for symbol in symbols if symbol not in frames},
+        {symbol: resolved_root for symbol in symbols if symbol in frames},
+    )
+
+
+def _frames_from_snapshot(
+    snapshot: FrozenRequiredDataBatch | Mapping[str, Any],
+    symbols: list[str],
+) -> tuple[dict[str, pd.DataFrame], dict[str, str]]:
+    frames, unavailable, _ = _resolve_snapshot_frames_and_roots(snapshot, symbols)
+    return frames, unavailable
 
 
 def _coverage_fields(frames: Mapping[str, pd.DataFrame], symbol: str) -> dict[str, Any]:
@@ -164,7 +215,7 @@ def _candidate_universe(
     direction: str,
     symbols: list[str],
     frames: Mapping[str, pd.DataFrame],
-    input_root: Path,
+    input_root: Path | None,
     exchange_rate_converter: Any,
     decision_time_ms: int,
     policy: Mapping[str, Any],
@@ -214,38 +265,65 @@ def _candidate_universe(
         )
         return payload
 
-    return (
-        run_candidate_scan(
-            config=CandidateScanConfig(
-                mode=direction,
-                symbols=symbols,
-                input_root=input_root,
-                min_dte=int(policy["min_dte"]),
-                max_dte=int(policy["max_dte"]),
-                min_strike=None,
-                max_strike=None,
-                min_open_interest=float(policy["min_open_interest"]),
-                min_volume=float(policy["min_volume"]),
-                max_spread_ratio=None,
-                min_annualized_net_return=None,
-                min_net_income=0,
-                required_data_frames=frames,
-            ),
-            deps=CandidateScanDependencies(
-                compute_metrics_fn=compute,
-                build_row_fn=build,
-                metric_reject_reason_fn=lambda _contract: calculation_rejection,
-            ),
-            calculation_decision_sink_fn=decisions.extend,
+    # Never fall back to process cwd; when no frozen input_root is supplied,
+    # direct the scanner at os.devnull so cwd earnings files are never read.
+    effective_input_root = input_root if input_root is not None else Path(os.devnull)
+    universe = run_candidate_scan(
+        config=CandidateScanConfig(
+            mode=direction,
+            symbols=symbols,
+            input_root=effective_input_root,
+            min_dte=int(policy["min_dte"]),
+            max_dte=int(policy["max_dte"]),
+            min_strike=None,
+            max_strike=None,
+            min_open_interest=float(policy["min_open_interest"]),
+            min_volume=float(policy["min_volume"]),
+            max_spread_ratio=None,
+            min_annualized_net_return=None,
+            min_net_income=0,
+            required_data_frames=frames,
         ),
-        decisions,
+        deps=CandidateScanDependencies(
+            compute_metrics_fn=compute,
+            build_row_fn=build,
+            metric_reject_reason_fn=lambda _contract: calculation_rejection,
+        ),
+        calculation_decision_sink_fn=decisions.extend,
     )
+    if input_root is None and not universe.empty:
+        reason = "earnings_calendar_input_root_unavailable"
+        universe["earnings_evidence_status"] = "data_unavailable"
+        universe["earnings_reason_code"] = reason
+        universe["earnings_hard_coverage_status"] = "unavailable"
+        universe["earnings_hard_reason_codes"] = pd.Series(
+            [[reason] for _ in range(len(universe))],
+            index=universe.index,
+            dtype=object,
+        )
+        universe["earnings_snapshot_hash"] = pd.Series(
+            [None] * len(universe),
+            index=universe.index,
+            dtype=object,
+        )
+        universe["earnings_artifact_path"] = pd.Series(
+            [None] * len(universe),
+            index=universe.index,
+            dtype=object,
+        )
+        universe["earnings_error"] = pd.Series(
+            [None] * len(universe),
+            index=universe.index,
+            dtype=object,
+        )
+    return universe, decisions
 
 
 def _scan_symbols(
     *, direction: str, symbols: list[str], frames: Mapping[str, pd.DataFrame],
     unavailable_symbols: Mapping[str, str], converter: Any, decision_time_ms: int,
     policy: Mapping[str, Any],
+    input_roots: Mapping[str, Path | None] | None = None,
 ) -> tuple[dict[str, list[dict[str, Any]]], dict[str, list[dict[str, Any]]], list[dict[str, Any]], set[str]]:
     candidates_by_symbol = {}
     decisions_by_symbol = {}
@@ -256,9 +334,10 @@ def _scan_symbols(
         if symbol in unavailable_symbols:
             continue
         try:
+            symbol_input_root = input_roots.get(symbol) if input_roots is not None else None
             universe, decisions = _candidate_universe(
                 direction=direction, symbols=[symbol], frames=frames,
-                input_root=Path("."), exchange_rate_converter=converter,
+                input_root=symbol_input_root, exchange_rate_converter=converter,
                 decision_time_ms=int(decision_time_ms), policy=symbol_policy,
             )
             accepted = []
@@ -459,6 +538,7 @@ def run_wheel_call_scan(
     fee_context: Any,
     *,
     decision_time_ms: int,
+    input_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build Wheel Call candidates from one already-frozen required-data batch."""
 
@@ -499,12 +579,15 @@ def run_wheel_call_scan(
         and _branch_evidence_reason(row) is None
     ]
     symbols = sorted({(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in scan_batches})
-    frames, unavailable_symbols = _frames_from_snapshot(required_data_snapshot, symbols)
+    frames, unavailable_symbols, input_roots = _resolve_snapshot_frames_and_roots(
+        required_data_snapshot, symbols, input_root=input_root,
+    )
     converter = fee_context.get("exchange_rate_converter") if isinstance(fee_context, Mapping) else fee_context
     common_candidates_by_symbol, decisions_by_symbol, calculation_decisions, failed_symbols = _scan_symbols(
         direction="call", symbols=symbols, frames=frames,
         unavailable_symbols=unavailable_symbols, converter=converter,
         decision_time_ms=decision_time_ms, policy=wheel_config,
+        input_roots=input_roots,
     )
     scopes: list[dict[str, Any]] = []
     raw_by_batch: dict[str, list[dict[str, Any]]] = {}
@@ -701,6 +784,7 @@ def run_wheel_put_scan(
     fee_context: Any,
     *,
     decision_time_ms: int,
+    input_root: Path | str | None = None,
 ) -> dict[str, Any]:
     """Build Wheel Put candidates without assigning account cash per branch."""
 
@@ -731,9 +815,10 @@ def run_wheel_put_scan(
     symbols = sorted(
         {(canonical_symbol(row.get("symbol")) or str(row.get("symbol") or "").strip().upper()) for row in scan_branches}
     )
-    frames, unavailable_symbols = _frames_from_snapshot(
+    frames, unavailable_symbols, input_roots = _resolve_snapshot_frames_and_roots(
         required_data_snapshot,
         symbols,
+        input_root=input_root,
     )
     converter = (
         fee_context.get("exchange_rate_converter")
@@ -744,6 +829,7 @@ def run_wheel_put_scan(
         direction="put", symbols=symbols, frames=frames,
         unavailable_symbols=unavailable_symbols, converter=converter,
         decision_time_ms=decision_time_ms, policy=wheel_config,
+        input_roots=input_roots,
     )
     scopes: list[dict[str, Any]] = []
     raw_by_branch: dict[str, list[dict[str, Any]]] = {}

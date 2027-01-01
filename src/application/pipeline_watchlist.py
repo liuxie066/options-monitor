@@ -1004,6 +1004,7 @@ def run_watchlist_pipeline_default(
                             {fact["symbol"]: fact for fact in coverage_facts},
                             fee_context,
                             decision_time_ms=int(captured_at.timestamp() * 1000),
+                            input_root=required_data_dir,
                         )
                     except Exception:
                         call_scan = _wheel_scan_placeholder(
@@ -1058,6 +1059,7 @@ def run_watchlist_pipeline_default(
                             required_data_snapshot_batch,
                             fee_context,
                             decision_time_ms=int(captured_at.timestamp() * 1000),
+                            input_root=required_data_dir,
                         )
                     except Exception:
                         put_scan = _wheel_scan_placeholder(
