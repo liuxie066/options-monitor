@@ -95,17 +95,22 @@ def test_real_xdist_shards_prove_full_discovery_including_skips(tmp_path):
     assert manifest.verify(receipts, count=2, revision="abc") == 24
 
 
-@pytest.mark.parametrize("source", [
-    "def test_bad(): assert False\n",
-    "import pytest\n@pytest.fixture\ndef broken(): raise RuntimeError('setup')\ndef test_bad(broken): pass\n",
-    "import os\ndef test_bad(): os._exit(1)\n",
-    "def broken syntax\n",
+@pytest.mark.parametrize("source,expect_worker_crash", [
+    ("def test_bad(): assert False\n", False),
+    ("import pytest\n@pytest.fixture\ndef broken(): raise RuntimeError('setup')\ndef test_bad(broken): pass\n", False),
+    ("import os\ndef test_bad(): os._exit(1)\n", True),
+    ("def broken syntax\n", False),
 ])
-def test_real_xdist_failure_cannot_produce_successful_receipt(tmp_path, source):
+def test_real_xdist_failure_cannot_produce_successful_receipt(tmp_path, source, expect_worker_crash):
     (tmp_path / "test_bad.py").write_text(source)
     result, receipt = _run(tmp_path, 0, count=1)
     assert result.returncode != 0
     assert receipt is not None
+    if expect_worker_crash:
+        output = result.stdout + result.stderr
+        assert "INTERNALERROR" not in output, output
+        assert result.returncode != pytest.ExitCode.INTERNAL_ERROR, output
+        assert "worker failed or omitted collection receipt" in receipt["errors"]
     with pytest.raises(ValueError):
         manifest.verify([receipt], count=1, revision="abc")
 
@@ -167,6 +172,44 @@ def _plugin():
     plugin = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(plugin)
     return plugin
+
+
+@pytest.mark.parametrize("node_attrs,error", [
+    pytest.param({}, "worker crashed", id="missing_workeroutput_error_true"),
+    pytest.param({}, None, id="missing_workeroutput_error_false"),
+    pytest.param({"workeroutput": None}, None, id="workeroutput_none"),
+    pytest.param({"workeroutput": ["not-a-dict"]}, None, id="workeroutput_non_dict"),
+    pytest.param({"workeroutput": {}}, None, id="ci_collection_missing"),
+    pytest.param({"workeroutput": {"ci_collection": [["a"], ["a"]]}}, None, id="ci_collection_non_tuple"),
+    pytest.param({"workeroutput": {"ci_collection": (["a"],)}}, None, id="ci_collection_wrong_len_1"),
+    pytest.param({"workeroutput": {"ci_collection": (["a"], ["a"], "x")}}, None, id="ci_collection_wrong_len_3"),
+    pytest.param({"workeroutput": {"ci_collection": (["a"], ["a"])}}, "worker crashed", id="error_true_even_valid"),
+])
+def test_pytest_testnodedown_rejects_missing_malformed_or_errored_receipt(node_attrs, error):
+    from types import SimpleNamespace
+
+    owner = _plugin().ShardReceipt(SimpleNamespace(getoption=lambda key, default=None: default), 0, 1)
+    owner.pytest_testnodedown(SimpleNamespace(**node_attrs), error)
+    assert owner.workers == 1
+    assert owner.errors == ["worker failed or omitted collection receipt"]
+    assert owner.collected is None
+    assert owner.selected == []
+
+
+def test_pytest_testnodedown_preserves_normal_and_disagreement_paths():
+    from types import SimpleNamespace
+
+    owner = _plugin().ShardReceipt(SimpleNamespace(getoption=lambda key, default=None: default), 0, 1)
+    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "b"], ["a"])}), None)
+    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "b"], ["a"])}), None)
+    assert owner.workers == 2
+    assert owner.errors == []
+    assert owner.collected == ["a", "b"]
+    assert owner.selected == ["a"]
+
+    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "c"], ["a"])}), None)
+    assert owner.workers == 3
+    assert owner.errors == ["workers disagree on collection"]
 
 
 def _diagnostic_receipt(tmp_path, monkeypatch, enabled=True, worker=False):
