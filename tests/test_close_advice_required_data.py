@@ -312,7 +312,8 @@ def test_cross_year_calendar_is_explicitly_unavailable(tmp_path: Path) -> None:
     plan = _plan(
         account_configs={"lx": config}, base_config=config,
         position_records_by_account={"lx": [
-            _position(account="lx", lot_id="lot-lx", expiration="2027-01-15"),
+            _position(account="lx", lot_id="lot-two-year", expiration="2028-01-21"),
+            _position(account="lx", lot_id="lot-next-year", expiration="2027-01-15"),
             _position(account="lx", lot_id="lot-near", expiration="2026-08-28"),
         ]},
     )
@@ -320,9 +321,16 @@ def test_cross_year_calendar_is_explicitly_unavailable(tmp_path: Path) -> None:
     publish_close_advice_required_data_plan(path=path, payload=plan)
     class Gateway:
         def get_trading_days_with_receipt(self, **kwargs):
-            assert kwargs["end"] == "2026-08-28"
-            return {"retcode": 0, "coverage_complete": True, "pagination_complete": True,
-                    "page_count": 1, "rows": [{"time": "2026-08-28", "trade_date_type": "WHOLE"}]}
+            if kwargs["end"] == "2026-08-28":
+                return {"retcode": 0, "coverage_complete": True, "pagination_complete": True,
+                        "page_count": 1, "rows": [{"time": "2026-08-28", "trade_date_type": "WHOLE"}]}
+            if kwargs["end"] == "2026-12-31":
+                return {"retcode": 0, "coverage_complete": True, "pagination_complete": True,
+                        "page_count": 1, "rows": [{"time": "2026-12-31", "trade_date_type": "WHOLE"}]}
+            if kwargs["start"] == "2027-01-01" and kwargs["end"] == "2027-01-15":
+                return {"retcode": 0, "coverage_complete": True, "pagination_complete": True,
+                        "page_count": 1, "rows": []}
+            raise AssertionError(f"unexpected trading_days call: {kwargs}")
 
         def get_market_state(self, _codes):
             return []
@@ -335,8 +343,10 @@ def test_cross_year_calendar_is_explicitly_unavailable(tmp_path: Path) -> None:
         gateway_factory=lambda **_kwargs: Gateway(),
     )
     requirements = {r["position_lot_id"]: r for r in enriched["accounts"]["lx"]["requirements"]}
-    assert requirements["lot-lx"]["trading_calendar_status"] == "unavailable"
-    assert requirements["lot-lx"]["trading_calendar_reason"] == "calendar_cross_year_unsupported"
+    assert requirements["lot-two-year"]["trading_calendar_status"] == "unavailable"
+    assert requirements["lot-two-year"]["trading_calendar_reason"] == "calendar_cross_year_unsupported"
+    assert requirements["lot-next-year"]["trading_calendar_status"] == "ok"
+    assert requirements["lot-next-year"]["trading_calendar_receipt"]["row_count"] == 1
     assert requirements["lot-near"]["trading_calendar_status"] == "ok"
 
 

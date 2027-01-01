@@ -12,8 +12,8 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 
 ## Summary
 
-- Python files scanned: 1728 (`src`: 707, `domain`: 133, `scripts`: 37, `tests`: 851)
-- Internal import edges: 16603 total, 5376 production/script edges excluding tests
+- Python files scanned: 1729 (`src`: 707, `domain`: 133, `scripts`: 37, `tests`: 852)
+- Internal import edges: 16627 total, 5381 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -32,10 +32,10 @@ flowchart LR
   domain_services["domain.services"]
   domain["domain.domain"]
   storage["domain.storage"]
-  application -->|948| domain
+  application -->|951| domain
   application -->|3| domain_services
   application -->|270| infrastructure
-  application -->|34| ports
+  application -->|35| ports
   application -->|68| storage
   domain_services -->|6| domain
   domain_services -->|2| storage
@@ -51,10 +51,10 @@ flowchart LR
   scripts -->|2| storage
   scripts -->|2| tests
   storage -->|1| domain
-  tests -->|8239| application
-  tests -->|1093| domain
+  tests -->|8254| application
+  tests -->|1095| domain
   tests -->|2| domain_services
-  tests -->|618| infrastructure
+  tests -->|620| infrastructure
   tests -->|714| interfaces
   tests -->|10| ports
   tests -->|97| scripts
@@ -65,13 +65,13 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| application | domain | 948 |
+| application | domain | 951 |
 | interfaces | application | 294 |
 | application | infrastructure | 270 |
 | scripts | application | 114 |
 | application | storage | 68 |
 | infrastructure | application | 48 |
-| application | ports | 34 |
+| application | ports | 35 |
 | interfaces | domain | 16 |
 | scripts | infrastructure | 15 |
 | infrastructure | domain | 11 |
@@ -89,10 +89,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8239 |
-| tests | domain | 1093 |
+| tests | application | 8254 |
+| tests | domain | 1095 |
 | tests | interfaces | 714 |
-| tests | infrastructure | 618 |
+| tests | infrastructure | 620 |
 | tests | scripts | 97 |
 | tests | storage | 81 |
 | tests | ports | 10 |
@@ -104,7 +104,7 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 
 | from | to | imports |
 |---|---|---|
-| src.application | domain.domain | 496 |
+| src.application | domain.domain | 499 |
 | src.interfaces | src.application | 247 |
 | src.application | src.infrastructure | 217 |
 | src.application.ledger | domain.domain | 193 |
@@ -123,8 +123,8 @@ The full compressed Mermaid graph is in [`docs/dependency_graph.mmd`](dependency
 | src.application.positions | src.application | 34 |
 | src.application.trades | src.application.ledger | 33 |
 | src.application.multi_tick | src.application | 28 |
+| src.application | src.ports | 27 |
 | domain.domain.ledger | domain.domain | 27 |
-| src.application | src.ports | 26 |
 | src.application | domain.domain.engine | 24 |
 | src.application | src.application.settings | 24 |
 | src.application | src.application.trades | 23 |

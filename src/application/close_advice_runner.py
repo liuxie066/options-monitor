@@ -18,6 +18,12 @@ from domain.domain.expiration_dates import (
     expiration_timestamp_to_date,
 )
 from domain.domain.decision_state_fingerprint import canonical_sha256
+from domain.domain.performance.strategy_evaluation import trading_calendar_dates
+from domain.domain.scheduled_calendar_policy import (
+    REVIEWED_SCHEDULED_YEAR_ANCHORS,
+    validate_native_future_receipt,
+    validate_scheduled_next_year_calendar,
+)
 from domain.domain.close_advice import (
     CloseAdviceInput,
     DECISION_EVIDENCE_NOT_EVALUABLE,
@@ -63,6 +69,7 @@ from src.application.close_advice_required_data import (
     CloseAdviceRequiredDataPlanError,
     account_requirement_index,
     close_advice_market_date,
+    cross_year_calendar_input_hash,
     resolve_bound_close_advice_required_data_plan_snapshot,
 )
 from src.application.position_advice_inputs import advice_position_key, position_economics_sha256, aware_time
@@ -611,6 +618,182 @@ def _strict_fee_estimates(
     )
 
 
+_RUNNER_MARKET_TRADE_DATE_TYPES: dict[str, frozenset[str]] = {
+    "HK": frozenset({"WHOLE", "MORNING", "AFTERNOON"}),
+    "US": frozenset({"WHOLE", "MORNING"}),
+}
+_CROSS_YEAR_RECEIPT_EXTRA_KEYS = frozenset(
+    {"current_receipt", "future_receipt", "scheduled_next_year", "reviewed_next_year_dataset"}
+)
+_CROSS_YEAR_RECEIPT_BASE_KEYS = frozenset(
+    {
+        "retcode",
+        "coverage_complete",
+        "pagination_complete",
+        "page_count",
+        "row_count",
+        "current_receipt",
+        "future_receipt",
+    }
+)
+_SEGMENT_RECEIPT_CORE_KEYS = frozenset(
+    {
+        "retcode",
+        "coverage_complete",
+        "pagination_complete",
+        "page_count",
+        "row_count",
+        "rows",
+    }
+)
+
+
+def _verify_cross_year_calendar_receipt(
+    *,
+    market: str,
+    start: date,
+    end: date,
+    days: list[str],
+    receipt: Mapping[str, Any],
+    expected_hash: Any,
+) -> None:
+    if end.year != start.year + 1:
+        raise ValueError("calendar_cross_year_unsupported")
+    if (market, end.year) not in REVIEWED_SCHEDULED_YEAR_ANCHORS:
+        raise ValueError("scheduled_next_year_unreviewed")
+    if (
+        type(receipt.get("retcode")) is not int
+        or receipt.get("retcode") != 0
+        or receipt.get("coverage_complete") is not True
+        or receipt.get("pagination_complete") is not True
+        or type(receipt.get("page_count")) is not int
+        or receipt.get("page_count") != 2
+        or type(receipt.get("row_count")) is not int
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    core_keys = set(receipt) - {"received_at_utc"}
+    has_scheduled = "scheduled_next_year" in receipt
+    has_reviewed = "reviewed_next_year_dataset" in receipt
+    if has_scheduled == has_reviewed:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    expected_keys = _CROSS_YEAR_RECEIPT_BASE_KEYS | (
+        {"scheduled_next_year"} if has_scheduled else {"reviewed_next_year_dataset"}
+    )
+    if core_keys != expected_keys:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    current_segment = receipt.get("current_receipt")
+    if not isinstance(current_segment, Mapping) or set(current_segment) != {"start", "end", "receipt"}:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    cur_start_raw = current_segment.get("start")
+    cur_end_raw = current_segment.get("end")
+    cur_start = date.fromisoformat(str(cur_start_raw))
+    cur_end = date.fromisoformat(str(cur_end_raw))
+    if (
+        cur_start.isoformat() != cur_start_raw
+        or cur_end.isoformat() != cur_end_raw
+        or cur_start != start
+        or cur_end != date(start.year, 12, 31)
+        or cur_start.year != cur_end.year
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    cur_inner = current_segment.get("receipt")
+    if (
+        not isinstance(cur_inner, Mapping)
+        or set(cur_inner) - {"received_at_utc"} != _SEGMENT_RECEIPT_CORE_KEYS
+        or type(cur_inner.get("retcode")) is not int
+        or cur_inner.get("retcode") != 0
+        or cur_inner.get("coverage_complete") is not True
+        or cur_inner.get("pagination_complete") is not True
+        or type(cur_inner.get("page_count")) is not int
+        or cur_inner.get("page_count") != 1
+        or type(cur_inner.get("row_count")) is not int
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    cur_rows = cur_inner.get("rows")
+    if (
+        type(cur_rows) is not list
+        or any(not isinstance(row, Mapping) for row in cur_rows)
+        or cur_inner["row_count"] != len(cur_rows)
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    current_dates = trading_calendar_dates(cur_inner, start=cur_start, end=cur_end, allow_empty=False)
+    if len(current_dates) != len(cur_rows):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    allowed_types = _RUNNER_MARKET_TRADE_DATE_TYPES.get(market)
+    if allowed_types is None or any(
+        str(row.get("trade_date_type") or "").strip().upper() not in allowed_types
+        for row in cur_rows
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    future_segment = receipt.get("future_receipt")
+    if not isinstance(future_segment, Mapping) or set(future_segment) != {"start", "end", "receipt"}:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    fut_inner = future_segment.get("receipt")
+    if (
+        not isinstance(fut_inner, Mapping)
+        or set(fut_inner) - {"received_at_utc"} != _SEGMENT_RECEIPT_CORE_KEYS
+        or type(fut_inner.get("row_count")) is not int
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+    fut_rows = fut_inner.get("rows")
+    if (
+        type(fut_rows) is not list
+        or any(not isinstance(row, Mapping) for row in fut_rows)
+        or fut_inner["row_count"] != len(fut_rows)
+    ):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    reviewed_dataset = receipt.get("reviewed_next_year_dataset") if has_reviewed else None
+    future_status, future_start, future_end, future_sessions = validate_native_future_receipt(
+        future_receipt=future_segment,
+        market=market,
+        current_end=cur_end,
+        reviewed_dataset=reviewed_dataset,
+    )
+    if future_start != date(end.year, 1, 1) or future_end != end:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    scheduled_next_year = receipt.get("scheduled_next_year") if has_scheduled else None
+    if has_scheduled:
+        if future_status != "empty":
+            raise ValueError("calendar_receipt_or_hash_mismatch")
+        scheduled_intervals = validate_scheduled_next_year_calendar(
+            scheduled=scheduled_next_year,
+            market=market,
+            expected_year=end.year,
+            expected_request_start=future_start,
+            expected_request_end=future_end,
+        )
+        derived_future_dates = sorted({day.isoformat() for day, _, _ in scheduled_intervals})
+    else:
+        if future_status != "rows":
+            raise ValueError("calendar_receipt_or_hash_mismatch")
+        derived_future_dates = sorted(future_sessions)
+
+    if receipt["row_count"] != len(cur_rows) + len(fut_rows):
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    derived_dates = sorted(set(current_dates) | set(derived_future_dates))
+    if days != derived_dates:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+    computed_hash = cross_year_calendar_input_hash(
+        market=market,
+        start=start,
+        end=end,
+        dates=derived_dates,
+        current_receipt=current_segment,
+        future_receipt=future_segment,
+        scheduled_next_year=scheduled_next_year,
+        reviewed_next_year_dataset=reviewed_dataset,
+    )
+    if computed_hash != expected_hash:
+        raise ValueError("calendar_receipt_or_hash_mismatch")
+
+
 def _close_advice_calendar_evidence(
     *,
     requirement: Mapping[str, Any] | None,
@@ -655,32 +838,62 @@ def _close_advice_calendar_evidence(
     ):
         evidence.update({"trading_calendar_status": "unavailable", "trading_calendar_reason": "calendar_binding_mismatch"})
         return evidence, False
-    if requirement.get("trading_calendar_status") != "ok":
+    if requirement.get("trading_calendar_status") == "unavailable":
         return evidence, True
+    if requirement.get("trading_calendar_status") != "ok":
+        evidence.update({"trading_calendar_status": "unavailable", "trading_calendar_reason": "calendar_binding_mismatch"})
+        return evidence, False
     try:
-        start = date.fromisoformat(str(requirement["trading_calendar_request_start"]))
-        end = date.fromisoformat(str(requirement["trading_calendar_request_end"]))
+        raw_start = requirement["trading_calendar_request_start"]
+        raw_end = requirement["trading_calendar_request_end"]
+        start = date.fromisoformat(str(raw_start))
+        end = date.fromisoformat(str(raw_end))
         expiry = date.fromisoformat(str(expiration))
         days = json.loads(str(requirement["trading_calendar_dates"]))
         receipt = requirement["trading_calendar_receipt"]
         if (
-            start != market_date or end < expiry or not isinstance(days, list) or not days
+            start.isoformat() != raw_start
+            or end.isoformat() != raw_end
+            or expiry.isoformat() != expiration
+            or start != market_date
+            or end < expiry
+            or end.year != expiry.year
+            or start > end
+            or not isinstance(days, list)
+            or not days
+            or any(not isinstance(item, str) for item in days)
             or days != sorted(set(days))
             or not isinstance(receipt, Mapping)
-            or receipt.get("retcode") != 0
-            or receipt.get("coverage_complete") is not True
-            or receipt.get("pagination_complete") is not True
-            or receipt.get("page_count") != 1
-            or not isinstance(receipt.get("row_count"), int)
-            or receipt["row_count"] < len(days)
-            or canonical_sha256({
-                "market": market, "start": start.isoformat(), "end": end.isoformat(), "dates": days,
-            }) != requirement["trading_calendar_input_hash"]
         ):
             raise ValueError("calendar_receipt_or_hash_mismatch")
         parsed = [date.fromisoformat(item) for item in days]
         if any(day.isoformat() != raw or not start <= day <= end for raw, day in zip(days, parsed)):
             raise ValueError("calendar_date_invalid")
+        if start.year == end.year:
+            if (
+                _CROSS_YEAR_RECEIPT_EXTRA_KEYS & set(receipt)
+                or type(receipt.get("retcode")) is not int
+                or receipt.get("retcode") != 0
+                or receipt.get("coverage_complete") is not True
+                or receipt.get("pagination_complete") is not True
+                or type(receipt.get("page_count")) is not int
+                or receipt.get("page_count") != 1
+                or type(receipt.get("row_count")) is not int
+                or receipt["row_count"] < len(days)
+                or canonical_sha256({
+                    "market": market, "start": start.isoformat(), "end": end.isoformat(), "dates": days,
+                }) != requirement["trading_calendar_input_hash"]
+            ):
+                raise ValueError("calendar_receipt_or_hash_mismatch")
+        else:
+            _verify_cross_year_calendar_receipt(
+                market=market,
+                start=start,
+                end=end,
+                days=days,
+                receipt=receipt,
+                expected_hash=requirement["trading_calendar_input_hash"],
+            )
         future = sum(market_date < day <= expiry for day in parsed)
         today_in_calendar = market_date in parsed
         include_today: bool | None = False if not today_in_calendar else None
