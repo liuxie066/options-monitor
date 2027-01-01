@@ -20,7 +20,7 @@ OM 面向自己做交易决策的期权投资者，支持富途账户及长桥�
 |---|---|---|
 | CSP / CC 候选筛选 | 结合账户条件筛选现金担保卖出 Put、备兑卖出 Call；同标的优先扩展2%的净接货/净卖出价档位，缺成本时保留原排序并说明 | [策略架构](docs/STRATEGY_ARCHITECTURE.md)、[净价档位](docs/candidate_strategy.md#66-普通-cspcc-同标的净价档位) |
 | 指定标的合约查询 | 指定标的和可选 Delta 绝对值上限，查询卖出 Put / Call 合约；休市时使用经交易日历核验的快照并标注参考时间；只评估合约，不判断账户现金、持股覆盖、成本底线或集中度 | [合约查询](docs/TOOL_REFERENCE.md#指定标的卖出开仓候选) |
-| Combo Yield | 查看组合候选及策略含义 | [策略架构](docs/STRATEGY_ARCHITECTURE.md)、[术语对照](docs/STRATEGY_TERMINOLOGY.md) |
+| Combo Yield（已退役） | 活跃开仓扫描与事后组合配对写入已退役；仅保留历史快照、台账只读回放与在途持仓结案兼容 | [策略架构](docs/STRATEGY_ARCHITECTURE.md#combo-yield已退役)、[术语对照](docs/STRATEGY_TERMINOLOGY.md) |
 | Wheel 轮转策略 | 管理卖出 Put 后接股、卖出 Call 后交股的轮转分支；需启用，仍受身份与交割证据约束，归属不明确时需人工确认 | [轮转策略](docs/WHEEL_STRATEGY_PRD.md) |
 | 持仓评估与建议 | 评估账本或临时输入的多笔 short Put / Call，扫描时复用同一规则；展示指标、持有／平仓依据及休市历史参考，不自动平仓；`position-advice` 已内置，默认 `close_advice.enabled: false`，按需启用 | [持仓建议](docs/CLOSE_ADVICE_CONTRACT.md) |
 | Short Put 向下移仓 | 为已有 short Put 查询更低行权价、严格价外且双腿扣费后净收现金的替代合约，比较收益率与延期；`position-advice` 已内置，默认 `close_advice.enabled: false`，按需启用 | [移仓查询](docs/TOOL_REFERENCE.md#short-put-向下移仓) |
@@ -365,9 +365,9 @@ om plugins list --format json
 
 持仓建议已随 OM 内置，默认关闭，需显式启用 `close_advice.enabled: true`，可随计划扫描生成，也可通过 `om position-advice evaluate --request-file <JSON>` 主动评估账本选择或临时输入的多笔 short Put/Call。读取旧报告与开启功能不会自动生成新建议；休市只显示兼容历史参考或不可用，不发送新的平仓提醒。CSP 和 CC 默认使用 v4 止盈，YAML 中可将 `features.close_advice.policy_version` 设为 `v3` 回退。见[持仓建议说明](docs/CLOSE_ADVICE_CONTRACT.md)。
 
-飞书与微信消息渠道可独立安装、移除及启停；每个渠道分别控制收信和主动通知，回复保留在原会话。
-可按账户选择一个或多个通知目标，各目标独立记录回执和重试。均不安装也可使用本地扫描与报告。
-见[安装消息渠道](docs/INSTALL.md#可选消息渠道)及[配置契约](CONFIGS.md#消息渠道)。
+飞书与微信消息渠道均已随 OM 内置（`feishu`、`wechat`），可独立配置与启停（飞书长连接入站按需安装可选 SDK `lark-oapi`）；每个渠道分别控制收信和主动通知，回复保留在原会话。
+可按账户选择一个或多个通知目标，各目标独立记录回执和重试。全部关闭也可使用本地扫描与报告。
+见[消息渠道说明](docs/INSTALL.md#可选消息渠道)及[配置契约](CONFIGS.md#消息渠道)。
 
 富途开仓资金采用原生原币现金与展示币种聚合项（货基及有符号在途净额）减出金预扣与 Short Put 指派扣款独立预留；出金依赖 PM 完整现金流事实，指派扣款在人工确认前按保守占款隔离，任一依据不可用时 fail-closed 暂停受影响币种新增开仓额度。详见[出金预扣与手动订正](docs/WITHDRAWAL_RESERVES.md)与[Short Put 指派扣款预留](docs/ASSIGNMENT_CASH_RESERVES.md)。
 
@@ -375,7 +375,7 @@ om plugins list --format json
 
 ### 开发者与脚本集成
 
-统一使用原生 `./om` CLI：业务操作、外部 Agent 与脚本统一通过 `./om --version`、`./om --schema` 和 `./om <resource> <action> --json` 接入（操作约定见根目录 [`SKILL.md`](SKILL.md)）；内置斜杠命令与自然语言助手使用 `./om bot`（`om agent`、`om assistant` 保留 Bot 兼容别名）。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外退役。
+统一使用原生 `./om` CLI：业务操作、外部 Agent 与脚本统一通过 `./om --version`、`./om --schema` 和 `./om <resource> <action> --json` 接入（操作约定见根目录 [`SKILL.md`](SKILL.md)）；内置确定性斜杠命令、操作时间线、配置与本机可选 Linux Mode B `/prompt` 使用 `./om bot`（`om agent`、`om assistant` 保留 Bot 兼容别名；旧 `om bot run` / `eval` 与 `om_chat` 进程内模型对话循环已退役）。旧外部 Tool Gateway（`./om tools` 与 `./om-agent`）已对外退役。完整现状分层与 R2.3 目标演进统一见[项目架构](docs/ARCHITECTURE.md)。
 
 ```bash
 ./om --version --json
@@ -385,7 +385,7 @@ om plugins list --format json
 ./om bot --help
 ```
 
-持仓建议默认人工展示，脚本追加 `--json`（或 `--format json`）取得结构化 JSON。全局隔离参数（`--no-local-env-file`、`--runtime-root`、`--config-yaml`）、退出码与输出纪律见根目录 [`SKILL.md`](SKILL.md) 与 [Tool Reference](docs/TOOL_REFERENCE.md)。上述持仓请求须先准备自己的配置、账户与持仓 JSON，不自动选择实例。内置 Bot 的只读工具范围由其 Scene 决定，不等同于外部主动评估。
+持仓建议默认人工展示，脚本追加 `--json`（或 `--format json`）取得结构化 JSON。全局隔离参数（`--no-local-env-file`、`--runtime-root`、`--config-yaml`）、退出码与输出纪律见根目录 [`SKILL.md`](SKILL.md) 与 [Tool Reference](docs/TOOL_REFERENCE.md)。上述持仓请求须先准备自己的配置、账户与持仓 JSON，不自动选择实例；内置入站仅开放确定性 Control 与可选 Mode B `/prompt`，不等同于外部主动评估。
 
 调用前按需运行 `./om <resource> <action> --schema` 核对输入参数、副作用（`side_effects`）、乐观锁与回读命令。`side_effects.mutating=false` 且 `mode=local_write` 或物化类命令可能写本地报告/缓存，不代表零文件写入。
 
@@ -396,7 +396,7 @@ om plugins list --format json
 | 通用 Agent 操作入口与确认边界 | [`SKILL.md`](SKILL.md) |
 | 原生 CLI 命令说明、排障与边界 | [工具与 CLI 参考](docs/TOOL_REFERENCE.md) |
 | 外部 Agent 与内置 Bot 的接入约定 | [集成指南](https://github.com/liuxie066/options-monitor/blob/main/docs/AGENT_INTEGRATION.md) |
-| 产品范围、模块职责与调用链 | [产品架构](docs/PRODUCT_ARCHITECTURE.md)、[系统架构](docs/ARCHITECTURE.md) |
+| 项目架构（唯一架构文档，含现状与 R2.3 目标）与产品域 | [项目架构](docs/ARCHITECTURE.md)、[产品架构](docs/PRODUCT_ARCHITECTURE.md) |
 | 共享入口与事实归属 | [共享 API 索引](docs/API_INDEX.md) |
 | 候选策略核心与规则 | [候选策略契约](docs/candidate_strategy.md)；设计目标不应直接当作已发布能力 |
 

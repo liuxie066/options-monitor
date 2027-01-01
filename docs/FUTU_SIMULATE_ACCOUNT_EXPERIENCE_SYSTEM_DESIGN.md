@@ -1,10 +1,10 @@
 # 富途模拟账户体验扫描实施设计
 
-- **状态**：已实现，待线上 OpenD PoC 验收
+- **状态**：已实现（现行体验扫描仅含 CSP / CC，原 Combo Yield 开仓策略已退役，见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）；待线上 OpenD PoC 验收
 - **日期**：2026-08-27
 - **产品合同**：[富途模拟账户体验扫描 PRD](FUTU_SIMULATE_ACCOUNT_EXPERIENCE_PRD.md)
-- **实施范围**：手动 `run tick` 的 Cash-Secured Put (CSP)、Covered Call (CC)、Combo Yield 体验链路
-- **明确排除**：Wheel、通知、交易、正式账户资产读取和权威金融状态写入
+- **现行实施范围**：手动 `run tick` 的 Cash-Secured Put (CSP)、Covered Call (CC) 体验链路（文中 Combo Yield 章节保留为历史设计记录，仅历史快照兼容读取留存）
+- **明确排除**：Wheel、已退役的 Combo Yield 新开仓、通知、交易、正式账户资产读取和权威金融状态写入
 
 本文只定义实现边界、代码 owner、数据合同和验收证据。产品目标、用户场景和文案以 PRD 为准。
 

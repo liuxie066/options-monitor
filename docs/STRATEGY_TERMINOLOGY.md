@@ -1,19 +1,19 @@
 # 策略术语对照
 
 本文把 options-monitor 内部策略命名对应到金融专业领域的标准术语，供对外沟通、行情研究和复盘时使用。
-它不是策略参数或筛选规则的权威来源：CSP / CC / Combo Yield 的开仓边界以
+它不是策略参数或筛选规则的权威来源：CSP / CC 开仓边界与 Combo Yield 退役状态以
 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md) 与 [candidate_strategy.md](candidate_strategy.md) 为准，
 Wheel 以 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md) 为准。
 
 ## 总览
 
-| OM 内部 key | 项目内名称 | 金融专业术语（EN） | 金融专业术语（中） | 结构一句话 |
-|---|---|---|---|---|
-| `sell_put` | Cash-Secured Put (CSP) | Cash-Secured Put | 现金担保认沽 | 卖一张现金担保的认沽 |
-| `sell_call` | Covered Call (CC) | Covered Call | 备兑看涨 | 持有正股 + 卖一张看涨 |
-| `combo_yield`（variant `sp_lc`） | Combo Yield SP+LC | Bullish Risk Reversal（Cash-Secured） | 看涨风险反转（现金担保变体） | 卖现金担保认沽 + 买同到期看涨 |
-| `combo_yield`（variant `cc_lp`） | Combo Yield CC+LP | Collar（Credit Collar） | 领口策略（信用领口） | 持有正股 + 卖看涨 + 买同到期认沽 |
-| `wheel` | 轮转策略 | Wheel Strategy | 轮转策略 | 按权威指派事实创建 Call / Put 分支，监控股票或现金容量 |
+| OM 内部 key | 项目内名称 | 金融专业术语（EN） | 金融专业术语（中） | 状态 | 结构一句话 |
+|---|---|---|---|---|---|
+| `sell_put` | Cash-Secured Put (CSP) | Cash-Secured Put | 现金担保认沽 | 现行活跃 | 卖一张现金担保的认沽 |
+| `sell_call` | Covered Call (CC) | Covered Call | 备兑看涨 | 现行活跃 | 持有正股 + 卖一张看涨 |
+| `wheel` | 轮转策略 | Wheel Strategy | 轮转策略 | 现行活跃 | 按权威指派事实创建 Call / Put 分支，监控股票或现金容量 |
+| `combo_yield`（variant `sp_lc`） | Combo Yield SP+LC | Bullish Risk Reversal（Cash-Secured） | 看涨风险反转（现金担保变体） | **已退役开仓**（历史只读/结案） | 卖现金担保认沽 + 买同到期看涨 |
+| `combo_yield`（variant `cc_lp`） | Combo Yield CC+LP | Collar（Credit Collar） | 领口策略（信用领口） | **已退役开仓**（历史只读/结案） | 持有正股 + 卖看涨 + 买同到期认沽 |
 
 ## CSP — Cash-Secured Put（现金担保认沽）
 
@@ -29,17 +29,19 @@ Wheel 以 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md) 为准。
 - 目标：在愿意以合适价格卖出正股、但不主动追求被叫走的前提下，用整个周期的净权利金增强持股收益。
 - 术语说明：Covered Call 即"持有股票 + 卖出看涨"，业界通常归入 yield enhancement（收益增强）家族；上交所组合策略中称"备兑开仓"。
 
-## Combo Yield SP+LC — Bullish Risk Reversal（看涨风险反转）
+## Combo Yield SP+LC — Bullish Risk Reversal（看涨风险反转，已退役历史术语）
 
-- OM 内部 key：`combo_yield`，`combo_yield.variant=sp_lc`（默认）。
+> 现行状态：Combo Yield（含 `sp_lc` 与 `cc_lp`）已从活跃开仓扫描、配置与事后组合配对写入退役（见 [STRATEGY_ARCHITECTURE.md](STRATEGY_ARCHITECTURE.md#combo-yield已退役)）。以下仅用于解释历史快照、账本与在途结案记录。
+
+- OM 内部 key：`combo_yield`，`combo_yield.variant=sp_lc`（历史默认）。
 - 结构：卖出现金担保认沽（Funding Put，低 strike）+ 买入同到期看涨（Participation Call，高 strike）；同标的、同币种、同乘数、`put strike < call strike`。
 - 融资关系：Put 净权利金为 Call 买单，`net_credit_retention ≥ 0.60`（Call 最多使用 Put 净权利金的 40%）。
 - 收益特征：下行有限（最大亏损 ≈ Put strike − 净权利金）、中间区间保留净权利金、上行因 Long Call 开放（理论上无限）。
 - 专业术语：业界标准名称是 **Bullish Risk Reversal（看涨风险反转）**，部分平台（如 Fidelity）也称 **Bullish Split-Strike Synthetic**；同 strike 的"买入 Call + 卖出 Put"则叫 **Synthetic Long（合成多头 / 合成股票多头）**，是国内交易所官方组合策略之一。本仓库是跨 strike 变体，且 Put 为现金担保而非裸卖，更精确的说法是 **Cash-Secured Bullish Risk Reversal（现金担保型看涨风险反转）**。
 
-## Combo Yield CC+LP — Collar（领口策略）
+## Combo Yield CC+LP — Collar（领口策略，已退役历史术语）
 
-- OM 内部 key：`combo_yield`，`combo_yield.variant=cc_lp`（当前默认不启用）。
+- OM 内部 key：`combo_yield`，`combo_yield.variant=cc_lp`（已退役历史变体）。
 - 结构：持有正股 + 卖出备兑看涨（Funding Call，高 strike）+ 买入同到期认沽（Reversal Put，低 strike）；`call strike > put strike`，Put 反转腿默认 `0.15 ≤ |delta| ≤ 0.35`（可配置）；排序次键目标仍为 0.12。
 - 融资关系：Call 权利金覆盖 Put 成本，`net_credit / call_net_credit ≥ 0.20`，不允许净 debit。
 - 收益特征：上行被 Short Call 封顶，下行被 Long Put 保护，中间区间保留净权利金。
@@ -55,8 +57,8 @@ Wheel 以 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md) 为准。
 
 ## 关系与边界
 
-- Combo Yield 是与 CSP / CC 平行的独立开仓策略族，不是 overlay；`sell_put.enabled=false` 不会隐式禁用 Combo Yield。
-- Combo Funding Put 被权威指派后同样可启动 Wheel；其 Participation Call 独立管理，不占用正股覆盖额度。
+- 历史语义：Combo Yield 曾是与 CSP / CC 平行的独立开仓策略族，而非 overlay；当前已从活跃开仓与配置中退役，不再产生新开仓候选。
+- 历史已验证外部 Combo Yield 卖腿（`csp_lc` 的 Funding Put 或具备足额独立持股证明的 `cc_lp` 的 Short Call）被权威指派后，仍按现行 [Wheel PRD](WHEEL_STRATEGY_PRD.md) 规则进入 Wheel 分支；其 Participation Call 独立管理，不占用正股覆盖额度。
 - 术语"combo / 组合"：在期权市场（尤其 HKEX 等亚洲市场）指同时下一腿 Put 与一腿 Call 的组合单，本仓库 `combo_yield` 的命名与该习惯一致。
 - 术语"yield enhancement / 收益增强"：业界把"卖权利金收租金"的策略统称 yield enhancement；用一条腿的权利金为另一条腿买单的做法，口语常称 premium financing（权利金融资），没有统一的学院派名称。
 

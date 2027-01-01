@@ -1,13 +1,20 @@
 # Inbound Control
 
 `./om bot handle` is the common application entry for local, Feishu, and
-WeChat messages. It has two mutually exclusive paths:
+WeChat messages in the current baseline (`v4.6.130`, `main@13a2ad23c`).
+The legacy in-process `om_chat` LLM loop and `request_control_preview` meta-tool
+have been retired; current routing handles:
 
 ```text
-explicit protocol -> deterministic Control
-all other text    -> read-first Bot
-                     -> optional validated Control preview request
+1) authenticated cancel/replace of an active Mode B analysis run
+2) strict private direct `/prompt <question>` -> optional Linux Mode B sandbox (src/application/analysis/)
+3) explicit slash commands & pending-operation confirm/cancel -> deterministic Control
+4) other text -> fixed private help text or non-private silent ignore
 ```
+
+For the R2.3 target direction (retiring internal Bot positioning while
+retaining notification channels and explicitly authorized business callbacks
+after production usage verification), see [ARCHITECTURE.md](ARCHITECTURE.md#32-入站消息通知投递与-bot-遗留分类处置).
 
 ## Control Boundary
 
@@ -75,10 +82,10 @@ unfinished child prevents whole-batch success. `applied_count` counts children
 completed or recovered by this call, while `already_applied_count` counts earlier
 completions whose ledger evidence was checked again.
 
-## Bot Boundary
+## Bot & Optional `/prompt` Boundary
 
 `bot.enabled` is the single activation switch for new inbound Control commands and
-model conversations. Non-Control messages enter the model path only when enabled.
+optional private `/prompt` analysis.
 Authenticated cancellation of an already admitted Feishu analysis remains available
 so disabling Bot does not strand active work; replacement work still requires Bot enabled.
 The canonical registry and read-only Control retain `portfolio_assignment_scenario`
@@ -87,45 +94,15 @@ and `portfolio_greeks_stress`. `portfolio_query`, `portfolio_pnl_bridge` and
 only gates the two remaining PM reads; it does not enable a historical model
 Scene or trade-triggered refresh writes. See the
 [capability boundary](OM_AGENT_CAPABILITY_MAP.md#surfaces).
-Bot reads the channel market by default. A validated
-`bot.read_markets: [us, hk]` grant can add the other market for
-authenticated senders. The Host resolves each requested market to a fresh
-runtime config in the same runtime root and checks the account in that market;
-the model cannot supply a config path or expand this grant. Dual-market reads
-without a market or recognizable symbol require clarification. Revoking or
-changing the grant stops an active answer before it is persisted.
-Each controlled rebuild of `config.bot.json`, including a version upgrade,
-creates a new read generation even if `read_markets` is unchanged. Channel
-sessions and personal memory start in that new generation; old records remain
-stored but are not automatically carried into it.
 
-Bot uses:
+The legacy in-process `om_chat` LLM agent loop (`Bot Service -> Host -> om_chat Agent -> request_control_preview`)
+has been retired; see [BOT_DESIGN.md](BOT_DESIGN.md) for the historical design archive.
+Current inbound routing preserves:
 
-```text
-Channel UI -> Bot Service -> Host -> om_chat Agent
-                                      -> pure-read tools
-                                      -> request_control_preview
-                                         -> deterministic Control preview
-```
-
-There is one generic Scene. Service does not classify income, positions,
-diagnostics, symbols, strategies, or monthly reviews. Host projects only
-canonical pure-read tools and owns run/session/event lifecycle. The model never
-receives write, confirm, cancel, or apply tools. Its only state-change surface
-is a generic preview request projected from the Control capability catalog.
-
-`read_markets` limits business reads, not Control preview requests. A supported
-change with a clear target goes to deterministic Control, which checks the
-sender's operation permissions and resolves the target independently. For
-example, a US-bound channel can request a preview for disabling
-`3690.HK`'s `sell_put.enabled`; Control still requires authorization and a
-separate confirmation before applying it. This does not grant HK read access
-or disable the symbol's CC monitoring.
-
-After Control returns, the inbound service writes a structured receipt to
-Bot session history. Before every later channel turn it injects the current conversation's
-pending-operation summaries from the operation store. The operation store, not
-chat history, remains authoritative for confirmation and cancellation.
+- `bot.read_markets` / Bot config generation replay isolation (`src/application/bot/config_scope.py`), where controlled rebuilds of `resolved/config.bot.json` rotate generation and reject stale replay/outbox reuse;
+- strict private direct `/prompt <question>` routed to the optional Linux + systemd Mode B sandbox (`src/application/analysis/`, gated by `OM_ANALYSIS_ENABLED`, see [OM_PHASE1B_PRODUCTION_BASELINE.md](OM_PHASE1B_PRODUCTION_BASELINE.md)), which has no write, confirm, cancel, or apply tools;
+- fixed help text (`UNKNOWN_PRIVATE_HELP_TEXT`) for unrecognized private direct text and silent ignore for non-private/group free-form text;
+- deterministic Control slash commands and pending-operation confirm/cancel backed by `InboundOperationStore` and `InboundAuditStore` (with current operation store remaining sole authority for confirmation and cancellation).
 
 ## Reply Contract
 
@@ -133,26 +110,23 @@ Channel adapters render the returned `BotTurnResult.response_text`.
 
 - Control replies may include deterministic results, preview requests, or
   permission errors.
-- Bot replies contain the model's final answer or an explicit runtime/data
-  failure.
-- Unauthorized-sender behavior remains channel-policy dependent.
+- `/prompt` replies contain the Mode B sandbox result, transition notice (when analysis is disabled), or an explicit runtime/data failure.
+- Unrecognized private free-form text returns fixed help text; unauthorized-sender and non-private behavior remains channel-policy dependent.
 
 Channel adapters must not import command parsers, tool implementations, or
 Bot internals directly.
 
 ## Configuration
 
-Use the complete top-level `bot` authoring example in the
-[capability map](OM_AGENT_CAPABILITY_MAP.md#configuration), including the model
-profile selected by `bot.active_model`.
+Use the retained top-level `bot` authoring example in the
+[capability map](OM_AGENT_CAPABILITY_MAP.md#configuration).
 
-Bot loads the fixed Scene tool list; there is no portfolio toolset switch.
 `om bot configure` changes `bot.enabled`. The default is false. Disabling Bot
-stops inbound processing and real model execution; local configuration, status,
+stops new inbound Control processing and optional `/prompt` admission; local configuration, status,
 and diagnostic commands remain available. Saving configuration does not start a service.
 
-`bot.models` defines model profiles. Generated
-`resolved/config.bot.json` must be rebuilt after authoring changes.
+`bot.models` and `bot.active_model` remain supported in `config.yaml` and are compiled into
+`resolved/config.bot.json` by `config build-bot` (legacy live model execution and `llm-check --live` probing are disabled).
 Planner flags, task profiles, per-business Scene allowlists, and
 `assistant.agent_loop` are not supported runtime controls.
 
@@ -222,8 +196,7 @@ Do not add:
 
 `trade_attribution_read` 只读所选市场配置账户内的成交归属；
 `option_positions_read.events` 提供独立的本地交易事件证据，`assignment`
-事件不等于券商确认。自然语言选择由 Bot 的
-`request_control_preview` 交给 Control；也可输入：
+事件不等于券商确认。通过确定性 Control 斜杠命令显式提交归属预览与确认（原自然语言 `request_control_preview` 已随 `om_chat` 退役；外部 Agent 也可使用原生 `./om option-positions attribution` 与 `attribution-batch`）：
 
 ```text
 /attribute lx <execution_key> ordinary

@@ -1,5 +1,7 @@
 # OM Futu 资金容量、指派扣款预留与提现核验实施计划
 
+> **文档性质（历史实施计划）**：本文记录基线 `d788361195f445a1c59aa9793b9b2596bbb8a377` 的阶段性实施计划（文中部分文件路径为 WU-3/WU-4 之前路径）。现行权威合同请以 [ASSIGNMENT_CASH_RESERVES.md](ASSIGNMENT_CASH_RESERVES.md)、[WITHDRAWAL_RESERVES.md](WITHDRAWAL_RESERVES.md) 与 [ARCHITECTURE.md](ARCHITECTURE.md) 为准。
+
 - **工作树**：`<worktree>`（独占开发工作树）
 - **分支与基线**：`cindy/thoughtful-goldberg` @ `d788361195f445a1c59aa9793b9b2596bbb8a377`（与 `main` / `origin/main` 一致，初始工作树干净）
 - **授权边界**：仅本地计划编制、独立 Plan Review、本地开发、配套文档、隔离测试、独立 Code Review 与返修；禁止 commit、push、PR、GitHub 写入、合并、发布、部署、真实账户/生产/账本/交易操作、实际外发通知或修改线上调度，禁止改动主工作区及其他工作树。

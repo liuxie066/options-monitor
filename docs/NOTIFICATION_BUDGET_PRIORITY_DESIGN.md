@@ -393,7 +393,7 @@ L4 撤卡后不从剩余内容回填其它高长度动作，避免反复选取�
 
 复现应使用仓库已有 fixture builder 和匿名化 fixture，冻结时间，覆盖 assemble → normalized brief → selection plan → renderer → channel payload → persisted envelope → provider stub → receipt 的一跳到完整链路；不连接真实券商、不真实发通知、不为补齐预期改写策略事实。
 
-核心验证复用 [移仓分组测试](../tests/test_daily_brief_roll_grouping.py)、[Tick 持仓通知测试](../tests/test_tick_position_advice_views.py)、[service 测试](../tests/test_daily_decision_brief_service.py)、[通知流程测试](../tests/test_daily_decision_brief_notification_flow.py)，配置边界与显式迁移分别由 [配置验证测试](../tests/test_validate_config_notifications.py) 和 [迁移测试](../tests/test_config_switch_migration.py) 覆盖。后续回执扩展还需复用 [回执测试](../tests/test_bot_receipts.py) 和 [回执作用域测试](../tests/test_bot_receipt_scope.py)。新增断言保留既有门禁信号，同时核对保留／省略身份与原因，不能只检查条数。
+核心验证复用 [移仓分组测试](../tests/test_daily_brief_roll_grouping.py)、[Tick 持仓通知测试](../tests/test_tick_position_advice_views.py)、[service 测试](../tests/test_daily_decision_brief_service.py)、[通知流程测试](../tests/test_daily_decision_brief_notification_flow.py)，配置边界由 [配置验证测试](../tests/test_validate_config_notifications.py) 覆盖（历史一次性配置迁移测试 `tests/test_config_switch_migration.py` 已随 `config_switch_migration` 退役移除）。后续回执扩展还需复用 [回执测试](../tests/test_bot_receipts.py) 和 [回执作用域测试](../tests/test_bot_receipt_scope.py)。新增断言保留既有门禁信号，同时核对保留／省略身份与原因，不能只检查条数。
 
 ## 11. 风险、未决运行事实与不做的事
 

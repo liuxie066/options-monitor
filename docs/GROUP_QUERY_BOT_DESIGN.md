@@ -1,6 +1,6 @@
 # 群查询bot 设计方案（已退役历史档案）
 
-> 状态：已从当前产品与源码中退役（2026-12-29）。原可选插件 `group-query-bot`、专属 CLI 入口、专属逻辑密钥及仅服务于该插件的无账户场景计划/评估钩子已移除；其余七项官方能力（六个外置官方插件与内置 `position-advice`）、私聊 `/prompt`、普通飞书通道、公共手工评估与共享查询业务（含 `option_candidates`），以及旧版部署/遗留插件残留的 `group_query_manual_review_required` fail-closed 防护完整保留。下文保留作为历史设计档案，不代表当前实现。
+> 状态：已从当前产品与源码中退役（2026-12-29）。原可选插件 `group-query-bot`、专属 CLI 入口、专属逻辑密钥及仅服务于该插件的无账户场景计划/评估钩子已移除；其余七项官方能力（均已于 `PLUGIN_CATALOG` schema 3 收编内置，见 [ARCHITECTURE.md](ARCHITECTURE.md)）、私聊 `/prompt`、普通飞书通道、公共手工评估与共享查询业务（含 `option_candidates`），以及旧版部署/遗留插件残留的 `group_query_manual_review_required` fail-closed 防护完整保留。下文保留作为历史设计档案，不代表当前实现。
 
 整理日期：2026-11-09。
 
@@ -792,20 +792,20 @@ bot 端另保存必要的脱敏审计和投递状态。审计按第 10.2 节保�
 
 | 责任 | 当前 owner / 拟议调整 |
 | --- | --- |
-| 插件分发与加载 | [plugin_runtime.py](../src/application/plugin_runtime.py)、[plugin_distribution.py](../src/application/plugin_distribution.py)、[plugin_release.py](../src/application/plugin_release.py)：登记新可选包及发布资产 |
+| 插件分发与加载 | [plugin_runtime.py](../src/application/plugin_runtime.py)（已退役历史路径：`src/application/plugin_distribution.py`、`src/application/plugin_release.py`）：登记新可选包及发布资产 |
 | 群查询专属逻辑 | 拟新增 `plugins/group-query-bot/`：bot/API 两端、授权 profile、固定路由、独立 SQLite 会话存储、按第 10.4 节区分 24 小时内容与 7 天最小元数据的清理、展示 |
-| 飞书传输 | [feishu-channel](../plugins/feishu-channel/pyproject.toml)、[事件适配](../src/infrastructure/feishu_ws_client.py)：复用传输，补全 mention 保留；先按第 8.1 节以最小适配验证目标个人群和真实事件身份 |
+| 飞书传输 | 历史路径：`plugins/feishu-channel/pyproject.toml`、`src/infrastructure/feishu_ws_client.py`（现行已内置于 `src/adapters/feishu/`）：复用传输，补全 mention 保留；先按第 8.1 节以最小适配验证目标个人群和真实事件身份 |
 | 模型配置与凭据解析 | [model_config.py](../src/application/bot/model_config.py)、[供应商注册](../src/application/llm_provider_registry.py)、[凭据注册](../src/application/secret_store/registry.py)：允许显式绑定群查询专用凭据，保持既有默认语义 |
 | API 鉴权范式 | [performance/query_http.py](../src/application/performance/query_http.py)：已有固定范围 Bearer 范式；其处理函数读取账户，不可直接复用为群查询服务 |
 | 截止时间与实际 I/O | [bot/runtime.py](../src/application/bot/runtime.py) 可提供剩余预算与模型传输的参考；[read_execution.py](../src/application/read_execution.py) 仅停止等待。第 9.2 节由插件 bot/API 生命周期、固定 HTTP 客户端、模型传输及行情 owner 共同落实，实际工作结束后释放所属槽位；不把取消和并发管理放入金融纯计算 |
 | 会话记录与留存 | [host_store.py](../src/application/bot/host_store.py) 当前有整会话 messages_json、独立 memory_json 和结束流程中的多份正文。按第 10.4 节在插件存储或既有 owner 扩展中落实逐记录及来源 TTL、正文/最小元数据分离；API 证据由其原存储 owner 清理，不引入通用存储框架 |
-| 行情与资格 | [market_data_provider.py](../src/application/market_data_provider.py)、[required-data owner](../src/application/close_advice_required_data.py)：新增 inputs 索引的请求级场景计划与绑定校验，复用来源、权限、时间、覆盖和封存证据；原账户计划不改成场景容器 |
+| 行情与资格 | 历史路径：`src/application/market_data_provider.py`（现行见 `src/application/provider_admission.py`）、[required-data owner](../src/application/close_advice_required_data.py)：新增 inputs 索引的请求级场景计划与绑定校验，复用来源、权限、时间、覆盖和封存证据；原账户计划不改成场景容器 |
 | 公共策略与候选准备 | [option_candidates.py](../src/application/option_candidates.py) 及既有策略参数 owner：增加显式公共配置/路由，扩展同一候选入口的绝对 Delta 区间筛选，共用计算与排序；保留原 runtime freshness 路径，不把生产配置读取带入群查询 |
-| 临时输入与平仓 | [position_advice_inputs.py](../src/application/position_advice_inputs.py)、[close_advice.py](../domain/domain/close_advice.py)、[position-advice](../plugins/position-advice/pyproject.toml)：实现第 7.2 节无账户输入、经济摘要和领域装配，不伪造账户 |
-| 移仓经济计算 | [short_put_roll.py](../plugins/position-advice/src/om_position_advice_plugin/short_put_roll.py)、[covered_call_roll.py](../plugins/position-advice/src/om_position_advice_plugin/covered_call_roll.py)：共享经济计算与排序键，实现条件结果 schema，保留正式 CC 覆盖守卫 |
+| 临时输入与平仓 | [position_advice_inputs.py](../src/application/position_advice_inputs.py)、[close_advice.py](../domain/domain/close_advice.py)（历史路径：`plugins/position-advice/pyproject.toml`，现行已内置于 `domain/domain/position_advice/`）：实现第 7.2 节无账户输入、经济摘要和领域装配，不伪造账户 |
+| 移仓经济计算 | 历史路径：`plugins/position-advice/src/om_position_advice_plugin/short_put_roll.py`、`plugins/position-advice/src/om_position_advice_plugin/covered_call_roll.py`（现行已内置于 `domain/domain/position_advice/`）：共享经济计算与排序键，实现条件结果 schema，保留正式 CC 覆盖守卫 |
 | 费用 | [fee_calc.py](../domain/domain/fee_calc.py)：仅采用现有富途标准模型，显式绑定版本/basis 和假设，保留按实际张数的口径 |
 
-现有通用 bot 的只读工具包含持仓、收益、配置和报告读取，见 [om_chat.scene.json](../src/application/bot/om_chat.scene.json)。群查询不能直接复用该完整 Scene、通用 Control 路由或全量工具发现。隐藏工具或关闭写工具不足以实现账户保密。
+现有通用 bot 的只读工具包含持仓、收益、配置和报告读取（历史路径：`src/application/bot/om_chat.scene.json`，已随旧 Harness 退役）。群查询不能直接复用该完整 Scene、通用 Control 路由或全量工具发现。隐藏工具或关闭写工具不足以实现账户保密。
 
 现有服务尚不能证明存在本文的五个 API、能力授权 profile、专用机密或插件。当前模型配置的 `credential_name` 来自供应商默认值；新增独立 Key 需要改造明确的凭据绑定 owner，不能仅在示例中换字段就宣称支持。
 

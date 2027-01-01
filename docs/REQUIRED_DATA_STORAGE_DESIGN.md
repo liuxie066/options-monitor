@@ -504,7 +504,8 @@ diagnostics, not current production performance.
 
 The current `required_data_prefetch.py` isolates per-symbol warmup planning,
 prefills the run-scoped spot cache through
-`opend_market_snapshot_fetching.py::get_underlier_observations_opend`, and
+`src/adapters/futu/market_snapshot_fetching.py::get_underlier_observations_opend`
+(admitted via `src/application/provider_admission.py`), and
 keeps endpoint, binding and frozen-identity reconciliation fail closed.
 Expiration discovery remains a separate planning path.
 

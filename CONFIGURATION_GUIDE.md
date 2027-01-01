@@ -195,7 +195,7 @@ Linux/macOS `scan-pipeline` 主线程中的 `runtime.symbol_timeout_sec` 能真�
 ## 账户
 
 账户类型支持 `futu`，以及仅接入 AP 数据中心 REAL 账户股票/现金的 `longbridge`。
-长桥需要独立插件、凭据与账号绑定；不支持长桥成交同步、下单或完整期权持仓读取，详见 [CONFIGS](CONFIGS.md#可选能力与长桥账户)。
+长桥适配器（`broker-longbridge`）已随 OM 内置，启用时需按需安装可选 SDK（`requirements/longbridge.txt`）并完成凭据与账号绑定；不支持长桥成交同步、下单或完整期权持仓读取，详见 [CONFIGS](CONFIGS.md#可选能力与长桥账户)。
 
 ### `futu`
 
@@ -220,9 +220,7 @@ runtime snapshot：
   --output config.us.json
 ```
 
-`./om accounts add` / `edit` / `remove` 是受控账户入口（外部 Agent 统一追加 `--json` 并按 `--schema` 预演/提交）；
-先 `--dry-run` 检查候选改动，再通过 `OM_AGENT_ENABLE_WRITE_TOOLS=true`
-与 `--confirm` 写入精确目标。
+`./om accounts add` / `edit` / `remove` 是受控账户入口（外部 Agent 统一追加 `--json` 并按 `./om accounts add --schema` 核对参数与乐观锁）：默认预演（不接受 `--dry-run`），确认预览影响后追加 `--apply --confirm --expected-source-sha256 <before_sha256>` 提交并重建快照。
 
 ## 市场与 symbol override
 
@@ -250,10 +248,9 @@ markets:
           max_abs_delta: 0.35
           dte: [20, 60]
           strike: [125, 160]
-        combo_yield: true
 ```
 
-YAML authoring 使用 `covered_call`；生成的 runtime、CSV 或 trace 可能使用内部 key `sell_call`。`combo_yield` 是当前开仓策略名，旧 `yield_enhancement` 只属于明确的兼容读取。
+YAML authoring 使用 `covered_call`；生成的 runtime、CSV 或 trace 可能使用内部 key `sell_call`。`combo_yield` 与旧别名 `yield_enhancement` 均已从活跃开仓与配置中退役（配置校验报 `CONFIG_ERROR`，请勿在新 `config.yaml` 中保留）。
 
 普通 CSP/CC 的 `max_abs_delta` 可分别覆盖：CSP（Put）与 CC（Call）省略默认均为 `0.35`；symbol 显式配置优先，例如 Put 的 `max_abs_delta: 0.38` 仍使用 `0.38`。显式 `null` 关闭该方向的 delta 门槛。数字须有限且在 `[0,1]` 内，`0` 只允许可验证的真实零；布尔、字符串和 `35` 均非法。旧配置省略字段也按方向启用默认值。其他门槛与排序保持不变。来源和历史兼容限制见[候选策略](docs/candidate_strategy.md#35-普通-cspcc-delta-上限)。
 
@@ -443,7 +440,7 @@ service profile 应记录这些显式路径。升级时缺少 YAML authoring sou
 一次性 `om config migrate-switches` 迁移入口已随生产配置收敛退役；若历史 `config.yaml` 仍包含无效旧键（`bot.toolsets`、`bot.tool_loading_mode`、`notifications.daily_brief.enabled`、`features.wheel.enabled`、`trade_intake.combo_reconciliation`、`assistant` 或已弃用的 `notifications.daily_brief.max_items_per_account` / `max_actions_per_priority`），请在 `config.yaml` 中显式清理后使用 `om config validate` 与 `om config build` 重新生成运行配置。
 
 Wheel 使用 `om wheel activation` 管理账户窗口；配置字段删除不会开启或关闭账本窗口。
-组合归因未列出的账户固定为 `off`，仅配置实际需要的账户模式。
+`trade_intake.combo_reconciliation` 已随 Combo Yield 退役并收紧为 `CONFIG_ERROR`，请从 `config.yaml` 中显式删除。
 
 ### 配置意图与实际就绪
 

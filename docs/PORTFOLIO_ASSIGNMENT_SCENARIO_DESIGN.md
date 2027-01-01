@@ -4,8 +4,8 @@
 
 ## 券商与 PM 可选能力扩展（2026-11-01）
 
-当前账户基线按配置的 broker provider 读取：富途走既有 OpenD adapter，长桥走
-`longbridge_portfolio_context.py`。本文后续的富途现金/MMF细则继续约束富途路径；
+当前账户基线按配置的 broker provider 读取：富途走既有 OpenD adapter（`src/adapters/futu/portfolio_context.py`），长桥走
+`src/adapters/longbridge/portfolio_context.py`。本文后续的富途现金/MMF细则继续约束富途路径；
 长桥基线使用以下独立口径，不能套用富途费用或将长桥资产混入富途资金桶。
 
 富途和长桥都必须由同账户、同券商的完整现金与股票范围证据取得基线资格。切换账户 provider 后，账本中另一券商的期权仍保留可证实的指派变化；缺少该券商基线时，起始/终局股数、净资产及依赖它们的权重未知，不能把未观察基线当作零。

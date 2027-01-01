@@ -1,6 +1,6 @@
 # Ledger Architecture
 
-本文记录交易与期权持仓账本的运行契约。“多源输入与历史留存”章节包含输入与处理合同、
+本文记录交易与期权持仓账本的专题数据模型与运行契约（**全项目唯一的架构分层、内核边界、跨模块调用约定与 R2.3 演进路线统一维护在 [ARCHITECTURE.md](ARCHITECTURE.md)**，本文仅维护账本内部契约，不平行定义项目架构）。“多源输入与历史留存”章节包含输入与处理合同、
 启用前置及验收要求；代码和文档不能作为生产环境已经完成迁移的证据。
 
 ## 权威链路
@@ -549,7 +549,7 @@ writer 不能忽略这些状态继续写入，不能假定现有 guard 已覆盖
 | 3 | 补齐查询覆盖、费用及汇率恢复，复用 backfill、Inbox、order fee sync、history adapter、cash conversion 及其 migration；查询与原币费用恢复、FX 口径激活分别验收 | 接收覆盖与本地欠项可恢复，费用整单守恒；原币费用恢复不等待 FX 决策，人民币可保持 pending；FX 只在已确认日期/来源规则与证据充分时激活 |
 | 4 | 修正策略关系采用与生命周期边界，复用 Combo adoption、Wheel intent/companion 及现有事务 | 自动 Combo 在提交时仍无歧义；Wheel 部分成交、订单绑定和相同请求重试正确；基础收益分类及经济总量稳定 |
 | 5 | 以有明确格式的券商逐笔导出文件验证第二入口，继续经 Ledger facade 接收 | API/文件共用接收、补证及关系流程；无 ID、订单汇总和冲突保持待核验；重导入无新增经济量及实时通知 |
-| 6 | 将现有持仓适配与质量对账接入标准快照，复用 `quality/opend_position_adapter.py`、`quality/position_checks.py`、`futu_portfolio_context.py` | 快照与本地批次职责明确；过滤、不完整、过期、不同账户及不同环境不互相补值；容量不跨物理账户合并 |
+| 6 | 将现有持仓适配与质量对账接入标准快照，复用 `quality/opend_position_adapter.py`、`quality/position_checks.py`、`src/adapters/futu/portfolio_context.py` | 快照与本地批次职责明确；过滤、不完整、过期、不同账户及不同环境不互相补值；容量不跨物理账户合并 |
 
 上述六个切片分别映射 S1、S2、S3、S4、S1/S5、S5。合并为“接收与恢复、归属、外部
 对账”三个切片，会把身份兼容、进程恢复及费用/FX 口径切换绑定为一次验收与回退，且

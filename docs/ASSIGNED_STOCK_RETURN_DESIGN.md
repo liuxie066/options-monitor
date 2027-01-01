@@ -125,8 +125,8 @@ CNY 为 null/partial；禁止用当前汇率补历史缺口。
 - 历史数量和策略元数据复用同一份已验证事件选择，保留用于重述该边界的晚到 void；
   不再次按时间丢弃这些控制记录，也不纳入边界之后的开仓或策略调整。
 
-当前正股估值共用 `market_data_provider.get_stock_valuation_quote`，OpenD 实现归
-`opend_market_snapshot_fetching`。接货刷新（包括默认未指定 preserve_evidence 的路径）、
+当前正股估值经 `src/application/provider_admission.py::require_market_quote_port` 路由，OpenD 实现归
+`src/adapters/futu/market_snapshot_fetching.py::get_stock_valuation_quote`。接货刷新（包括默认未指定 preserve_evidence 的路径）、
 组合估值及当前绩效的结构化 spot 入口均复用这一选择；原始观测接口不改 readiness。
 正常交易时沿用新鲜 `quote_observation`。休市或盘前由同一报价入口
 查询完整原生日历，仅请求最近完整结束交易日的 `K_DAY / NONE` 未复权日线；不调用
