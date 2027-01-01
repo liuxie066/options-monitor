@@ -2,11 +2,14 @@
 
 ## Unreleased
 
+## 4.6.128 - 2027-01-01
+
 ### Breaking Changes
-- 退役定时自动升级能力（`options-monitor-upgrade.timer/.service`、`com.options-monitor.upgrade.plist`、`om service auto-upgrade` 命令及 `service.profile.json` 中 `auto_upgrade` 配置字段），改由受控显式升级路径完成；升级与回滚前自动一次性清理历史自动升级单元与残留配置。
+- 退役定时自动升级能力（`options-monitor-upgrade.timer/.service`、`com.options-monitor.upgrade.plist`、`om service auto-upgrade` 命令及 `service.profile.json` 中 `auto_upgrade` 配置字段），改由受控显式升级路径完成；升级与回滚前自动一次性清理历史自动升级单元与残留配置（#1679）。
 
 ### Bug Fixes
-- 加固受控升级与回滚的原子性、状态追踪、共享互斥锁与健康验证：将 `last_successful_transition` 与检查/尝试状态解耦并校验活动版本目录及服务健康度，切链和写配置前持久化未决 manifest 并在恢复完成前阻断重入，按 `paused_units` 显式意图与切后双轴状态（`UnitFileState` + `ActiveState`）严格校验定时器保活，并在全部顶层运维写入口统一复用受活锁保护的 `upgrade.lock.guard`。
+- 修复平仓建议独立交易日历在跨年到期持仓场景下未按年分段核验的问题。相邻次年到期持仓按年拆分查询 OpenD 日历并保留两段原生回执，次年完整返回原生空列表时复用经 SHA-256 核验的港美股 2027 年计划日历，次年非空时核验全区间交易日与半日市时段，Runner 独立复验到期年份、回执与输入哈希，未审核年份及跨两年以上区间一律 fail closed，CSV 列及策略版本不变（#1663、#1678）。
+- 加固受控升级与回滚的原子性、状态追踪、共享互斥锁与健康验证：将 `last_successful_transition` 与检查/尝试状态解耦并校验活动版本目录及服务健康度，切链和写配置前持久化未决 manifest 并在恢复完成前阻断重入，按 `paused_units` 显式意图与切后双轴状态（`UnitFileState` + `ActiveState`）严格校验定时器保活，并在全部顶层运维写入口统一复用受活锁保护的 `upgrade.lock.guard`（#1679）。
 
 ## 4.6.127 - 2027-01-01
 

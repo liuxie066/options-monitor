@@ -1,0 +1,194 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.128",
+  "base": {
+    "tag": "v4.6.127",
+    "commit": "a6bca482b7fc807c44e175219dd0725d70a642a7"
+  },
+  "reviewed_head": "85bb33e9a1a3b10d1f535835a37c138307261cd3",
+  "commits": [
+    {
+      "sha": "29a99ca2441175c03508a6564cd4d299a9ede348",
+      "subject": "refactor(ports): isolate market data and broker access behind narrow protocols"
+    },
+    {
+      "sha": "5827a4969805b5c8d6f1518256a22a443715237f",
+      "subject": "fix(close-advice): verify split trading calendars for next-year expirations (#1663)"
+    },
+    {
+      "sha": "de47b46509bda9a8decb2af14f3512a513852e54",
+      "subject": "Merge pull request #1678 from liuxie066/cindy/upbeat-engelbart"
+    },
+    {
+      "sha": "2714777def58882a7fa4822827a264765a25748c",
+      "subject": "Merge main into WU-2: preserve adjacent-year close advice via the market quote port"
+    },
+    {
+      "sha": "cc720970e1e9866de2e8036474e1ccac38c21201",
+      "subject": "Merge pull request #1677 from liuxie066/cindy/cheerful-hodgkin"
+    },
+    {
+      "sha": "ee427ffff4a8a8e386aa713a6a469f0f47b81d0e",
+      "subject": "feat(upgrade): retire scheduled auto-upgrade and harden upgrade/rollback reliability"
+    },
+    {
+      "sha": "9af14b6bfcb577f1ef23b7f3a8531b54bde8919f",
+      "subject": "chore: merge origin/main, refresh dependency graph, and update Unreleased changelog"
+    },
+    {
+      "sha": "0d1c8af9003c06c79d86c9c4fa89952e1c59a41a",
+      "subject": "fix(upgrade): validate bundles before source readiness"
+    },
+    {
+      "sha": "697c747bd8400545aef4766c28f32cd947467a80",
+      "subject": "fix(upgrade): resolve PR #1679 CI regressions across group-query zero-write, unknown timer snapshot, empty service intent, and bundle R1-03 refusal"
+    },
+    {
+      "sha": "2c932d32698f2cee9b0ba1189a28e64bcbce1222",
+      "subject": "chore: sync remote branch before reverting unreviewed auto-follow commit"
+    },
+    {
+      "sha": "040e6fa42d6055e4619bf7161912ffca38e7d467",
+      "subject": "Revert \"fix(upgrade): validate bundles before source readiness\""
+    },
+    {
+      "sha": "85bb33e9a1a3b10d1f535835a37c138307261cd3",
+      "subject": "Merge pull request #1679 from liuxie066/cindy/silent-mendel"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Breaking Changes",
+      "text": "退役定时自动升级能力（`options-monitor-upgrade.timer/.service`、`com.options-monitor.upgrade.plist`、`om service auto-upgrade` 命令及 `service.profile.json` 中 `auto_upgrade` 配置字段），改由受控显式升级路径完成；升级与回滚前自动一次性清理历史自动升级单元与残留配置（#1679）。",
+      "commits": [
+        "ee427ffff4a8a8e386aa713a6a469f0f47b81d0e",
+        "9af14b6bfcb577f1ef23b7f3a8531b54bde8919f",
+        "697c747bd8400545aef4766c28f32cd947467a80",
+        "85bb33e9a1a3b10d1f535835a37c138307261cd3"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复平仓建议独立交易日历在跨年到期持仓场景下未按年分段核验的问题。相邻次年到期持仓按年拆分查询 OpenD 日历并保留两段原生回执，次年完整返回原生空列表时复用经 SHA-256 核验的港美股 2027 年计划日历，次年非空时核验全区间交易日与半日市时段，Runner 独立复验到期年份、回执与输入哈希，未审核年份及跨两年以上区间一律 fail closed，CSV 列及策略版本不变（#1663、#1678）。",
+      "commits": [
+        "5827a4969805b5c8d6f1518256a22a443715237f",
+        "de47b46509bda9a8decb2af14f3512a513852e54"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "加固受控升级与回滚的原子性、状态追踪、共享互斥锁与健康验证：将 `last_successful_transition` 与检查/尝试状态解耦并校验活动版本目录及服务健康度，切链和写配置前持久化未决 manifest 并在恢复完成前阻断重入，按 `paused_units` 显式意图与切后双轴状态（`UnitFileState` + `ActiveState`）严格校验定时器保活，并在全部顶层运维写入口统一复用受活锁保护的 `upgrade.lock.guard`（#1679）。",
+      "commits": [
+        "ee427ffff4a8a8e386aa713a6a469f0f47b81d0e",
+        "9af14b6bfcb577f1ef23b7f3a8531b54bde8919f",
+        "697c747bd8400545aef4766c28f32cd947467a80",
+        "85bb33e9a1a3b10d1f535835a37c138307261cd3"
+      ]
+    }
+  ],
+  "no_release_note": [
+    {
+      "commit": "29a99ca2441175c03508a6564cd4d299a9ede348",
+      "reason": "Pure internal architectural port refactor (WU-2, PR #1677): isolates market data and broker access behind narrow src/ports protocols, centralizes internal provider_admission, adds AST layer-boundary guardrails, and retires internal vendor-named module/lazy-export helpers with zero user, CLI, configuration, runtime, or operational behavior change."
+    },
+    {
+      "commit": "2714777def58882a7fa4822827a264765a25748c",
+      "reason": "Internal branch integration merge for PR #1677 (WU-2): integrates origin/main (#1678) and routes adjacent-year close-advice calendar calls through the internal MarketQuotePort while preserving identical runtime behavior and contracts."
+    },
+    {
+      "commit": "cc720970e1e9866de2e8036474e1ccac38c21201",
+      "reason": "Merge commit for PR #1677 (WU-2 pure internal port-abstraction refactor and AST boundary guardrails); zero user, config, runtime, or operational surface change."
+    },
+    {
+      "commit": "0d1c8af9003c06c79d86c9c4fa89952e1c59a41a",
+      "reason": "Unreviewed intermediate branch commit on PR #1679 subsequently reverted in full by 040e6fa42d6055e4619bf7161912ffca38e7d467; zero net user, config, runtime, or operational change."
+    },
+    {
+      "commit": "2c932d32698f2cee9b0ba1189a28e64bcbce1222",
+      "reason": "Branch synchronization merge on PR #1679 solely to reconcile remote history before reverting 0d1c8af9003c06c79d86c9c4fa89952e1c59a41a; zero net user, config, runtime, or operational change."
+    },
+    {
+      "commit": "040e6fa42d6055e4619bf7161912ffca38e7d467",
+      "reason": "Full revert of unreviewed intermediate branch commit 0d1c8af9003c06c79d86c9c4fa89952e1c59a41a on PR #1679; zero net user, config, runtime, or operational change."
+    }
+  ],
+  "design_evidence": [
+    {
+      "commit": "29a99ca2441175c03508a6564cd4d299a9ede348",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1677",
+        "docs/ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "5827a4969805b5c8d6f1518256a22a443715237f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1678",
+        "docs/CLOSE_ADVICE_CONTRACT.md"
+      ]
+    },
+    {
+      "commit": "de47b46509bda9a8decb2af14f3512a513852e54",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1678",
+        "docs/CLOSE_ADVICE_CONTRACT.md"
+      ]
+    },
+    {
+      "commit": "2714777def58882a7fa4822827a264765a25748c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1677",
+        "docs/ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "cc720970e1e9866de2e8036474e1ccac38c21201",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1677",
+        "docs/ARCHITECTURE.md"
+      ]
+    },
+    {
+      "commit": "ee427ffff4a8a8e386aa713a6a469f0f47b81d0e",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "9af14b6bfcb577f1ef23b7f3a8531b54bde8919f",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "0d1c8af9003c06c79d86c9c4fa89952e1c59a41a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "697c747bd8400545aef4766c28f32cd947467a80",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "2c932d32698f2cee9b0ba1189a28e64bcbce1222",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "040e6fa42d6055e4619bf7161912ffca38e7d467",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    },
+    {
+      "commit": "85bb33e9a1a3b10d1f535835a37c138307261cd3",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1679"
+      ]
+    }
+  ]
+}
