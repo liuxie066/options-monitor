@@ -1,0 +1,44 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.129",
+  "base": {
+    "tag": "v4.6.128",
+    "commit": "23992573f2fc9a7029c8ba7d9f8485ffc439b948"
+  },
+  "reviewed_head": "5878b157bb2524aac3ae22251581a4f2664cc5ca",
+  "commits": [
+    {
+      "sha": "5e50d0ef216cd4fbbc380f259e36f357785242b1",
+      "subject": "fix(upgrade): allow superseded historical legacy committed manifests"
+    },
+    {
+      "sha": "5878b157bb2524aac3ae22251581a4f2664cc5ca",
+      "subject": "Merge pull request #1682 from liuxie066/cindy/thoughtful-knuth"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Bug Fixes",
+      "text": "修复历史已超越的旧版 `committed` 暂存清单在升级、`update verify` 和 `service cleanup` 中被误判为未决恢复的问题，同时继续严格阻断中断的前向升级与回滚清单（#1682）。",
+      "commits": [
+        "5e50d0ef216cd4fbbc380f259e36f357785242b1",
+        "5878b157bb2524aac3ae22251581a4f2664cc5ca"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "5e50d0ef216cd4fbbc380f259e36f357785242b1",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1682"
+      ]
+    },
+    {
+      "commit": "5878b157bb2524aac3ae22251581a4f2664cc5ca",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1682"
+      ]
+    }
+  ]
+}

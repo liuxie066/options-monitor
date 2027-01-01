@@ -2,8 +2,10 @@
 
 ## Unreleased
 
+## 4.6.129 - 2027-01-01
+
 ### Bug Fixes
-- 修复历史已超越的旧版 `committed` 暂存清单在升级、`update verify` 和 `service cleanup` 中被误判为未决恢复的问题，同时继续严格阻断中断的前向升级与回滚清单。
+- 修复历史已超越的旧版 `committed` 暂存清单在升级、`update verify` 和 `service cleanup` 中被误判为未决恢复的问题，同时继续严格阻断中断的前向升级与回滚清单（#1682）。
 
 ## 4.6.128 - 2027-01-01
 
