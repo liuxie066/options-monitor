@@ -88,7 +88,11 @@ def transition(monkeypatch, tmp_path):
     monkeypatch.setattr(upgrade, "_prepare_runtime_configs_for_release", lambda **_: events.append("configs") or {})
     monkeypatch.setattr(upgrade, "_commit_prepared_runtime_configs", lambda **_: {})
     monkeypatch.setattr(upgrade, "_validate_committed_runtime_configs", lambda **_: [])
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(
+        upgrade,
+        "_reconcile_services_from_current_release",
+        lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}},
+    )
     return previous, target, current, events
 
 

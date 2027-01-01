@@ -393,7 +393,7 @@ def test_new_controller_migrates_external_installed_preserves_per_market_enablem
     }))
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -468,7 +468,7 @@ def test_new_controller_disables_unavailable_or_uninstalled_advice_even_if_yaml_
     }))
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -603,7 +603,7 @@ def test_rollback_to_old_external_release_validates_old_managed_advice_and_prese
     prev_py.write_text(f"#!/bin/sh\nexec {sys.executable} \"$@\"\n")
     prev_py.chmod(0o755)
 
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
 
@@ -821,7 +821,7 @@ def test_no_profile_standalone_runtime_json_migrates_without_skipping_staging(tr
     assert not (runtime / "service.profile.json").exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -937,7 +937,7 @@ def test_no_profile_runtime_config_yaml_owned_migrated_and_verified_by_real_cli_
     assert not (runtime / "service.profile.json").exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1107,7 +1107,7 @@ def test_migration_preserves_0600_permissions_under_umask_022_and_rolls_back_on_
     }))
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1297,7 +1297,7 @@ def test_real_build_retargets_market_and_bot_resolved_metadata_after_removing_st
     }))
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1391,7 +1391,7 @@ def test_old_json_true_with_authoring_explicit_false_and_usable_plugin_succeeds_
     }))
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1486,7 +1486,7 @@ def test_no_profile_unchanged_switch_and_repeated_builtin_upgrade_still_rebuild_
     assert not (runtime / "service.profile.json").exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1563,7 +1563,7 @@ def test_no_profile_custom_yaml_ownership_migrates_safely_and_blocks_conflicts(t
     assert not (runtime / "service.profile.json").exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1752,7 +1752,7 @@ def test_no_profile_default_bot_and_coexisting_copy_refresh_on_first_and_repeate
     assert not (runtime / "service.profile.json").exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1833,7 +1833,7 @@ def test_same_snapshot_conflicting_yaml_sources_block_while_same_target_differen
     us_cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1893,7 +1893,7 @@ def test_custom_yaml_declared_market_completeness_blocks_missing_sibling_snapsho
     assert not hk_cfg.exists()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -1960,7 +1960,7 @@ def test_relative_metadata_yaml_missing_in_previous_dir_never_falls_back_to_runt
     before_snapshot = us_cfg.read_bytes()
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -2024,7 +2024,7 @@ def test_metadata_yaml_preserves_valid_absolute_valid_relative_and_same_target_a
         us_cfg.write_text(json.dumps(data, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -2209,7 +2209,7 @@ def test_unproven_config_assistant_json_is_not_overwritten_while_proven_copy_is_
     assert not any(Path(item["config_path"]).resolve() == assistant_path.resolve() for item in bot_targets)
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})
@@ -2342,7 +2342,7 @@ def test_bot_or_assistant_copy_with_non_bot_or_non_yaml_counter_evidence_is_prot
     assert legacy_bot.resolve() in targeted_paths
 
     _enable_real_config_pipeline(monkeypatch)
-    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"summary": {"ok": True}})
+    monkeypatch.setattr(upgrade, "_reconcile_services_from_current_release", lambda **_: {"checked": True, "supported": True, "summary": {"ok": True}})
     monkeypatch.setattr(upgrade, "_restart_services_from_loaded_profile", lambda **_: [])
     monkeypatch.setattr(upgrade, "_post_upgrade_service_health", lambda **_: {"ok": True})
     monkeypatch.setattr(upgrade, "_cleanup_upgrade_venvs", lambda **_: {"status": "skipped"})

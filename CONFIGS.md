@@ -59,8 +59,7 @@ runtime:
 `markets.*.runtime` 下。修改后通过现有 `config build` 或配置事务生成快照，升级收尾从 service profile
 指向的有效市场快照读取；多个市场的值不一致时跳过 venv 清理并在升级回执中记录错误。
 
-每次成功升级在现有收尾阶段自动执行 venv 保留策略，不需要 `--cleanup-after-upgrade`，该参数仍只控制
-原有 release 清理。仍被保留 release 的 `.venv` 引用的缓存受到额外保护，保证回滚目标可运行，因此
+每次成功升级在现有收尾阶段自动执行 venv 保留策略；release 后置清理默认启用（可用 `--cleanup-keep-releases` 调整保留数）。仍被保留 release 的 `.venv` 引用的缓存受到额外保护，保证回滚目标可运行，因此
 实际保留量可能超过当前加 N 个；要回收这部分空间，先使用现有 release 清理移除不再需要的旧 release。
 最近使用时间在共享 venv 准备成功时更新。清理范围限于升级 cache root 的 `venvs/` 内直接子级的
 16 位小写十六进制目录，跳过软链接、临时构建目录及其它名称；不清理 git 缓存、release、共享输出、

@@ -167,11 +167,10 @@ cd "$REPO"
   --config-yaml "$RUNTIME/config.yaml" \
   --config-us "$RUNTIME/config.us.json" \
   --config-hk "$RUNTIME/config.hk.json" \
-  --include-auto-upgrade \
   --output-dir /tmp/options-monitor-service
 ```
 
-启用 `--include-auto-upgrade` 时，渲染器会保留 `--repo-root` 传入的 symlink 字面路径，并默认把 tick / trade-intake / Feishu WS / maintenance config 指到 runtime root 下的 `config.us.json` / `config.hk.json`。这样 release 切换只移动代码，不绑定 release 目录内的生产配置。必须同时传 `--config-yaml "$RUNTIME/config.yaml"`；profile 会记录 YAML source，`update apply` 会用 `config build --source yaml` 重建 runtime config，并用 `config build-bot --source yaml` 重建 `$RUNTIME/resolved/config.bot.json`。缺少可用 YAML authoring source 时升级会 fail closed，不再从 legacy JSON profile 恢复。
+受控部署建议让 `--repo-root` 传入 `current` symlink 字面路径，并把 tick / trade-intake / Feishu WS / maintenance config 指到 runtime root 下的 `config.us.json` / `config.hk.json`，这样 release 切换只移动代码，不绑定 release 目录内的生产配置。必须同时传 `--config-yaml "$RUNTIME/config.yaml"`；profile 会记录 YAML source，`update apply` 会用 `config build --source yaml` 重建 runtime config，并用 `config build-bot --source yaml` 重建 `$RUNTIME/resolved/config.bot.json`。缺少可用 YAML authoring source 时升级会 fail closed，不再从 legacy JSON profile 恢复。OM 每日定时自动安装（历史 `options-monitor-upgrade.timer` 与 `service auto-upgrade` 开关）已退役，统一由人工 CLI 或经用户确认后的 Bot 显式执行 `om update apply`。
 
 `service render --timeout` 使用正整数秒数，默认 600，并将该值保存到 `service.profile.json` 的 `timeout_seconds`。后续 drift 和升级 reconcile 会复用记录值；systemd tick 的 `TimeoutStartSec` 比该值多 300 秒，launchd tick 使用同一 `--timeout` 参数。旧 profile 缺少该字段时按 600 秒处理；已丢失的历史自定义值无法自动恢复，需用原始 `--timeout` 参数重新渲染并通过受控服务流程应用。字段存在但不是正整数时会报错，不会静默回退。
 
@@ -260,12 +259,6 @@ Linux 定时器每 15 分钟执行一次。启用质量监控时，常规质量�
 
 渲染的 `options-monitor-trade-intake.service` 通过 `OnFailure=options-monitor-trade-intake-alert.service` 处理终止态；告警 unit 是按需触发的 oneshot，不单独 `enable`。它运行 `./om run service-failure-alert`，从生成的 runtime config 选择现有通知路由并记录发送结果。安装新模板及其凭据 drop-in 后仍需按受控部署流程执行 `daemon-reload`；仅更新仓库源码不会改变已安装 unit。
 
-如果 render 时传了 `--include-auto-upgrade`，再启用升级 timer：
-
-```bash
-sudo systemctl enable --now options-monitor-upgrade.timer
-```
-
 `service` 和 `update` 命令未传 `--repo-root` 时，使用调用入口的仓库路径并保留符号链接。
 例如从其他目录执行 `/opt/options-monitor/current/om service drift`，单元和 profile 仍引用
 `/opt/options-monitor/current`。`service render` 的默认仓库路径也来自调用入口，不再使用当前工作目录。
@@ -284,7 +277,7 @@ launchd 没有每任务 IANA 日历时区；对应 plist 使用每分钟日历�
 `options-monitor-projection-verify.timer` 每天北京时间 09:30 运行一次 `./om option-positions verify-projection --mode auto`，用于校验 `trade_events -> position_lots` 并复用 checkpoint。
 `options-monitor-tick-us.timer` 使用 `OnCalendar=Mon..Fri *-*-* 09..16:00/10:00 America/New_York`，按美东时间 10 分钟整数边界唤醒。
 `options-monitor-tick-hk.timer` 使用 `OnCalendar=Mon..Fri *-*-* 09..16:00/10:00 Asia/Hong_Kong`，按香港时间 10 分钟整数边界唤醒；是否真正扫描/通知仍由 `tick-cron` scheduler 的 run points 决定。
-`options-monitor-upgrade.timer` 只有在 render 时传了 `--include-auto-upgrade` 才会生成；它每天北京时间 06:10 检查最新 release tag，发现可升级版本后会从本机 git cache materialize 目标 release、创建 `.venv`、安装 runtime/server 依赖、校验 `./om --version --json`、`./om --schema` 和 tick 运行解释器，再切换 `/opt/options-monitor/current` 并写入 `upgrade_status.json`。默认 cache root 是 repo symlink 同级的 `_cache/`，也可用 `OM_UPGRADE_CACHE_ROOT` 或 `--cache-root` 覆盖；`_cache/git/options-monitor.git` 首次 mirror clone，后续增量 fetch，依赖下载缓存复用 `_cache/uv` / `_cache/pip`。release 目录不保留 `.git`，所以升级检查和下一次升级会在需要时从 git cache 读取 remote 与 release tags。依赖安装默认 `OM_UPGRADE_INSTALLER=auto`，会优先使用宿主机已安装的 `uv`，并把当前运行中的 Python 3.12+ `sys.executable` 传给 `uv venv --python`；uv 不可用或 auto 模式失败时回退 pip。升级流程不会自动安装 uv；可用 `OM_UPGRADE_INSTALLER=pip|uv` 强制选择。只配置 `PIP_INDEX_URL` 时会自动映射给 uv 的 `UV_INDEX_URL`。
+OM 每日定时自动安装（历史 `options-monitor-upgrade.timer` / `options-monitor-upgrade.service`）已退役，受控升级统一通过显式 `om update apply`（或经用户确认后的 Bot 升级）执行：先 `om update check` 只读检查，确认后由 `om update apply --confirm` 从本机 git cache materialize 目标 release、创建 `.venv`、安装 runtime/server 依赖、校验 `./om --version --json`、`./om --schema` 和 tick 运行解释器，再切换 `/opt/options-monitor/current`、对账服务并写入 `upgrade_status.json`（同时一次性安全停用并移除宿主机可能残留的历史升级 timer/service）。默认 cache root 是 repo symlink 同级的 `_cache/`，也可用 `OM_UPGRADE_CACHE_ROOT` 或 `--cache-root` 覆盖；`_cache/git/options-monitor.git` 首次 mirror clone，后续增量 fetch，依赖下载缓存复用 `_cache/uv` / `_cache/pip`。release 目录不保留 `.git`，所以升级检查和下一次升级会在需要时从 git cache 读取 remote 与 release tags。依赖安装默认 `OM_UPGRADE_INSTALLER=auto`，会优先使用宿主机已安装的 `uv`，并把当前运行中的 Python 3.12+ `sys.executable` 传给 `uv venv --python`；uv 不可用或 auto 模式失败时回退 pip。升级流程不会自动安装 uv；可用 `OM_UPGRADE_INSTALLER=pip|uv` 强制选择。只配置 `PIP_INDEX_URL` 时会自动映射给 uv 的 `UV_INDEX_URL`。
 
 ### OpenD weekly upgrades
 
@@ -364,7 +357,7 @@ unit 名称，单实例可使用 `options-monitor-opend.service`，多实例按�
 
 后置清理只在升级成功、symlink 已切到目标 release、runtime config rebuild/validate 成功、active release 可确认且至少保留 2 个 release 时执行。默认保留当前版本及版本号最高的另一个 release，并额外保护本次升级前实际运行的 release。含历史状态或未知归属的目录沿用原保护规则，保留数可能超过 `--cleanup-keep-releases`（默认 2）。仅清理符合既有规则的旧 release 和 `_downloads`，不清理运行数据、日志或 pip 缓存；随后共享 venv 清理仍保护所有保留 release 的引用。
 
-预览列出后置清理操作但不会删除；确认升级并通过本次服务切换检查才执行。升级失败或回滚不会触发后置清理。清理失败不回滚已成功的升级，结果单独记录在 `upgrade_status.json.post_upgrade_cleanup`；正常清理回执包含删除路径和文件字节数，文件字节数不等同于磁盘实际空闲增量。`--cleanup-after-upgrade` 保留兼容，但已不再需要。Bot 将清理选项冻结到预览对应的待确认操作；缺少该字段的旧待确认操作维持原先不自动清理的约定。
+预览列出后置清理操作但不会删除；确认升级并通过本次服务切换检查才执行。升级失败或回滚不会触发后置清理。清理失败不回滚已成功的升级，结果单独记录在 `upgrade_status.json.post_upgrade_cleanup`；正常清理回执包含删除路径和文件字节数，文件字节数不等同于磁盘实际空闲增量。Bot 将清理选项冻结到预览对应的待确认操作；缺少该字段的旧待确认操作维持原先不自动清理的约定。
 
 使用 `--no-restart-services` 时跳过 release 后置清理，保留可能仍被旧进程使用的目录；回执为 `status=skipped`、`reason=service_restart_required`。
 
@@ -390,7 +383,7 @@ unit 名称，单实例可使用 `options-monitor-opend.service`，多实例按�
 ./om service cleanup --repo-root /opt/options-monitor/current --runtime-root /var/lib/options-monitor
 ```
 
-- **首次跨入 Stage 3+ 版本的迁移说明**：已安装的旧版本控制器（Stage 3 之前发布）内部仍校验已退役的旧入口，无法通过旧实例自身的自动升级 timer 或旧 `update apply` 直接原地跨界。首次跨界须将已核验的新版放入独立目录，由该新控制器对现有 `<current-symlink>` 与 `<runtime-root>` 执行上述 `./om update apply`（先预演再 `--confirm`）。
+- **首次跨入 Stage 3+ 版本的迁移说明**：已安装的旧版本控制器（Stage 3 之前发布）内部仍校验已退役的旧入口，无法通过旧实例自身的自动升级 timer 或旧 `update apply` 直接原地跨界。首次跨界须将已核验的新版放入独立目录，由该新控制器对现有 `<current-symlink>` 与 `<runtime-root>` 执行上述 `./om update apply`（先预演再 `--confirm`）。从旧版 `v4.6.127` 跨代升级时，标准/ECS 布局或含配置重建目标的实例已在切链前自动拦截旧控制器；若使用非标准深层自定义 runtime 目录且无配置重建目标，必须显式设置 `OM_RUNTIME_ROOT` 或直接由新版本控制器发起升级。
 - **受管实例旧 wrapper 清理**：受管服务实例经 `./om update apply` 跨入新版本后，不会自动修改用户 `$HOME/.local/bin`；待确认不再需要回滚到旧版本后，由操作者手动移除已失效的 `~/.local/bin/om-agent`（`~/.local/bin/om` 会自动跟随 `current` 符号链接）。
 
 检查：

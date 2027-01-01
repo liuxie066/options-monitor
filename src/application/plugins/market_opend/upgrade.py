@@ -18,7 +18,7 @@ import time
 import xml.etree.ElementTree as ET
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.file_locks import single_instance_lock
+from src.application.file_locks import service_transition_lock
 from src.application.service_deploy import validate_opend_upgrade_units
 
 _OFFICIAL = "https://www.futunn.com/download/fetch-lasted-link?name=opend-ubuntu"
@@ -184,6 +184,7 @@ def _check(units: list[str], *, confirm: bool, receipt: dict) -> None:
     if not _maintenance_window():
         raise RuntimeError("outside the Sunday OpenD maintenance window")
     _require_idle()
+    receipt["side_effects_started"] = True
     _stage(targets, release, url)
     changed = []
     try:
@@ -208,17 +209,35 @@ def _check(units: list[str], *, confirm: bool, receipt: dict) -> None:
 
 
 def run_upgrade(*, units: list[str], runtime_root: Path, confirm: bool) -> dict:
-    receipt = {"checked_at": datetime.now(_SHANGHAI).isoformat(), "units": units, "status": "blocked"}
+    receipt: dict = {
+        "checked_at": datetime.now(_SHANGHAI).isoformat(),
+        "units": units,
+        "status": "blocked",
+        "side_effects_started": False,
+        "retryable_in_window": False,
+    }
     try:
         if confirm:
-            with single_instance_lock(runtime_root / "locks" / "upgrade.lock.guard",
-                                      busy_message="another OM service transition is running"):
-                _check(units, confirm=True, receipt=receipt)
+            try:
+                with service_transition_lock(
+                    runtime_root,
+                    busy_message="another OM service transition is running",
+                ):
+                    _check(units, confirm=True, receipt=receipt)
+            except AgentToolError as exc:
+                if exc.code == "RESOURCE_BUSY" and receipt.get("side_effects_started") is False:
+                    receipt["error"] = type(exc).__name__
+                    receipt["detail"] = str(exc)
+                    receipt["blocked_reason"] = "upgrade_lock_busy"
+                    receipt["retryable_in_window"] = True
+                    return receipt
+                raise
         else:
             _check(units, confirm=False, receipt=receipt)
     except (AgentToolError, OSError, ValueError, RuntimeError, KeyError,
             ET.ParseError, subprocess.SubprocessError, tarfile.TarError) as exc:
         receipt["error"] = type(exc).__name__
+        receipt["retryable_in_window"] = False
         if type(exc) in (ValueError, RuntimeError, FileExistsError):
             receipt["detail"] = str(exc)
     return receipt

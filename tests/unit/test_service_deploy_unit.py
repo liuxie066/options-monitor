@@ -137,7 +137,7 @@ def test_systemd_enable_suggestions_require_install_section(tmp_path: Path) -> N
     bundle = _render_bundle(
         repo, tmp_path / "runtime", accounts=["lx", "sy"], markets=["us", "hk"],
         config_paths={"us": config, "hk": config}, include_opend=True,
-        include_auto_upgrade=True, include_quality_monitoring=True,
+        include_quality_monitoring=True,
         include_feishu_ws=True, feishu_ws_config_key="us",
         include_wechat_clawbot=True, wechat_clawbot_config_key="us",
         wechat_clawbot_allowed_senders="fixture-sender",
@@ -146,7 +146,7 @@ def test_systemd_enable_suggestions_require_install_section(tmp_path: Path) -> N
         "options-monitor-tick-us.timer", "options-monitor-tick-hk.timer",
         "options-monitor-auto-close-us.timer", "options-monitor-auto-close-hk.timer",
         "options-monitor-projection-verify.timer", "options-monitor-runtime-status.timer",
-        "options-monitor-trade-intake-heartbeat.timer", "options-monitor-upgrade.timer",
+        "options-monitor-trade-intake-heartbeat.timer",
         "options-monitor-quality-refresh.timer", "options-monitor-quality-recheck.timer",
         "options-monitor-quality-day-end-us.timer", "options-monitor-quality-day-end-hk.timer",
         "options-monitor-trade-intake.service", "options-monitor-opend-lx.service",
@@ -174,7 +174,7 @@ def test_managed_systemd_names_cover_renderer_and_preserve_unknown_names(
     bundle = _render_bundle(
         repo, tmp_path / "runtime", accounts=["lx", "sy"], markets=["us", "hk"],
         config_paths={"us": config, "hk": config}, include_opend=True,
-        include_auto_upgrade=True, include_feishu_ws=True, include_wechat_clawbot=True,
+        include_feishu_ws=True, include_wechat_clawbot=True,
         feishu_ws_config_key="us", wechat_clawbot_config_key="us",
         wechat_clawbot_allowed_senders="fixture-sender",
         include_quality_monitoring=True,
@@ -286,7 +286,7 @@ def test_secure_bundle_strips_secret_env_from_all_services(tmp_path: Path, deliv
     env_file = tmp_path / "ordinary.env"
     bundle = _render_bundle(
         tmp_path, tmp_path / "runtime", accounts=["lx"], markets=["us", "hk"], env_file=env_file,
-        include_feishu_ws=True, feishu_ws_config_key="us", include_quality_monitoring=True, include_auto_upgrade=True,
+        include_feishu_ws=True, feishu_ws_config_key="us", include_quality_monitoring=True,
         include_secret_credentials=delivery is not None,
         secret_credential_delivery=delivery or "load-credential-encrypted", deploy_user="liuxie",
     )
@@ -705,28 +705,17 @@ def test_render_systemd_bundle_aligns_hk_tick_timer_to_calendar_boundaries(tmp_p
     assert "OnUnitActiveSec=10min" not in tick_timer
     assert "OnBootSec=2min" not in tick_timer
 
-def test_render_systemd_bundle_can_include_auto_upgrade_timer(tmp_path: Path) -> None:
+def test_render_systemd_bundle_never_renders_retired_auto_upgrade_timer(tmp_path: Path) -> None:
     repo = tmp_path / "current"
     runtime = tmp_path / "runtime"
     repo.mkdir()
 
     default_bundle = _render_bundle(repo, runtime, markets=["us"])
     default_files = {item["relative_path"]: item for item in default_bundle["files"]}
+    profile = json.loads(default_files["service.profile.json"]["content"])
     assert "systemd/options-monitor-upgrade.service" not in default_files
-
-    bundle = _render_bundle(repo, runtime, markets=["us"], include_auto_upgrade=True)
-
-    files = {item["relative_path"]: item for item in bundle["files"]}
-    service = files["systemd/options-monitor-upgrade.service"]["content"]
-    timer = files["systemd/options-monitor-upgrade.timer"]["content"]
-    profile = json.loads(files["service.profile.json"]["content"])
-
-    assert str(repo / "om") + " update apply" in service
-    assert "--repo-root " + str(repo) in service
-    assert "--auto --confirm --preserve-activation-state" in service
-    assert "OnCalendar=*-*-* 06:10:00 Asia/Shanghai" in timer
-    assert profile["auto_upgrade"]["enabled"] is True
-    assert profile["config_paths"]["us"] == str(runtime / "config.us.json")
+    assert "systemd/options-monitor-upgrade.timer" not in default_files
+    assert "auto_upgrade" not in profile
 
 def test_render_systemd_bundle_can_include_quality_monitoring(tmp_path: Path) -> None:
     repo = tmp_path / "current"
@@ -793,7 +782,13 @@ def test_render_systemd_bundle_records_yaml_authoring_source(tmp_path: Path) -> 
     config_yaml = runtime / "config.yaml"
     repo.mkdir()
 
-    bundle = _render_bundle(repo, runtime, markets=["us", "hk"], config_yaml=config_yaml, include_auto_upgrade=True)
+    bundle = _render_bundle(
+        repo,
+        runtime,
+        markets=["us", "hk"],
+        config_yaml=config_yaml,
+        config_paths={"us": runtime / "config.us.json", "hk": runtime / "config.hk.json"},
+    )
 
     files = {item["relative_path"]: item for item in bundle["files"]}
     profile = json.loads(files["service.profile.json"]["content"])
@@ -959,7 +954,7 @@ def test_service_drift_wechat_profile_uses_canonical_renderer(tmp_path, target, 
     }
 
 
-def test_render_systemd_auto_upgrade_preserves_symlink_repo_root(tmp_path: Path) -> None:
+def test_render_systemd_preserves_symlink_repo_root(tmp_path: Path) -> None:
     releases = tmp_path / "releases"
     release_dir = releases / "1.2.71"
     release_dir.mkdir(parents=True)
@@ -967,17 +962,19 @@ def test_render_systemd_auto_upgrade_preserves_symlink_repo_root(tmp_path: Path)
     current.symlink_to(release_dir, target_is_directory=True)
     runtime = tmp_path / "runtime"
 
-    bundle = _render_bundle(current, runtime, markets=["hk"], include_auto_upgrade=True)
+    bundle = _render_bundle(
+        current,
+        runtime,
+        markets=["hk"],
+        config_paths={"hk": runtime / "config.hk.json"},
+    )
 
     files = {item["relative_path"]: item for item in bundle["files"]}
-    upgrade = files["systemd/options-monitor-upgrade.service"]["content"]
     tick = files["systemd/options-monitor-tick-hk.service"]["content"]
     profile = json.loads(files["service.profile.json"]["content"])
 
-    assert "WorkingDirectory=" + str(current) in upgrade
-    assert str(current / "om") + " update apply" in upgrade
-    assert "--repo-root " + str(current) in upgrade
-    assert str(release_dir) not in upgrade
+    assert "WorkingDirectory=" + str(current) in tick
+    assert str(release_dir) not in tick
     assert "--config " + str(runtime / "config.hk.json") in tick
     assert profile["repo_root"] == str(current)
     assert profile["config_paths"]["hk"] == str(runtime / "config.hk.json")
@@ -1224,26 +1221,17 @@ def test_render_launchd_bundle_uses_launch_agents_and_logs(tmp_path: Path) -> No
         for item in profile["services"]
     )
 
-def test_render_launchd_bundle_can_include_auto_upgrade_timer(tmp_path: Path) -> None:
+def test_render_launchd_bundle_omits_retired_auto_upgrade_plist(tmp_path: Path) -> None:
     repo = tmp_path / "current"
     runtime = tmp_path / "runtime"
     repo.mkdir()
 
-    bundle = _render_bundle(repo, runtime, target="launchd", markets=["us"], include_auto_upgrade=True)
+    bundle = _render_bundle(repo, runtime, target="launchd", markets=["us"])
 
     files = {item["relative_path"]: item for item in bundle["files"]}
-    upgrade = files["launchd/com.options-monitor.upgrade.plist"]["content"]
     profile = json.loads(files["service.profile.json"]["content"])
-
-    assert "<string>com.options-monitor.upgrade</string>" in upgrade
-    assert "update" in upgrade
-    assert "apply" in upgrade
-    assert "--preserve-activation-state" in upgrade
-    assert "<key>Hour</key>" in upgrade
-    assert "<integer>6</integer>" in upgrade
-    assert "<key>Minute</key>" in upgrade
-    assert "<integer>10</integer>" in upgrade
-    assert profile["auto_upgrade"]["schedule_beijing"] == "06:10"
+    assert "launchd/com.options-monitor.upgrade.plist" not in files
+    assert "auto_upgrade" not in profile
 
 def test_upgrade_lock_removes_stale_pid_file(tmp_path: Path) -> None:
     from src.application.service_upgrade import _UpgradeLock
@@ -1759,7 +1747,7 @@ def test_service_cleanup_reports_delete_failure_and_only_actual_freed_bytes(monk
     assert old_failed.exists()
 
 def test_service_upgrade_restart_uses_sudo_prefix_from_deploy_profile(tmp_path: Path) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = _runtime_with_profile(tmp_path, {
         "service_provider": "systemd",
@@ -1777,7 +1765,9 @@ def test_service_upgrade_restart_uses_sudo_prefix_from_deploy_profile(tmp_path: 
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
+    restarted = _restart_services_from_loaded_profile(
+        profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=[]
+    )
 
     assert restarted == ["options-monitor-trade-intake.service", "options-monitor-feishu-ws.service"]
     assert calls == [
@@ -1786,7 +1776,7 @@ def test_service_upgrade_restart_uses_sudo_prefix_from_deploy_profile(tmp_path: 
     ]
 
 def test_service_upgrade_restart_includes_opend_when_profile_declares_it(tmp_path: Path) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = _runtime_with_profile(tmp_path, {
         "service_provider": "systemd",
@@ -1801,7 +1791,8 @@ def test_service_upgrade_restart_includes_opend_when_profile_declares_it(tmp_pat
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
+    profile = _load_service_profile(runtime)
+    restarted = _restart_services_from_loaded_profile(profile=profile, run_cmd=_run_cmd, operations=[])
 
     assert restarted == [
         "options-monitor-opend.service",
@@ -1813,7 +1804,7 @@ def test_service_upgrade_restart_includes_opend_when_profile_declares_it(tmp_pat
         ["systemctl", "restart", "options-monitor-trade-intake.service"],
         ["systemctl", "restart", "options-monitor-feishu-ws.service"],
     ]
-    assert _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[]) == restarted
+    assert _restart_services_from_loaded_profile(profile=profile, run_cmd=_run_cmd, operations=[]) == restarted
     assert calls[3:] == calls[:3]
 
 @pytest.mark.parametrize(
@@ -1839,7 +1830,7 @@ def test_service_upgrade_restart_resolves_sudo_from_profile(
     expected_command: list[str],
     expected_source: str,
 ) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     monkeypatch.setattr(os, "geteuid", lambda: 501, raising=False)
     runtime = _runtime_with_profile(tmp_path, {
@@ -1852,7 +1843,9 @@ def test_service_upgrade_restart_resolves_sudo_from_profile(
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=operations)
+    restarted = _restart_services_from_loaded_profile(
+        profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=operations
+    )
 
     assert restarted == ["options-monitor-trade-intake.service"]
     assert calls == [expected_command]
@@ -2262,7 +2255,7 @@ def test_service_upgrade_bot_smoke_timeout_keeps_structured_prepare_evidence(mon
     assert not Path(caught.value.runtime_prepare["shared_venv_path"]).exists()
 
 def test_service_upgrade_restart_denied_includes_remediation(tmp_path: Path) -> None:
-    from src.application.service_upgrade import ServiceRestartError, _restart_services_from_profile
+    from src.application.service_upgrade import ServiceRestartError, _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = _runtime_with_profile(tmp_path, {
         "service_provider": "systemd",
@@ -2279,7 +2272,9 @@ def test_service_upgrade_restart_denied_includes_remediation(tmp_path: Path) -> 
         return subprocess.CompletedProcess(command, 1, stdout="", stderr="Failed to restart: Access denied\n")
 
     with pytest.raises(ServiceRestartError) as _caught:
-        _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=operations)
+        _restart_services_from_loaded_profile(
+            profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=operations
+        )
     exc = _caught.value
     remediation = exc.remediation
 
@@ -2288,7 +2283,7 @@ def test_service_upgrade_restart_denied_includes_remediation(tmp_path: Path) -> 
     assert "liuxie ALL=(root) NOPASSWD: /bin/systemctl restart options-monitor-trade-intake.service" in remediation
 
 def test_service_upgrade_restart_uses_explicit_restart_services_from_profile(tmp_path: Path) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = _runtime_with_profile(tmp_path, {
         "service_provider": "systemd",
@@ -2310,7 +2305,9 @@ def test_service_upgrade_restart_uses_explicit_restart_services_from_profile(tmp
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
+    restarted = _restart_services_from_loaded_profile(
+        profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=[]
+    )
 
     assert restarted == [
         "options-monitor-trade-intake.service",
@@ -2324,7 +2321,7 @@ def test_service_upgrade_restart_uses_explicit_restart_services_from_profile(tmp
     ]
 
 def test_service_upgrade_restart_supports_restart_command_string(tmp_path: Path) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = _runtime_with_profile(tmp_path, {
         "service_provider": "systemd",
@@ -2337,13 +2334,15 @@ def test_service_upgrade_restart_supports_restart_command_string(tmp_path: Path)
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
+    restarted = _restart_services_from_loaded_profile(
+        profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=[]
+    )
 
     assert restarted == ["options-monitor-trade-intake.service"]
     assert calls == [["sudo", "-n", "systemctl", "restart", "options-monitor-trade-intake.service"]]
 
 def test_service_upgrade_restart_no_profile_is_noop(tmp_path: Path) -> None:
-    from src.application.service_upgrade import _restart_services_from_profile
+    from src.application.service_upgrade import _load_service_profile, _restart_services_from_loaded_profile
 
     runtime = tmp_path / "runtime"
     runtime.mkdir()
@@ -2351,7 +2350,9 @@ def test_service_upgrade_restart_no_profile_is_noop(tmp_path: Path) -> None:
 
     _run_cmd = _restart_command_recorder(calls)
 
-    restarted = _restart_services_from_profile(runtime_root=runtime, run_cmd=_run_cmd, operations=[])
+    restarted = _restart_services_from_loaded_profile(
+        profile=_load_service_profile(runtime), run_cmd=_run_cmd, operations=[]
+    )
 
     assert restarted == []
     assert calls == []
@@ -2391,7 +2392,14 @@ def test_upgrade_reconcile_delegates_to_the_new_release_cli(tmp_path: Path) -> N
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
             "tool_name": "service.drift",
             "ok": True,
-            "data": {"summary": {"status": "ok", "ok": True}, "written_units": ["options-monitor-tick-us.timer"]},
+            "data": {
+                "checked": True,
+                "supported": True,
+                "summary": {"status": "ok", "ok": True},
+                "written_units": ["options-monitor-tick-us.timer"],
+                "preserved_activation_units": [],
+                "preserved_activation_states": {},
+            },
         }), stderr="")
 
     reconcile = _reconcile_services_from_current_release(
@@ -2402,14 +2410,23 @@ def test_upgrade_reconcile_delegates_to_the_new_release_cli(tmp_path: Path) -> N
         run_cmd=_run_cmd,
     )
 
-    assert calls == [[
+    assert len(calls) == 1
+    assert calls[0][:11] == [
         str(target_dir / "om"), "service", "drift",
         "--repo-root", str(tmp_path / "current"),
         "--runtime-root", str(runtime),
         "--profile-path", str(runtime / "service.profile.json"),
         "--confirm", "--preserve-activation-state",
-    ]]
-    assert reconcile == {"summary": {"status": "ok", "ok": True}, "written_units": ["options-monitor-tick-us.timer"]}
+    ]
+    assert "--preserved-activation-file" in calls[0]
+    assert reconcile == {
+        "checked": True,
+        "supported": True,
+        "summary": {"status": "ok", "ok": True},
+        "written_units": ["options-monitor-tick-us.timer"],
+        "preserved_activation_units": [],
+        "preserved_activation_states": {},
+    }
 
 
 def test_upgrade_reconcile_keeps_ensure_active_without_preserving(tmp_path: Path) -> None:
@@ -2421,7 +2438,7 @@ def test_upgrade_reconcile_keeps_ensure_active_without_preserving(tmp_path: Path
         calls.append(list(command))
         return subprocess.CompletedProcess(command, 0, stdout=json.dumps({
             "tool_name": "service.drift", "ok": True,
-            "data": {"summary": {"status": "ok", "ok": True}},
+            "data": {"checked": True, "supported": True, "summary": {"status": "ok", "ok": True}},
         }), stderr="")
 
     _reconcile_services_from_current_release(
@@ -2622,7 +2639,6 @@ def test_managed_systemd_unit_roles_cover_rendered_units_and_fail_closed(tmp_pat
         markets=["us", "hk"],
         config_paths={"us": config, "hk": config},
         include_opend=True,
-        include_auto_upgrade=True,
         include_quality_monitoring=True,
         include_feishu_ws=True,
         feishu_ws_config_key="us",
@@ -2786,7 +2802,7 @@ def test_systemd_status_payload_rejects_active_service_with_failed_or_missing_re
         ("launchd", "com.options-monitor.upgrade"),
     ],
 )
-def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false(
+def test_render_service_bundle_from_profile_retires_legacy_auto_upgrade_without_resurrection(
     tmp_path: Path, target: str, upgrade_unit: str
 ) -> None:
     from src.application.service_deploy import render_service_bundle_from_profile
@@ -2801,7 +2817,6 @@ def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false
         target=target,
         accounts=["lx"],
         markets=["us"],
-        include_auto_upgrade=True,
     )
     profile = json.loads(
         next(
@@ -2810,10 +2825,10 @@ def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false
             if item["kind"] == "service_profile"
         )
     )
-    assert any(item["name"] == upgrade_unit for item in profile["services"])
+    # Simulate legacy profile carrying auto_upgrade intent and unit entries.
+    profile["auto_upgrade"] = {"enabled": True, "schedule_beijing": "06:10"}
+    profile["services"].append({"name": upgrade_unit})
 
-    # Explicit enabled=False must NOT be pulled back to True by stale services list.
-    profile["auto_upgrade"] = {"enabled": False}
     rebuilt = render_service_bundle_from_profile(
         profile,
         provider=target,
@@ -2831,7 +2846,7 @@ def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false
     assert all(item["name"] != upgrade_unit for item in rebuilt_profile["services"])
     assert all(upgrade_unit not in item["install_path"] for item in rebuilt["files"])
 
-    # Legacy profile with omitted auto_upgrade key keeps legacy inference from services.
+    # Even with auto_upgrade key omitted and only legacy unit in services, never resurrect it.
     legacy_profile = dict(profile)
     legacy_profile.pop("auto_upgrade", None)
     legacy_rebuilt = render_service_bundle_from_profile(
@@ -2847,5 +2862,5 @@ def test_render_service_bundle_from_profile_respects_explicit_auto_upgrade_false
             if item["kind"] == "service_profile"
         )
     )
-    assert legacy_rebuilt_profile["auto_upgrade"]["enabled"] is True
-    assert any(item["name"] == upgrade_unit for item in legacy_rebuilt_profile["services"])
+    assert "auto_upgrade" not in legacy_rebuilt_profile
+    assert all(item["name"] != upgrade_unit for item in legacy_rebuilt_profile["services"])

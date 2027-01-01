@@ -16,6 +16,7 @@ from src.application.config_yaml import (
 from src.application.config_yaml_init import _normalize_markets, init_yaml_config
 from src.application.config_yaml_symbols import set_yaml_symbol_config
 from src.application.config_yaml_holdings import set_yaml_holdings_inclusion
+from src.application.file_locks import detect_legacy_upgrade_lock_holder
 from src.application.runtime_config_readiness import require_runtime_config_readiness
 from src.interfaces.cli.cli_runtime import (
     ensure_write_contract_fields,
@@ -113,6 +114,30 @@ def _validate_runtime_config(
         "freshness": readiness.get("freshness"),
         "readiness": readiness,
     }
+
+
+def _guard_legacy_upgrade_controller_staging(output_path: str | Path | None) -> None:
+    """Refuse pre-switch staging invoked by an older controller holding upgrade.lock.guard without Plan B token."""
+    if not output_path:
+        return
+    try:
+        resolved = Path(output_path).expanduser().resolve()
+    except OSError:
+        return
+    for parent in resolved.parents:
+        if parent.name == "upgrade_staging":
+            runtime_root = parent.parent
+            if detect_legacy_upgrade_lock_holder(runtime_root):
+                raise AgentToolError(
+                    code="RESOURCE_BUSY",
+                    message=(
+                        "cross_boundary_upgrade_controller_required: older OM controller holds "
+                        "upgrade.lock.guard without Plan B transition lock token; re-run using the "
+                        "target release's ./om update apply --confirm or scripts/om_root_upgrade.py"
+                    ),
+                    details={"runtime_root": str(runtime_root), "output_path": str(resolved)},
+                )
+            return
 
 
 def handle_config_command(
@@ -247,6 +272,7 @@ def handle_config_command(
 
     if args.config_command == "build":
         _normalize_config_source(args, allowed=("yaml",))
+        _guard_legacy_upgrade_controller_staging(getattr(args, "output", None))
         effective_root = getattr(args, "runtime_root", None) or explicit_runtime_root()
         build_kwargs: dict[str, Any] = {
             "repo_root": repo_base_fn(),
@@ -275,6 +301,7 @@ def handle_config_command(
         return result
 
     if args.config_command == "build-bot":
+        _guard_legacy_upgrade_controller_staging(getattr(args, "output", None))
         effective_root = getattr(args, "runtime_root", None) or explicit_runtime_root()
         bot_kwargs: dict[str, Any] = {
             "repo_root": repo_base_fn(),

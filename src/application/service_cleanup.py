@@ -15,8 +15,179 @@ from pathlib import Path
 from typing import Any, Callable
 
 from src.application.agent_tool_contracts import AgentToolError
-from src.application.file_locks import single_instance_lock
+from src.application.file_locks import register_held_transition_guard, single_instance_lock
 from src.application.version_check import compare_versions
+
+_RESOLVED_MANIFEST_STATES = frozenset({"prepared", "completed", "restored"})
+
+
+def _is_settled_legacy_v46127_committed_manifest(
+    *,
+    manifest_path: Path,
+    raw: dict[str, Any],
+    active_release_dir: Path | None,
+    upgrade_status: dict[str, Any] | None,
+) -> bool:
+    """Distinguish authentic pre-Plan-B settled 'committed' manifests from interrupted transitions.
+
+    Pre-Plan-B releases (including v4.6.127) wrote:
+      {"schema_version": 1, "state": "committed", "artifacts": [...], "committed": [...]}
+    without 'operation', 'previous_version', or 'target_version'.
+    Only treat such a manifest as settled when:
+      1. committed has no duplicate live_paths and covers artifacts 1:1 (if artifacts is present),
+      2. every committed live_path exists on disk, and
+      3. staging dir "<from>-to-<to>" target <to> is corroborated by active_release_dir
+         (or by a confirmed successful upgraded status targeting <to> when active_release_dir is absent).
+         Never accept A->A already_current or <from>-only matches as corroboration.
+    """
+    if str(raw.get("state") or "").strip().lower() != "committed":
+        return False
+    if any(key in raw for key in ("operation", "previous_version", "target_version")):
+        return False
+    committed = raw.get("committed")
+    if not isinstance(committed, list) or not committed:
+        return False
+    committed_paths: list[Path] = []
+    for item in committed:
+        if not isinstance(item, dict):
+            return False
+        live_raw = str(item.get("live_path") or "").strip()
+        if not live_raw:
+            return False
+        live_path = Path(live_raw).expanduser()
+        if live_path.is_symlink() or not live_path.is_file():
+            return False
+        try:
+            committed_paths.append(live_path.resolve())
+        except OSError:
+            return False
+    # Reject duplicate entries (e.g. [us, us] masking missing hk).
+    if len(committed_paths) != len(set(committed_paths)):
+        return False
+    # R1-02: Real v4.6.127 manifests always write "artifacts"; missing/empty/non-list MUST fail closed.
+    artifacts = raw.get("artifacts")
+    if not isinstance(artifacts, list) or not artifacts:
+        return False
+    artifact_paths: list[Path] = []
+    for item in artifacts:
+        if not isinstance(item, dict):
+            return False
+        art_raw = str(item.get("live_path") or "").strip()
+        if not art_raw:
+            return False
+        try:
+            artifact_paths.append(Path(art_raw).expanduser().resolve())
+        except OSError:
+            return False
+    if len(artifact_paths) != len(set(artifact_paths)):
+        return False
+    if set(committed_paths) != set(artifact_paths):
+        return False
+    # Corroborate strictly against the staging dir target "<to>" (never "<from>" or A->A).
+    stage_name = manifest_path.parent.name
+    if "-to-" not in stage_name:
+        return False
+    from_ver, to_ver = stage_name.split("-to-", 1)
+    if not from_ver or not to_ver or from_ver == to_ver:
+        return False
+    if isinstance(upgrade_status, dict):
+        st = str(upgrade_status.get("status") or "").strip()
+        if st in {"runtime_preparing", "runtime_prepared", "switching", "committing", "committed_pending_verify"}:
+            return False
+    if active_release_dir is not None:
+        try:
+            resolved_active = active_release_dir.resolve()
+            active_name = resolved_active.name
+        except OSError:
+            resolved_active = active_release_dir
+            active_name = active_release_dir.name
+        if active_name != to_ver:
+            return False
+        version_file = resolved_active / "VERSION"
+        if version_file.is_file():
+            try:
+                active_ver = version_file.read_text(encoding="utf-8").strip().lstrip("v")
+            except OSError:
+                return False
+            if active_ver != to_ver.lstrip("v"):
+                return False
+        return True
+    if isinstance(upgrade_status, dict):
+        st = str(upgrade_status.get("status") or "").strip()
+        if (
+            st == "upgraded"
+            and upgrade_status.get("ok") is True
+            and upgrade_status.get("confirmed") is not False
+            and upgrade_status.get("changed") is not False
+            and upgrade_status.get("symlink_switched") is not False
+        ):
+            rec_target = str(upgrade_status.get("target_version") or "").strip().lstrip("v")
+            rec_prev = str(upgrade_status.get("current_version") or "").strip().lstrip("v")
+            if rec_target == to_ver.lstrip("v") and rec_prev != rec_target:
+                return True
+    return False
+
+
+def find_pending_upgrade_manifests(
+    runtime_root: Path,
+    *,
+    active_release_dir: Path | None = None,
+    upgrade_status: dict[str, Any] | None = None,
+) -> list[dict[str, Any]]:
+    """Return any unresolved or unreadable upgrade transition manifests under runtime_root/upgrade_staging."""
+    staging_parent = runtime_root / "upgrade_staging"
+    if not staging_parent.is_dir():
+        return []
+    pending: list[dict[str, Any]] = []
+    for manifest_path in sorted(staging_parent.glob("*/manifest.json")):
+        try:
+            raw = json.loads(manifest_path.read_text(encoding="utf-8"))
+        except Exception as exc:
+            pending.append(
+                {
+                    "manifest_path": str(manifest_path),
+                    "staging_root": str(manifest_path.parent),
+                    "state": "corrupt",
+                    "error": f"{type(exc).__name__}: {exc}",
+                }
+            )
+            continue
+        if not isinstance(raw, dict):
+            pending.append(
+                {
+                    "manifest_path": str(manifest_path),
+                    "staging_root": str(manifest_path.parent),
+                    "state": "corrupt",
+                    "error": "manifest payload must be a JSON object",
+                }
+            )
+            continue
+        state = str(raw.get("state") or "").strip().lower()
+        if state in _RESOLVED_MANIFEST_STATES:
+            continue
+        if _is_settled_legacy_v46127_committed_manifest(
+            manifest_path=manifest_path,
+            raw=raw,
+            active_release_dir=active_release_dir,
+            upgrade_status=upgrade_status,
+        ):
+            continue
+        pending.append(
+            {
+                "manifest_path": str(manifest_path),
+                "staging_root": str(manifest_path.parent),
+                "state": state or "unknown",
+                "operation": raw.get("operation"),
+                "previous_version": raw.get("previous_version"),
+                "target_version": raw.get("target_version"),
+                "previous_dir": raw.get("previous_dir"),
+                "target_dir": raw.get("target_dir"),
+                "committed_count": len(raw.get("committed") or []) if isinstance(raw.get("committed"), list) else 0,
+                "restore_errors": list(raw.get("restore_errors") or []) if isinstance(raw.get("restore_errors"), list) else [],
+                "payload": raw,
+            }
+        )
+    return pending
 
 _KNOWN_LEGACY_PLUGIN_IDS = frozenset(
     {
@@ -811,10 +982,13 @@ def service_cleanup(
     runtime = Path(runtime_root).expanduser().resolve() if runtime_root else Path("/var/lib/options-monitor")
     with ExitStack() as guard:
         try:
+            guard_path = runtime / "locks/upgrade.lock.guard"
             guard.enter_context(single_instance_lock(
-                runtime / "locks/upgrade.lock.guard",
+                guard_path,
                 busy_message="service cleanup requires the upgrade/rollback transition guard",
             ))
+            if guard_path.is_file():
+                guard.enter_context(register_held_transition_guard(guard_path, runtime_root=runtime))
         except (AgentToolError, OSError) as exc:
             if isinstance(exc, AgentToolError) and exc.code != "RESOURCE_BUSY":
                 raise
@@ -878,6 +1052,37 @@ def _service_cleanup_under_transition_lock(
             "reason": "repo_root must be the current symlink path so the active release can be protected",
             "changed": False,
         }
+
+    if runtime is not None:
+        status_payload: dict[str, Any] | None = None
+        status_file = runtime / "upgrade_status.json"
+        if status_file.is_file():
+            try:
+                loaded_status = json.loads(status_file.read_text(encoding="utf-8"))
+                if isinstance(loaded_status, dict):
+                    status_payload = loaded_status
+            except Exception:
+                status_payload = None
+        pending_entries = find_pending_upgrade_manifests(
+            runtime,
+            active_release_dir=repo_link.resolve(),
+            upgrade_status=status_payload,
+        )
+        if pending_entries:
+            pending_manifests = [
+                f"{item['manifest_path']} ({item.get('state') or 'unknown'})"
+                for item in pending_entries
+            ]
+            return {
+                **base,
+                "ok": False,
+                "status": "pending_upgrade_recovery_required",
+                "reason": "refusing cleanup while an unresolved upgrade manifest exists: " + "; ".join(pending_manifests),
+                "pending_manifests": pending_manifests,
+                "changed": False,
+                "deleted_paths": [],
+                "operations": [],
+            }
 
     active_release = repo_link.resolve()
     releases_list = _release_dirs(releases)

@@ -2166,7 +2166,7 @@ def test_inbound_upgrade_preview_and_confirm(monkeypatch: pytest.MonkeyPatch, tm
     assert "当前版本：1.2.111" in str(replies[-1]["text"])
     assert replies[-1]["uuid"] == f"{operation_id}:upgrade-final"
     assert calls[-1]["confirm"] is True
-    assert calls[-1]["auto"] is True
+    assert "auto" not in calls[-1]
     assert calls[-1]["preserve_activation_state"] is False
     assert calls[-1]["target_version"] == "1.2.111"
     assert str(calls[-1]["runtime_root"]) == str(tmp_path / "runtime")

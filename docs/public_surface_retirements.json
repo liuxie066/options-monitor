@@ -2530,6 +2530,11 @@
       "module": "src/application/plugin_runtime.py",
       "name": "source_plugin_store",
       "reason": "Retired external .om-source-plugins store path helper from v3 runtime after consolidating all seven official capabilities into OM core built-ins."
+    },
+    {
+      "module": "src/application/service_drift.py",
+      "name": "set_service_auto_upgrade",
+      "reason": "Retired scheduled OM auto-upgrade (options-monitor-upgrade.timer/.service, service auto-upgrade CLI, and profile auto_upgrade field) under Plan B explicit controlled upgrades; residual legacy upgrade units are retired once by service drift / update apply."
     }
   ]
 }

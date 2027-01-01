@@ -846,7 +846,6 @@ def _upgrade_defaults(arguments: dict[str, Any]) -> dict[str, Any]:
         "cache_root": _optional_path(arguments.get("cache_root")),
         "target_version": _optional_text(arguments.get("target_version")),
         "remote_name": str(arguments.get("remote_name") or "origin"),
-        "auto": True,
         "allow_major": bool(arguments.get("allow_major", False)),
         "restart_services": not bool(arguments.get("no_restart_services", False)),
         "preserve_activation_state": bool(
@@ -906,7 +905,6 @@ def _preview_upgrade(args: dict[str, Any]) -> dict[str, Any]:
         "current_version": current or None,
         "target_version": target or None,
         "release_tag": f"v{target}" if target else None,
-        "auto": True,
         "confirmed": False,
         "allow_major": bool(args.get("allow_major", False)),
         "activation_policy": (

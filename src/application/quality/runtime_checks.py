@@ -7,7 +7,7 @@ from domain.domain.incidents import sanitize_unit_name
 from src.application.quality.intake_checks import trade_intake_runtime_evidence_available
 from src.application.quality.model import check_result, evidence_ref
 from src.application.payload_helpers import parse_utc as _parse_utc
-from src.application.service_deploy import managed_systemd_unit_role
+from src.application.service_deploy import RETIRED_AUTO_UPGRADE_UNITS, managed_systemd_unit_role
 from src.application.trades.listener_status import (
     NONWORKING_LISTENER_STATUSES, attribution_observation_health, DEFAULT_LISTENER_HEARTBEAT_SECONDS,
 )
@@ -28,19 +28,37 @@ def build_runtime_checks(
     checks: list[dict[str, Any]] = []
     service_rows: list[tuple[dict[str, Any], str]] = []
     timer_rows: list[dict[str, Any]] = []
+    paused_units: set[str] = set()
+    missing_expected_timers: set[str] = set()
+    retired_intent_timers: set[str] = set()
     manual_review = False
     for item in runtime_statuses:
         profile = item.get("service_profile") if isinstance(item.get("service_profile"), dict) else {}
         provider = str(profile.get("provider") or profile.get("service_provider") or "").strip().lower()
         manual_review = manual_review or bool(profile.get("manual_review_required"))
+        raw_paused = profile.get("paused_units")
+        if isinstance(raw_paused, list):
+            paused_units.update(str(unit).strip() for unit in raw_paused if str(unit or "").strip())
+        if profile.get("has_retired_auto_upgrade") is True or isinstance(profile.get("auto_upgrade"), dict):
+            retired_intent_timers.add("options-monitor-upgrade.timer")
+        profile_timer_names: set[str] = set()
         for row in profile.get("services") or []:
             if not isinstance(row, dict):
                 continue
             name = str(row.get("name") or "").strip()
             if name.endswith(".timer"):
                 timer_rows.append(row)
+                profile_timer_names.add(name)
             else:
                 service_rows.append((row, provider))
+        if provider == "systemd" and isinstance(profile.get("markets"), list):
+            markets = [str(m).strip().lower() for m in profile["markets"] if str(m).strip().lower() in {"us", "hk"}]
+            if markets:
+                expected_timers = {"options-monitor-projection-verify.timer"}
+                for m in markets:
+                    expected_timers.add(f"options-monitor-tick-{m}.timer")
+                    expected_timers.add(f"options-monitor-auto-close-{m}.timer")
+                missing_expected_timers.update(expected_timers - profile_timer_names)
 
     inactive_oneshot_rows = [
         row
@@ -242,33 +260,134 @@ def build_runtime_checks(
             )
         )
 
-    timer_statuses = {str(item.get("status") or "").strip().lower() for item in timer_rows}
-    inactive_timers = sorted(
-        {
-            safe_name
-            for item in timer_rows
-            if str(item.get("status") or "").strip().lower() == "warn"
-            for safe_name in (sanitize_unit_name(item.get("name")),)
-            if safe_name is not None
-        }
-    )
-    if timer_rows and timer_statuses == {"ok"}:
+    timer_statuses: set[str] = set()
+    failed_timers: set[str] = set()
+    inactive_timers: set[str] = set()
+    intent_conflict_timers: set[str] = set(retired_intent_timers) | set(missing_expected_timers)
+    transient_timers: set[str] = set()
+    paused_timers: set[str] = set()
+    unobserved_timers: set[str] = set()
+    has_failed_timer = False
+    has_inactive_timer = False
+    has_intent_conflict = bool(intent_conflict_timers)
+    has_transient_timer = False
+    has_paused_timer = False
+    has_unobserved_timer = False
+    for item in timer_rows:
+        raw_name = str(item.get("name") or "").strip()
+        safe_name = sanitize_unit_name(raw_name)
+        raw_status = str(item.get("status") or "").strip().lower()
+        timer_state = str(item.get("timer_state") or "").strip().lower()
+        active_state = str(item.get("active_state") or item.get("stdout") or "").strip().lower()
+        unit_file_state = str(item.get("unit_file_state") or "").strip().lower()
+        disabled_file = unit_file_state in {"disabled", "masked", "masked-runtime"}
+        if raw_status:
+            timer_statuses.add(raw_status)
+        if raw_name in RETIRED_AUTO_UPGRADE_UNITS:
+            has_intent_conflict = True
+            if safe_name is not None:
+                intent_conflict_timers.add(safe_name)
+            continue
+        if timer_state == "failed" or active_state == "failed":
+            has_failed_timer = True
+            if safe_name is not None:
+                failed_timers.add(safe_name)
+        elif raw_name in paused_units and (
+            timer_state == "active"
+            or active_state in {"active", "activating", "reloading", "refreshing"}
+            or unit_file_state in {"enabled", "enabled-runtime"}
+            or raw_status == "ok"
+        ):
+            # Explicitly paused timer is still enabled or running -> intent conflict.
+            has_intent_conflict = True
+            if safe_name is not None:
+                intent_conflict_timers.add(safe_name)
+        elif timer_state == "intent_conflict" or (
+            disabled_file and active_state in {"active", "activating", "reloading", "refreshing"}
+        ):
+            has_intent_conflict = True
+            if safe_name is not None:
+                intent_conflict_timers.add(safe_name)
+        elif (
+            timer_state == "unobserved"
+            or raw_status == "unknown"
+            or active_state == "unknown"
+            or unit_file_state == "unknown"
+            or (("active_state" in item or "timer_state" in item) and not unit_file_state)
+        ):
+            has_unobserved_timer = True
+            if safe_name is not None:
+                unobserved_timers.add(safe_name)
+        elif timer_state == "transient" or raw_status == "transient" or (
+            active_state in {"activating", "reloading", "refreshing", "deactivating"} and not disabled_file
+        ):
+            has_transient_timer = True
+            if safe_name is not None:
+                transient_timers.add(safe_name)
+        elif timer_state == "inactive" or active_state == "inactive" or raw_status == "warn":
+            if raw_name in paused_units and disabled_file and active_state == "inactive":
+                has_paused_timer = True
+                if safe_name is not None:
+                    paused_timers.add(safe_name)
+            else:
+                has_inactive_timer = True
+                if safe_name is not None:
+                    inactive_timers.add(safe_name)
+        elif timer_state == "active" or raw_status == "ok":
+            pass
+        else:
+            has_unobserved_timer = True
+            if safe_name is not None:
+                unobserved_timers.add(safe_name)
+
+    sorted_failed = sorted(failed_timers)
+    sorted_inactive = sorted(inactive_timers)
+    sorted_intent_conflict = sorted(intent_conflict_timers)
+    sorted_missing_expected = sorted(missing_expected_timers)
+    sorted_transient = sorted(transient_timers)
+    sorted_paused = sorted(paused_timers)
+    sorted_unobserved = sorted(unobserved_timers)
+    if has_failed_timer:
         timer_status, timer_reason, timer_message = (
-            "pass",
-            "TIMERS_ACTIVE",
-            "Configured OM timers are active.",
+            "fail",
+            "TIMER_FAILED",
+            "At least one configured OM timer has failed.",
         )
-    elif timer_rows and "warn" in timer_statuses:
+    elif has_inactive_timer:
         timer_status, timer_reason, timer_message = (
             "fail",
             "TIMER_INACTIVE",
-            "At least one configured OM timer is inactive or failed.",
+            "At least one configured OM timer is inactive.",
         )
-    else:
+    elif has_intent_conflict:
+        timer_status, timer_reason, timer_message = (
+            "warn",
+            "TIMER_INTENT_CONFLICT",
+            "Configured timer intent conflicts with observed unit or profile state.",
+        )
+    elif has_unobserved_timer or not timer_rows:
         timer_status, timer_reason, timer_message = (
             "unknown",
             "TIMER_STATUS_UNAVAILABLE",
             "Host timer activity cannot be proven from checked service evidence.",
+        )
+    elif has_transient_timer:
+        timer_status, timer_reason, timer_message = (
+            "warn",
+            "TIMER_TRANSITIONING",
+            "At least one configured OM timer is in a transient state.",
+        )
+    elif has_paused_timer:
+        timer_status, timer_reason, timer_message = (
+            "warn",
+            "TIMER_PAUSED",
+            "At least one configured OM timer is explicitly paused.",
+        )
+    else:
+        timer_status, timer_reason, timer_message = (
+            "pass",
+            "TIMERS_ACTIVE",
+            "Configured OM timers are active.",
         )
     checks.append(
         check_result(
@@ -281,7 +400,13 @@ def build_runtime_checks(
             observed={
                 "timer_count": len(timer_rows),
                 "statuses": sorted(timer_statuses),
-                **({"inactive_timers": inactive_timers} if inactive_timers else {}),
+                **({"failed_timers": sorted_failed} if sorted_failed else {}),
+                **({"inactive_timers": sorted_inactive} if sorted_inactive else {}),
+                **({"intent_conflict_timers": sorted_intent_conflict} if sorted_intent_conflict else {}),
+                **({"missing_expected_timers": sorted_missing_expected} if sorted_missing_expected else {}),
+                **({"transient_timers": sorted_transient} if sorted_transient else {}),
+                **({"paused_timers": sorted_paused} if sorted_paused else {}),
+                **({"unobserved_timers": sorted_unobserved} if sorted_unobserved else {}),
             },
             expected={"statuses": ["ok"]},
             evidence_refs=[],

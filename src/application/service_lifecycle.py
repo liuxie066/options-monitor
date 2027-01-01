@@ -19,12 +19,14 @@ import stat
 import subprocess
 import tempfile
 import time
+from contextlib import ExitStack
 from pathlib import Path
 from typing import Any, Callable
 
 from src.application.agent_tool_contracts import AgentToolError, build_error_payload
 from src.application.config_primitives import configured_markets
 from src.application.config_yaml import load_yaml_config_file, resolve_yaml_bot_config
+from src.application.file_locks import service_transition_lock
 from src.application.runtime_config_freshness import check_runtime_config_freshness, check_runtime_config_identity
 from src.application.secret_store import credential_spec
 from src.application.service_deploy import (
@@ -537,6 +539,7 @@ def _resolve_service_lifecycle_bundle(
             include_wechat_clawbot=include_wechat_clawbot, wechat_clawbot_config_key=channel_market,
             include_secret_credentials=provider == "systemd", feature_aware_credentials=True,
             secret_credential_store_root=credential_store_root,
+            paused_units=(existing or {}).get("paused_units"),
         )
         profile = json.loads(next(item["content"] for item in bundle["files"] if item["kind"] == "service_profile"))
         if existing and {item["name"] for item in existing.get("services", [])} - {item["name"] for item in profile["services"]}:
@@ -1051,63 +1054,74 @@ def service_lifecycle(
         _error("SERVICE_CREDENTIALS_MISSING", "provision required encrypted credentials before starting services", logical_names=missing, inaccessible=inaccessible)
     if provider == "systemd" and effective_uid != 0 and unit_root is None:
         _error("SERVICE_PERMISSION_REQUIRED", "system services require a separately authorized privileged invocation; preserve runtime and deploy-user arguments", scope=scope)
-    # Unit names are shared by every runtime of this deployment identity.
-    # Serialize on the actual manager directory, then recheck the preview's
-    # input/definition facts before any instance can claim those names.
+    # Serialize against upgrade/rollback/drift transitions FIRST (consistent lock order),
+    # then serialize on the actual manager directory before rechecking preview facts.
     unit_gid = 0 if expected_unit_uid == 0 else user.pw_gid
     _mkdir(root, uid=expected_unit_uid, gid=unit_gid, mode=0o755 if provider == "systemd" else 0o700)
-    lock_path = root / f".options-monitor-{provider}-lifecycle.lock"
-    _no_links(lock_path)
-    try:
-        descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    except PermissionError as exc:
-        _permission_error(lock_path, exc)
-    try:
-        lock_stat = os.fstat(descriptor)
-        if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != expected_unit_uid or lock_stat.st_mode & 0o022:
-            _error("SERVICE_IDENTITY_MISMATCH", "service operation lock must be controlled by its deployment owner", path=str(lock_path))
+    with ExitStack() as transition_guard:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            _error("SERVICE_BUSY", "another service operation is using this manager directory", unit_root=str(root))
-        for fact in inputs + [item["before"] for item in files]:
-            if _file_fact(Path(fact["path"])) != fact:
-                _error("STALE_PREVIEW", "service inputs changed while awaiting the operation lock")
-        locked_states = {unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid,
-                                             content=unit["content"], run_cmd=run_cmd) for unit in units}
-        if {name: {key: row[key] for key in state_fields} for name, row in locked_states.items()} != state_facts:
-            _error("STALE_PREVIEW", "service manager state changed while awaiting the operation lock")
-        if action == "install":
-            _apply_service_install(
-                out,
-                changed_files=changed_files,
-                units=units,
-                ctx=ctx,
-                unit_root=unit_root,
-                run_cmd=run_cmd,
-                cancelled=cancelled,
+            transition_guard.enter_context(
+                service_transition_lock(
+                    runtime,
+                    busy_message="another OM upgrade or service transition is running",
+                )
             )
-        else:
-            _apply_service_activation(
-                action,
-                out,
-                commands=commands,
-                units=units,
-                ctx=ctx,
-                run_cmd=run_cmd,
-                cancelled=cancelled,
-            )
-    except (OSError, KeyboardInterrupt, AgentToolError) as exc:
-        if isinstance(exc, AgentToolError) and not out["operations"]:
+        except AgentToolError as exc:
+            if exc.code == "RESOURCE_BUSY":
+                _error("SERVICE_BUSY", str(exc), runtime_root=str(runtime))
             raise
-        interrupted = isinstance(exc, KeyboardInterrupt)
-        error = exc if isinstance(exc, AgentToolError) else AgentToolError(
-            code="SERVICE_OPERATION_CANCELLED" if interrupted else "SERVICE_OPERATION_FAILED",
-            message=(str(exc) or "Service operation cancelled.") if interrupted else (str(exc) or type(exc).__name__),
-        )
-        out.update(ok=False, status="cancelled" if interrupted else "failed", error=build_error_payload(error))
-    finally:
-        os.close(descriptor)
+        lock_path = root / f".options-monitor-{provider}-lifecycle.lock"
+        _no_links(lock_path)
+        try:
+            descriptor = os.open(lock_path, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        except PermissionError as exc:
+            _permission_error(lock_path, exc)
+        try:
+            lock_stat = os.fstat(descriptor)
+            if not stat.S_ISREG(lock_stat.st_mode) or lock_stat.st_uid != expected_unit_uid or lock_stat.st_mode & 0o022:
+                _error("SERVICE_IDENTITY_MISMATCH", "service operation lock must be controlled by its deployment owner", path=str(lock_path))
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _error("SERVICE_BUSY", "another service operation is using this manager directory", unit_root=str(root))
+            for fact in inputs + [item["before"] for item in files]:
+                if _file_fact(Path(fact["path"])) != fact:
+                    _error("STALE_PREVIEW", "service inputs changed while awaiting the operation lock")
+            locked_states = {unit["name"]: _query(unit["name"], target=provider, uid=user.pw_uid,
+                                                 content=unit["content"], run_cmd=run_cmd) for unit in units}
+            if {name: {key: row[key] for key in state_fields} for name, row in locked_states.items()} != state_facts:
+                _error("STALE_PREVIEW", "service manager state changed while awaiting the operation lock")
+            if action == "install":
+                _apply_service_install(
+                    out,
+                    changed_files=changed_files,
+                    units=units,
+                    ctx=ctx,
+                    unit_root=unit_root,
+                    run_cmd=run_cmd,
+                    cancelled=cancelled,
+                )
+            else:
+                _apply_service_activation(
+                    action,
+                    out,
+                    commands=commands,
+                    units=units,
+                    ctx=ctx,
+                    run_cmd=run_cmd,
+                    cancelled=cancelled,
+                )
+        except (OSError, KeyboardInterrupt, AgentToolError) as exc:
+            if isinstance(exc, AgentToolError) and not out["operations"]:
+                raise
+            interrupted = isinstance(exc, KeyboardInterrupt)
+            error = exc if isinstance(exc, AgentToolError) else AgentToolError(
+                code="SERVICE_OPERATION_CANCELLED" if interrupted else "SERVICE_OPERATION_FAILED",
+                message=(str(exc) or "Service operation cancelled.") if interrupted else (str(exc) or type(exc).__name__),
+            )
+            out.update(ok=False, status="cancelled" if interrupted else "failed", error=build_error_payload(error))
+        finally:
+            os.close(descriptor)
     return attach_write_contract(out, dry_run=False, write_applied=out["changed"], rollback_hint="Use the reported backups only after a fresh preview; re-read service state before retrying.")
 
 
@@ -1116,6 +1130,15 @@ def launchd_upgrade_state(
     run_cmd: Callable[..., Any],
 ) -> dict[str, Any]:
     """Read the existing instance before a release switch or launchd reload."""
+    from src.application.file_locks import detect_legacy_upgrade_lock_holder
+
+    if detect_legacy_upgrade_lock_holder(runtime_root):
+        _error(
+            "RESOURCE_BUSY",
+            "cross_boundary_upgrade_controller_required: older OM controller holds upgrade.lock.guard "
+            "without Plan B transition lock token; aborting before symlink switch",
+            runtime_root=str(runtime_root),
+        )
     persisted = load_service_profile(runtime_root / "service.profile.json") or {}
     if has_group_query_deployment(profile) or has_group_query_deployment(persisted):
         _error("SERVICE_REMOVAL_REQUIRES_REVIEW", GROUP_QUERY_REVIEW)
@@ -1140,7 +1163,23 @@ def launchd_upgrade_state(
     old_names.update(str(item.get("name") if isinstance(item, dict) else item) for item in persisted.get("services", []))
     # Inspect retired definitions too: they must not leave workers from the old release.
     retired = []
-    for name in sorted(old_names - desired_names):
+    retired_names = set(old_names - desired_names)
+    legacy_upgrade_label = "com.options-monitor.upgrade"
+    legacy_upgrade_path = root / f"{legacy_upgrade_label}.plist"
+    if legacy_upgrade_label not in desired_names and legacy_upgrade_label not in retired_names:
+        # Always detect & retire legacy com.options-monitor.upgrade owned by this instance even if
+        # profile was already stripped prior to launchd reconciliation.
+        if legacy_upgrade_path.exists() or legacy_upgrade_path.is_symlink():
+            legacy_fact = _file_fact(legacy_upgrade_path)
+            if legacy_fact["exists"]:
+                try:
+                    legacy_content = legacy_upgrade_path.read_text()
+                    _unit_scope(legacy_upgrade_path, legacy_content, target="launchd", runtime=runtime, repo=repo)
+                except AgentToolError:
+                    pass
+                else:
+                    retired_names.add(legacy_upgrade_label)
+    for name in sorted(retired_names):
         if not _LAUNCH_LABEL.fullmatch(name):
             _error("SERVICE_PATH_UNSAFE", "invalid recorded launchd label", name=name)
         path = root / (name + ".plist")
@@ -1170,12 +1209,8 @@ def launchd_upgrade_state(
                     or row.get("program") != old["ProgramArguments"][0]):
                 _error("SERVICE_INSTANCE_CONFLICT", "loaded launchd job does not match this instance", service=unit["name"])
         if unit["name"] == "com.options-monitor.upgrade" and row["state"] == "running":
-            # The transient controller must survive its own upgrade and compensation.
-            if (unit["name"] not in desired_names
-                    or installed.read_bytes() != unit["content"].encode()
-                    or old["ProgramArguments"][0] != str(repo / "om")):
-                _error("SERVICE_UPGRADE_BUSY", "running launchd upgrade controller requires an unchanged definition and stable repo_root/om entry; retry while the job is idle")
-            retained.add(unit["name"])
+            # Retired scheduled auto-upgrade job is still mid-run; wait until idle before retiring.
+            _error("SERVICE_UPGRADE_BUSY", "retired launchd auto-upgrade job is still running; retry while the job is idle")
         states[unit["name"]] = row
     return {"user": user, "root": root, "files": files, "units": desired,
             "retired": retired, "states": states, "bundle": bundle, "retained": retained}
@@ -1195,84 +1230,98 @@ def reconcile_launchd_services(
     if not confirm:
         return out
     desired_states = preserved_activation_states or states
-    _mkdir(root, uid=user.pw_uid, gid=user.pw_gid)
-    lock = root / ".options-monitor-launchd-lifecycle.lock"
-    _no_links(lock)
-    descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
-    try:
-        info = os.fstat(descriptor)
-        if not stat.S_ISREG(info.st_mode) or info.st_uid != user.pw_uid or info.st_mode & 0o022:
-            _error("SERVICE_IDENTITY_MISMATCH", "unsafe lifecycle lock")
+    with ExitStack() as transition_guard:
         try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            _error("SERVICE_BUSY", "another operation owns the launchd lifecycle lock")
-        for item in files:
-            if _file_fact(Path(item["path"])) != item["before"]:
-                _error("STALE_PREVIEW", "launchd definitions changed before reconciliation")
-        for unit in context["units"] + context["retired"]:
-            name = unit["name"]
-            row = _query(name, target="launchd", uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd, include_program=True)
-            if row != states[name]:
-                _error("STALE_PREVIEW", "launchd state changed before reconciliation", service=name)
-        def command(parts: list[str]) -> None:
-            result = _run(["launchctl", *parts], run_cmd, mutation=True)
-            out["operations"].append(result)
-            out["changed"] = True
-            if not result["ok"]:
-                _error("SERVICE_OPERATION_FAILED", "launchd mutation failed or has an ambiguous outcome", command=parts)
-        for unit in context["units"] + context["retired"]:
-            name = unit["name"]
-            if name in context["retained"]:
-                continue
-            if states[name]["state"] != "absent":
-                command(["bootout", f"gui/{user.pw_uid}/{name}"])
+            transition_guard.enter_context(
+                service_transition_lock(
+                    runtime_root,
+                    busy_message="another OM upgrade or service transition is running",
+                )
+            )
+        except AgentToolError as exc:
+            if exc.code == "RESOURCE_BUSY":
+                out.update(ok=False)
+                out["errors"].append(f"{type(exc).__name__}: {exc}")
+                return out
+            raise
+        _mkdir(root, uid=user.pw_uid, gid=user.pw_gid)
+        lock = root / ".options-monitor-launchd-lifecycle.lock"
+        _no_links(lock)
+        descriptor = os.open(lock, os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
+        try:
+            info = os.fstat(descriptor)
+            if not stat.S_ISREG(info.st_mode) or info.st_uid != user.pw_uid or info.st_mode & 0o022:
+                _error("SERVICE_IDENTITY_MISMATCH", "unsafe lifecycle lock")
+            try:
+                fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            except BlockingIOError:
+                _error("SERVICE_BUSY", "another operation owns the launchd lifecycle lock")
+            for item in files:
+                if _file_fact(Path(item["path"])) != item["before"]:
+                    _error("STALE_PREVIEW", "launchd definitions changed before reconciliation")
+            for unit in context["units"] + context["retired"]:
+                name = unit["name"]
                 row = _query(name, target="launchd", uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd, include_program=True)
-                if row["state"] != "absent":
-                    _error("SERVICE_READBACK_FAILED", "old launchd worker remains loaded", service=name)
-                pid = states[name].get("pid")
-                if pid:
-                    for attempt in range(20):
-                        exited = _run(["ps", "-p", str(pid), "-o", "pid="], run_cmd)
-                        if exited.get("returncode") == 1 and not exited.get("stdout", "").strip() and not exited.get("stderr", "").strip():
-                            break
-                        if exited.get("returncode") != 0 or attempt == 19:
-                            _error("SERVICE_READBACK_FAILED", "old launchd process exit could not be verified", service=name, pid=pid)
-                        time.sleep(0.5)
-        for item in files:
-            path = Path(item["path"])
-            if item["kind"] == "launchd_plist" and path.stem in context["retained"]:
-                continue
-            if item.get("remove"):
-                path.unlink()
-            else:
-                _mkdir(path.parent, uid=user.pw_uid, gid=user.pw_gid)
-                _atomic_file(path, item["content"].encode(), mode=0o600 if item["kind"] == "service_profile" else 0o644,
-                             uid=user.pw_uid, gid=user.pw_gid)
-            out["changed"] = True
-        for unit in context["units"]:
-            name = unit["name"]
-            wanted = desired_states.get(name, {"state": "absent", "enabled": True})
-            if name not in context["retained"] and wanted["state"] != "absent":
-                if states[name]["enabled"] is False:
-                    command(["enable", f"gui/{user.pw_uid}/{name}"])
-                command(["bootstrap", f"gui/{user.pw_uid}", unit["path"]])
-                out["restarted_services"].append(name)
-            if name not in context["retained"] and (wanted["enabled"] != states[name]["enabled"] or (wanted["enabled"] is False and wanted["state"] != "absent")):
-                command(["enable" if wanted["enabled"] else "disable", f"gui/{user.pw_uid}/{name}"])
-            row = _query(name, target="launchd", uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd, include_program=True)
-            out["after"][name] = row
-            keep_alive = bool(plistlib.loads(unit["content"].encode()).get("KeepAlive"))
-            valid_states = {"absent"} if wanted["state"] == "absent" else ({"running"} if keep_alive else {"running", "loaded-idle"})
-            if (Path(unit["path"]).read_bytes() != unit["content"].encode()
-                    or row["state"] not in valid_states or row["enabled"] != wanted["enabled"] or (
-                    row["state"] != "absent" and (row["definition_path"] != unit["path"]
-                    or row["runtime_root"] != str(runtime_root)
-                    or row.get("program") != plistlib.loads(unit["content"].encode())["ProgramArguments"][0]))):
-                _error("SERVICE_READBACK_FAILED", "target launchd definition or activation readback mismatch", service=name)
-    except (OSError, AgentToolError, KeyboardInterrupt) as exc:
-        out.update(ok=False)
-        out["errors"].append(f"{type(exc).__name__}: {exc}")
-    finally:
-        os.close(descriptor)
+                if row != states[name]:
+                    _error("STALE_PREVIEW", "launchd state changed before reconciliation", service=name)
+            def command(parts: list[str]) -> None:
+                result = _run(["launchctl", *parts], run_cmd, mutation=True)
+                out["operations"].append(result)
+                out["changed"] = True
+                if not result["ok"]:
+                    _error("SERVICE_OPERATION_FAILED", "launchd mutation failed or has an ambiguous outcome", command=parts)
+            for unit in context["units"] + context["retired"]:
+                name = unit["name"]
+                if name in context["retained"]:
+                    continue
+                if states[name]["state"] != "absent":
+                    command(["bootout", f"gui/{user.pw_uid}/{name}"])
+                    row = _query(name, target="launchd", uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd, include_program=True)
+                    if row["state"] != "absent":
+                        _error("SERVICE_READBACK_FAILED", "old launchd worker remains loaded", service=name)
+                    pid = states[name].get("pid")
+                    if pid:
+                        for attempt in range(20):
+                            exited = _run(["ps", "-p", str(pid), "-o", "pid="], run_cmd)
+                            if exited.get("returncode") == 1 and not exited.get("stdout", "").strip() and not exited.get("stderr", "").strip():
+                                break
+                            if exited.get("returncode") != 0 or attempt == 19:
+                                _error("SERVICE_READBACK_FAILED", "old launchd process exit could not be verified", service=name, pid=pid)
+                            time.sleep(0.5)
+            for item in files:
+                path = Path(item["path"])
+                if item["kind"] == "launchd_plist" and path.stem in context["retained"]:
+                    continue
+                if item.get("remove"):
+                    path.unlink()
+                else:
+                    _mkdir(path.parent, uid=user.pw_uid, gid=user.pw_gid)
+                    _atomic_file(path, item["content"].encode(), mode=0o600 if item["kind"] == "service_profile" else 0o644,
+                                 uid=user.pw_uid, gid=user.pw_gid)
+                out["changed"] = True
+            for unit in context["units"]:
+                name = unit["name"]
+                wanted = desired_states.get(name, {"state": "absent", "enabled": True})
+                if name not in context["retained"] and wanted["state"] != "absent":
+                    if states[name]["enabled"] is False:
+                        command(["enable", f"gui/{user.pw_uid}/{name}"])
+                    command(["bootstrap", f"gui/{user.pw_uid}", unit["path"]])
+                    out["restarted_services"].append(name)
+                if name not in context["retained"] and (wanted["enabled"] != states[name]["enabled"] or (wanted["enabled"] is False and wanted["state"] != "absent")):
+                    command(["enable" if wanted["enabled"] else "disable", f"gui/{user.pw_uid}/{name}"])
+                row = _query(name, target="launchd", uid=user.pw_uid, content=unit["content"], run_cmd=run_cmd, include_program=True)
+                out["after"][name] = row
+                keep_alive = bool(plistlib.loads(unit["content"].encode()).get("KeepAlive"))
+                valid_states = {"absent"} if wanted["state"] == "absent" else ({"running"} if keep_alive else {"running", "loaded-idle"})
+                if (Path(unit["path"]).read_bytes() != unit["content"].encode()
+                        or row["state"] not in valid_states or row["enabled"] != wanted["enabled"] or (
+                        row["state"] != "absent" and (row["definition_path"] != unit["path"]
+                        or row["runtime_root"] != str(runtime_root)
+                        or row.get("program") != plistlib.loads(unit["content"].encode())["ProgramArguments"][0]))):
+                    _error("SERVICE_READBACK_FAILED", "target launchd definition or activation readback mismatch", service=name)
+        except (OSError, AgentToolError, KeyboardInterrupt) as exc:
+            out.update(ok=False)
+            out["errors"].append(f"{type(exc).__name__}: {exc}")
+        finally:
+            os.close(descriptor)
     return out

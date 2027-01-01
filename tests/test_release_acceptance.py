@@ -504,7 +504,6 @@ def real_drift_target(tmp_path, monkeypatch):
         accounts=["lx"],
         markets=["us"],
         config_paths={"us": runtime / "config.us.json"},
-        include_auto_upgrade=True,
     )
     for item in bundle["files"]:
         if item["kind"] in {"systemd_service", "systemd_timer"}:
@@ -524,7 +523,11 @@ def real_drift_target(tmp_path, monkeypatch):
     paused_timer = "options-monitor-tick-us.timer"
     stopped_timer = "options-monitor-auto-close-us.timer"
     timer_states[paused_timer] = ("disabled", "inactive")
-    timer_states[stopped_timer] = ("enabled", "inactive")
+    timer_states[stopped_timer] = ("disabled", "inactive")
+    profile_path = runtime / "service.profile.json"
+    profile_doc = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile_doc["paused_units"] = sorted([paused_timer, stopped_timer])
+    profile_path.write_text(json.dumps(profile_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
 
     mutating_systemctl_calls: list[list[str]] = []
     drift_commands: list[list[str]] = []
@@ -542,6 +545,18 @@ def real_drift_target(tmp_path, monkeypatch):
     def _timer_property_rows(names: list[str]) -> list[dict[str, str]]:
         rows = []
         for name in names:
+            if name not in timer_states:
+                row = {key: "" for key in acceptance.TIMER_PROPERTIES}
+                row.update(
+                    Id=name,
+                    LoadState="not-found",
+                    UnitFileState="",
+                    ActiveState="inactive",
+                    SubState="dead",
+                    Result="success",
+                )
+                rows.append(row)
+                continue
             unit_file_state, active_state = timer_states[name]
             row = {key: "" for key in acceptance.TIMER_PROPERTIES}
             row.update(
@@ -852,7 +867,7 @@ def test_explicit_preserve_activation_state_passes_with_paused_timers_without_mu
     assert "--confirm" not in fx.state.drift_commands[0]
     assert fx.state.mutating_systemctl_calls == []
     assert fx.state.timer_states[fx.state.paused_timer] == ("disabled", "inactive")
-    assert fx.state.timer_states[fx.state.stopped_timer] == ("enabled", "inactive")
+    assert fx.state.timer_states[fx.state.stopped_timer] == ("disabled", "inactive")
     evidence = json.loads((output / "acceptance-evidence.json").read_text(encoding="utf-8"))
     assert evidence["drift_preserve_activation_state"] == {"enabled": True, "source": "explicit"}
     assert evidence["drift_summary"]["activation_policy"] == "preserve-existing"
@@ -869,7 +884,7 @@ def test_default_strict_mode_reports_drift_for_paused_timer(real_drift_target):
     assert "--preserve-activation-state" not in fx.state.drift_commands[0]
     assert fx.state.mutating_systemctl_calls == []
     assert post["drift_preserve_activation_state"] == {"enabled": False, "source": "default"}
-    assert any(row["name"] == "service.drift_command" and row["status"] == "failed" for row in post["checks"])
+    assert any(row["name"] == "service.drift" and row["status"] == "failed" for row in post["checks"])
 
 
 @pytest.mark.parametrize("mode", ["explicit", "inherited"])
@@ -1081,7 +1096,7 @@ def test_preserve_activation_state_does_not_mask_baseline_timer_state_change(rea
     post = fx.collect_accept()
     summary = acceptance.summarize(post, fx.baseline)
     assert summary["status"] == "failed"
-    assert any(row["name"] == "service.drift" and row["status"] == "passed" for row in summary["checks"])
+    assert any(row["name"] == "service.drift_command" and row["status"] == "failed" for row in summary["checks"])
     assert any(row["name"] == "timer_activation_preserved" and row["status"] == "failed" for row in summary["checks"])
 
 
@@ -1208,8 +1223,12 @@ def test_added_managed_timer_paused_is_rejected_under_preserve_activation_state(
     baseline_without_new["timers"]["rows"] = [
         row for row in baseline_without_new["timers"]["rows"] if row["Id"] != added_timer
     ]
-    # After upgrade, the newly introduced managed timer is disabled/inactive instead of active.
+    # After upgrade, the newly introduced managed timer is declared paused & disabled/inactive instead of active.
     fx.state.timer_states[added_timer] = ("disabled", "inactive")
+    profile_path = fx.runtime / "service.profile.json"
+    profile_doc = json.loads(profile_path.read_text(encoding="utf-8"))
+    profile_doc["paused_units"] = sorted(set(profile_doc.get("paused_units") or []) | {added_timer})
+    profile_path.write_text(json.dumps(profile_doc, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
     if mode == "inherited":
         fx.write_status(fx.verified_upgrade_payload())
     kwargs = {"preserve_activation_state": True} if mode == "explicit" else {}

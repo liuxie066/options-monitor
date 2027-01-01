@@ -24,6 +24,10 @@ PROFILE = RUNTIME / "service.profile.json"
 UNITS = Path("/etc/systemd/system")
 SYSTEMCTL = "/usr/bin/systemctl"
 OPEN_D = {f"options-monitor-opend-{account}.service" for account in ("lx", "sy")}
+RETIRED_AUTO_UPGRADE_UNITS = frozenset({
+    "options-monitor-upgrade.timer",
+    "options-monitor-upgrade.service",
+})
 LEGACY_FEISHU_CREDENTIAL_UNIT = "options-monitor-feishu-agent-credential.service"
 UNIT = re.compile(r"options-monitor-[a-z0-9-]+\.(?:service|timer)")
 VERSION = re.compile(r"\d+\.\d+\.\d+")
@@ -109,7 +113,7 @@ def child_options(account, path=None, endpoint=None):
 def restricted(args):
     return ["/usr/bin/setpriv", "--no-new-privs", "--", *args]
 
-def read_preview(release, account):
+def read_preview(release, account, *, allow_retired_auto_upgrade=False, allowed_missing_retired=None):
     cmd = [str(release / "om"), "service", "drift", "--repo-root", str(LIVE),
            "--runtime-root", str(RUNTIME), "--preserve-activation-state"]
     out = subprocess.run(restricted(cmd), cwd=release, **child_options(account),
@@ -117,10 +121,21 @@ def read_preview(release, account):
     data = json.loads(out.stdout)["data"]
     require(data["checked"] and data.get("confirmed") is False
             and set(data.get("external_opend_units", [])) == OPEN_D, "drift preview did not protect both OpenD units")
-    for key in ("extra_managed_units", "extra_managed_files", "missing_installed_units",
-                "missing_managed_files", "mode_mismatched_managed_files", "activation_drift_units",
-                "execution_drift_units"):
+    extra_managed = set(data["extra_managed_units"])
+    if allow_retired_auto_upgrade:
+        require(extra_managed <= RETIRED_AUTO_UPGRADE_UNITS, "unsupported service drift: extra_managed_units")
+    else:
+        require(not extra_managed, "unsupported service drift: extra_managed_units")
+    allowed_missing = set(allowed_missing_retired or ()) & RETIRED_AUTO_UPGRADE_UNITS
+    require(
+        set(data["missing_installed_units"]) <= allowed_missing,
+        "unsupported service drift: missing_installed_units",
+    )
+    for key in ("extra_managed_files",
+                "missing_managed_files", "mode_mismatched_managed_files", "activation_drift_units"):
         require(not data[key], f"unsupported service drift: {key}")
+    for key in ("activation_unknown_units", "activation_preservation_conflicts"):
+        require(not data.get(key), f"unsupported service drift: {key}")
     files = set(data["mismatched_units"])
     require(LEGACY_FEISHU_CREDENTIAL_UNIT not in files,
             "the legacy Feishu credential unit would need an unapproved start")
@@ -128,6 +143,8 @@ def read_preview(release, account):
     for path in files:
         unit_path(path)
     timers = {name for name in data["mismatched_units"] if name.endswith(".timer")}
+    if allow_retired_auto_upgrade:
+        return files, timers - set(data["preserved_activation_units"]), extra_managed
     return files, timers - set(data["preserved_activation_units"])
 
 def read_plan(path, account):
@@ -136,7 +153,10 @@ def read_plan(path, account):
     metadata = safe_root_path(path, stat.S_ISREG)
     require(not metadata.st_mode & 0o077 and metadata.st_size < LIMIT, "plan must be private to root")
     plan = json.loads(path.read_bytes())
-    require(set(plan) == {"from", "to", "profile_sha256", "files"}, "invalid plan fields")
+    require(
+        {"from", "to", "profile_sha256", "files"} <= set(plan) <= {"from", "to", "profile_sha256", "files", "retire"},
+        "invalid plan fields",
+    )
     actual, target = release_path(plan["from"]), release_path(plan["to"])
     require(actual == LIVE.resolve() and tuple(map(int, plan["from"].split("."))) >= (4, 6, 49)
             and tuple(map(int, plan["to"].split("."))) > tuple(map(int, plan["from"].split("."))),
@@ -154,11 +174,59 @@ def read_plan(path, account):
         require(set(entry) == {"before", "after"} and all(SHA.fullmatch(x) for x in entry.values()),
                 f"invalid approved digest: {relative}")
         require(digest(path.read_bytes()) == entry["before"], f"systemd file changed: {relative}")
-    rollback, _ = read_preview(actual, account)
-    desired, timers = read_preview(target, account)
+    retire = plan.get("retire") or {}
+    require(isinstance(retire, dict), "invalid approved retire map")
+    present_retire = {}
+    absent_retire = set()
+    if retire:
+        # R1-04: Retirement MUST declare the exact retired auto-upgrade pair; any single-item
+        # retire map is rejected. For partial-retry after one half is already removed, the absent
+        # half must be explicitly marked "absent" and verified absent on disk and in systemd.
+        require(
+            set(retire) == RETIRED_AUTO_UPGRADE_UNITS,
+            "retire must declare the complete retired auto-upgrade pair",
+        )
+        for relative, marker in retire.items():
+            require(isinstance(marker, str), f"invalid retire marker: {relative}")
+            rpath = unit_path(relative)
+            if marker == "absent":
+                require(
+                    not rpath.exists() and not rpath.is_symlink(),
+                    f"retired systemd file marked absent still exists: {relative}",
+                )
+                absent_query = subprocess.check_output(
+                    [SYSTEMCTL, "show", "-p", "LoadState,UnitFileState,ActiveState", "--", relative],
+                    text=True,
+                    timeout=10,
+                )
+                absent_row = dict(line.split("=", 1) for line in absent_query.splitlines() if "=" in line)
+                require(
+                    absent_row.get("LoadState", "").strip().lower() == "not-found"
+                    and absent_row.get("UnitFileState", "").strip().lower() in {"", "not-found"}
+                    and absent_row.get("ActiveState", "").strip().lower() in {"", "inactive", "not-found"},
+                    f"retired systemd unit marked absent is not unloaded: {relative}",
+                )
+                absent_retire.add(relative)
+            else:
+                require(bool(SHA.fullmatch(marker)), f"invalid retire digest: {relative}")
+                safe_root_path(rpath.parent, stat.S_ISDIR)
+                safe_root_path(rpath, stat.S_ISREG)
+                require(digest(rpath.read_bytes()) == marker, f"retired systemd file changed: {relative}")
+                present_retire[relative] = marker
+        require(bool(present_retire), "retire must have at least one present unit to remove")
+    if absent_retire:
+        rollback, _ = read_preview(actual, account, allowed_missing_retired=absent_retire)
+    else:
+        rollback, _ = read_preview(actual, account)
+    if retire:
+        desired, timers, desired_retire = read_preview(target, account, allow_retired_auto_upgrade=True)
+    else:
+        desired, timers = read_preview(target, account)
+        desired_retire = set()
     require(not rollback, "active release must reconcile cleanly before upgrade")
     require(desired == set(plan["files"]), "target preview differs from approved file set")
-    for unit in set(restart) | timers:
+    require(desired_retire == set(present_retire), "target preview differs from approved retirement set")
+    for unit in set(restart) | timers | set(present_retire):
         require(allowed_name(unit), f"out of scope restart: {unit}")
         query = subprocess.check_output([SYSTEMCTL, "show", "-p", "Id,Names,Conflicts,PropagatesStopTo", unit],
                                         text=True, timeout=10)
@@ -202,7 +270,32 @@ def replace_unit(path, content, allowed):
     finally:
         Path(temporary).unlink(missing_ok=True)
 
-def handle(args, content, files, restarts):
+def remove_retired_unit(path, expected_sha):
+    owner = safe_root_path(path, stat.S_ISREG)
+    require(owner.st_nlink == 1 and digest(path.read_bytes()) == expected_sha, "unexpected retired unit content")
+    path.unlink()
+
+def handle(args, content, files, restarts, retire=None):
+    retire_map = dict(retire or {})
+    if retire_map:
+        require(
+            set(retire_map) == RETIRED_AUTO_UPGRADE_UNITS,
+            "retire must declare the complete retired auto-upgrade pair",
+        )
+        active_retire = {
+            name: val for name, val in retire_map.items()
+            if isinstance(val, str) and bool(SHA.fullmatch(val))
+        }
+        require(
+            all(
+                isinstance(val, str) and (val == "absent" or bool(SHA.fullmatch(val)))
+                for val in retire_map.values()
+            )
+            and bool(active_retire),
+            "invalid retirement plan map",
+        )
+    else:
+        active_retire = {}
     require(isinstance(args, list) and all(isinstance(s, str) for s in args), "invalid command")
     require(isinstance(content, str) and not any(name in token for name in OPEN_D for token in args),
             "external OpenD operation denied")
@@ -216,7 +309,15 @@ def handle(args, content, files, restarts):
         allowed = set(files[relative].values())
         safe_root_path(path.parent, stat.S_ISDIR)
         replace_unit(path, content.encode(), allowed)
-    elif args == ["-n", "systemctl", "daemon-reload"] and files:
+    elif args[:4] == ["-n", "systemctl", "disable", "--now"] and len(args) == 5 and args[4] in active_retire:
+        subprocess.run([SYSTEMCTL, "disable", "--now", args[4]], check=True, timeout=60)
+    elif args[:3] == ["-n", "rm", "--"] and len(args) == 4:
+        relative = str(Path(args[3]).relative_to(UNITS))
+        require(relative in active_retire, "file removal outside approved retirement plan")
+        path = unit_path(relative)
+        safe_root_path(path.parent, stat.S_ISDIR)
+        remove_retired_unit(path, active_retire[relative])
+    elif args == ["-n", "systemctl", "daemon-reload"] and (files or active_retire):
         subprocess.run([SYSTEMCTL, "daemon-reload"], check=True, timeout=60)
     else:
         require(len(args) == 4 and args[:3] == ["-n", "systemctl", "restart"]
@@ -293,7 +394,7 @@ def apply(target, plan, restarts, account, guard_fd=None):
                                 verify_peer(client, account, process.pid)
                                 with client.makefile("rb") as wire:
                                     args, content = json.loads(wire.readline(LIMIT))
-                                handle(args, content, plan["files"], restarts)
+                                handle(args, content, plan["files"], restarts, retire=plan.get("retire"))
                                 ok = True
                             except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
                                 print(f"Privilege request denied or failed: {exc}", file=sys.stderr, flush=True)
@@ -333,7 +434,8 @@ def main():
         actual, target, plan, restarts = read_plan(Path(os.path.abspath(args.plan)), account)
         check_upgrade(target, plan, account)
         summary = {"status": "confirmed" if args.confirm else "preview", "from": actual.name,
-                   "to": target.name, "files": sorted(plan["files"]), "restarts": sorted(restarts)}
+                   "to": target.name, "files": sorted(plan["files"]), "restarts": sorted(restarts),
+                   **({"retire": sorted(plan["retire"])} if plan.get("retire") else {})}
         print(json.dumps(summary), flush=True)
         return apply(target, plan, restarts, account, guard_fd) if args.confirm else 0
 
