@@ -1723,6 +1723,7 @@ def _render_user_view_blocks(
                 lines.append("Position Sizing：" + sizing[0])
                 lines.extend(sizing[1:])
             lines.extend(item.get("required_data_details") or [])
+            lines.extend(fields.get("advisory_notes") or [])
             if fields.get("vol_status"):
                 lines.append(str(fields["vol_status"]))
             lines.extend(item.get("macro_notes") or [])
@@ -2963,6 +2964,11 @@ def _candidate_metric_fields(
         )
         if sizing_gap is not None:
             fields["sizing_gap"] = sizing_gap
+        advisory_notes = _candidate_spread_and_earnings_notes(
+            candidate, family=family, market=market,
+        )
+        if advisory_notes:
+            fields["advisory_notes"] = advisory_notes
         vol_status = _candidate_vol_status_line(values)
         if vol_status:
             fields["vol_status"] = vol_status
@@ -3080,6 +3086,52 @@ def _candidate_vol_status_line(metrics: Mapping[str, Any]) -> str | None:
     return "📊 波动率状态：" + " · ".join(parts)
 
 
+def _candidate_spread_and_earnings_notes(
+    candidate: Mapping[str, Any],
+    *,
+    family: str,
+    market: str,
+) -> list[str]:
+    if family not in {"sell_put", "covered_call"}:
+        return []
+    notes: list[str] = []
+    metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), Mapping) else {}
+    spread_ratio = _number(metrics.get("spread_ratio"))
+    if spread_ratio is not None and spread_ratio > 0.20:
+        half_spread = _number(metrics.get("half_spread_cost"))
+        cost_note = f"，半价差约 {_money(half_spread, market=market)}" if half_spread is not None else ""
+        notes.append(
+            f"⚠️ 盘口偏宽（价差 {_percent(spread_ratio)}{cost_note}）：请耐心挂限价单，切勿市价追单"
+        )
+    ev_risk = candidate.get("event_risk") if isinstance(candidate.get("event_risk"), Mapping) else {}
+    nonblocking_dates = _nonblocking_earnings_dates(ev_risk)
+    crosses_nonblocking = bool(
+        nonblocking_dates
+        or _has_nonempty_event_list(ev_risk.get("nonblocking_events"))
+        or _has_nonempty_event_list(ev_risk.get("earnings_nonblocking_events"))
+        or str(ev_risk.get("earnings_nonblocking_event_dates") or ev_risk.get("nonblocking_event_dates") or "").strip()
+        or str(ev_risk.get("classification") or ev_risk.get("earnings_classification") or "").strip().lower() == "nonblocking"
+    )
+    alt = candidate.get("non_earnings_alternative") if isinstance(candidate.get("non_earnings_alternative"), Mapping) else None
+    alt_contract = str(alt.get("contract_symbol") or "").strip() if alt is not None else ""
+    if crosses_nonblocking or alt_contract:
+        if nonblocking_dates:
+            date_text = "、".join(nonblocking_dates)
+            notes.append(f"📅 跨财报事件溢价提示（{date_text}）：本合约跨过财报日，IV 可能包含事件溢价")
+        else:
+            notes.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
+    if alt is not None and alt_contract:
+        alt_dte = _number(alt.get("dte"))
+        alt_strike = _number(alt.get("strike"))
+        alt_ann = _number(alt.get("annualized_return"))
+        dte_txt = f"DTE {int(alt_dte)}d" if alt_dte is not None else ""
+        k_txt = f"K={alt_strike:g}" if alt_strike is not None else ""
+        ann_txt = f"年化 {_percent(alt_ann)}" if alt_ann is not None else ""
+        alt_meta = " / ".join(part for part in (dte_txt, k_txt, ann_txt) if part)
+        notes.append(f"↳ 同标的无财报备选：{alt_contract}（{alt_meta}）" if alt_meta else f"↳ 同标的无财报备选：{alt_contract}")
+    return notes
+
+
 def _candidate_metric_details(
     candidate: Mapping[str, Any],
     *,
@@ -3095,39 +3147,7 @@ def _candidate_metric_details(
     details = [" · ".join(parts)] if parts else []
     if family in {"sell_put", "covered_call"}:
         metrics = candidate.get("metrics") if isinstance(candidate.get("metrics"), Mapping) else {}
-        spread_ratio = _number(metrics.get("spread_ratio"))
-        if spread_ratio is not None and spread_ratio > 0.20:
-            half_spread = _number(metrics.get("half_spread_cost"))
-            cost_note = f"，半价差约 {_money(half_spread, market=market)}" if half_spread is not None else ""
-            details.append(
-                f"⚠️ 盘口偏宽（价差 {_percent(spread_ratio)}{cost_note}）：请耐心挂限价单，切勿市价追单"
-            )
-        ev_risk = candidate.get("event_risk") if isinstance(candidate.get("event_risk"), Mapping) else {}
-        nonblocking_dates = _nonblocking_earnings_dates(ev_risk)
-        crosses_nonblocking = bool(
-            nonblocking_dates
-            or _has_nonempty_event_list(ev_risk.get("nonblocking_events"))
-            or _has_nonempty_event_list(ev_risk.get("earnings_nonblocking_events"))
-            or str(ev_risk.get("earnings_nonblocking_event_dates") or ev_risk.get("nonblocking_event_dates") or "").strip()
-            or str(ev_risk.get("classification") or ev_risk.get("earnings_classification") or "").strip().lower() == "nonblocking"
-        )
-        alt = candidate.get("non_earnings_alternative") if isinstance(candidate.get("non_earnings_alternative"), Mapping) else None
-        if crosses_nonblocking or alt is not None:
-            if nonblocking_dates:
-                date_text = "、".join(nonblocking_dates)
-                details.append(f"📅 跨财报事件溢价提示（{date_text}）：本合约跨过财报日，IV 可能包含事件溢价")
-            else:
-                details.append("📅 跨财报事件溢价提示：本合约跨过财报日，IV 可能包含事件溢价")
-        if alt is not None:
-            alt_contract = str(alt.get("contract_symbol") or "").strip()
-            alt_dte = _number(alt.get("dte"))
-            alt_strike = _number(alt.get("strike"))
-            alt_ann = _number(alt.get("annualized_return"))
-            dte_txt = f"DTE {int(alt_dte)}d" if alt_dte is not None else ""
-            k_txt = f"K={alt_strike:g}" if alt_strike is not None else ""
-            ann_txt = f"年化 {_percent(alt_ann)}" if alt_ann is not None else ""
-            alt_meta = " / ".join(part for part in (dte_txt, k_txt, ann_txt) if part)
-            details.append(f"↳ 同标的无财报备选：{alt_contract}（{alt_meta}）" if alt_meta else f"↳ 同标的无财报备选：{alt_contract}")
+        details.extend(_candidate_spread_and_earnings_notes(candidate, family=family, market=market))
         if metrics.get("intraday_vol_underestimation_alert") is True:
             details.append("⚡ 日内振幅偏高：Yang-Zhang 波动率高于收盘 RV 超过 30%，注意盘中剧烈波动风险")
         if metrics.get("low_vol_cone_alert") is True:

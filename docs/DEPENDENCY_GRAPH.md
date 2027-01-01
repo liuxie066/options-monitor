@@ -13,7 +13,7 @@ Limitations: this captures Python import edges only. It does not see dynamic imp
 ## Summary
 
 - Python files scanned: 1735 (`src`: 712, `domain`: 133, `scripts`: 37, `tests`: 853)
-- Internal import edges: 16836 total, 5434 production/script edges excluding tests
+- Internal import edges: 16842 total, 5434 production/script edges excluding tests
 - Parse errors: 0
 - Boundary guard status: **PASS**
 - Production module cycles: 0
@@ -58,9 +58,9 @@ flowchart LR
   scripts -->|2| storage
   scripts -->|2| tests
   storage -->|1| domain
-  tests -->|591| adapters
-  tests -->|8056| application
-  tests -->|1096| domain
+  tests -->|592| adapters
+  tests -->|8060| application
+  tests -->|1097| domain
   tests -->|2| domain_services
   tests -->|376| infrastructure
   tests -->|716| interfaces
@@ -103,10 +103,10 @@ flowchart LR
 
 | from | to | imports |
 |---|---|---|
-| tests | application | 8056 |
-| tests | domain | 1096 |
+| tests | application | 8060 |
+| tests | domain | 1097 |
 | tests | interfaces | 716 |
-| tests | adapters | 591 |
+| tests | adapters | 592 |
 | tests | infrastructure | 376 |
 | tests | scripts | 98 |
 | tests | storage | 81 |

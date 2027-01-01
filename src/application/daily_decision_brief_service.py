@@ -2280,12 +2280,26 @@ def _candidate_is_earnings_free(item: Mapping[str, Any]) -> bool:
     ev = item.get("event_risk")
     if not isinstance(ev, Mapping):
         return False
-    status = str(ev.get("status") or ev.get("earnings_evidence_status") or "").strip().lower()
-    if status and status not in {"ready", "ok", "clear", "none"}:
+    if _text(ev.get("user_state")).lower() != "confirmed_none" or ev.get("reliable") is not True:
         return False
-    if ev.get("has_event") is True or ev.get("earnings_has_event") is True:
+    coverage = ev.get("coverage")
+    if not isinstance(coverage, Mapping):
         return False
-    if ev.get("nonblocking_events") or ev.get("blocking_events") or ev.get("events"):
+    if _text(coverage.get("earnings")).lower() != "complete":
+        return False
+    if _text(coverage.get("earnings_hard")).lower() != "complete":
+        return False
+    if _text(coverage.get("earnings_soft")).lower() not in {"complete", "not_applicable"}:
+        return False
+    if (
+        ev.get("has_event") is True
+        or ev.get("earnings_has_event") is True
+        or ev.get("in_attention_window") is True
+        or ev.get("nearest_event") is not None
+        or _has_nonempty_event_list(ev.get("events"))
+        or _has_nonempty_event_list(ev.get("blocking_events"))
+        or _has_nonempty_event_list(ev.get("earnings_blocking_events"))
+    ):
         return False
     return not _candidate_has_nonblocking_earnings(item)
 
@@ -2500,6 +2514,8 @@ def _candidate_metrics(row: Mapping[str, Any], *, rank: int) -> dict[str, Any]:
         "currency",
         "bid",
         "ask",
+        "spread_ratio",
+        "half_spread_cost",
         "delta",
         "call_delta",
         "dte",
@@ -2527,7 +2543,16 @@ def _candidate_metrics(row: Mapping[str, Any], *, rank: int) -> dict[str, Any]:
         "projected_lifecycle_pnl_scope",
     )
     out = {"rank": rank}
-    out.update({key: _json_safe(row.get(key)) for key in keys if row.get(key) is not None})
+    for key in keys:
+        raw = row.get(key)
+        if raw is None:
+            continue
+        if key in {"spread_ratio", "half_spread_cost"}:
+            numeric = _number(raw)
+            if numeric is not None:
+                out[key] = numeric
+            continue
+        out[key] = _json_safe(raw)
     tier = (row.get("ranking") or {}).get("net_delivery_tier")
     if isinstance(tier, Mapping):
         out["net_delivery_tier"] = _json_safe(tier)
@@ -2868,6 +2893,38 @@ def _candidate_event_risk(
         row, family=family, market_date=market_date, symbol=symbol, expirations=expirations,
     )
     if not has_event:
+        hard_coverage = _text(row.get("earnings_hard_coverage_status")).lower()
+        soft_coverage = _text(row.get("earnings_soft_coverage_status")).lower()
+        if family in {"sell_put", "covered_call"} and (
+            hard_coverage != "complete"
+            or soft_coverage not in {"complete", "not_applicable"}
+        ):
+            soft_partial_only = (
+                hard_coverage == "complete" and soft_coverage == "partial"
+            )
+            return {
+                "user_state": "unknown",
+                "reason_code": (
+                    "earnings_soft_coverage_partial"
+                    if soft_partial_only
+                    else "earnings_calendar_coverage_incomplete"
+                ),
+                "reliable": False,
+                "symbol": symbol,
+                "selected_provider": "opend",
+                "evidence_chain_id": "",
+                **provenance,
+                "coverage": {
+                    "earnings": "partial" if soft_partial_only else "unavailable",
+                    "earnings_hard": hard_coverage or "unavailable",
+                    "earnings_soft": soft_coverage or "unavailable",
+                },
+                "nearest_event": None,
+                "events": [],
+                "days_to_event": None,
+                "expiration_relations": {},
+                "in_attention_window": False,
+            }
         return {
             "user_state": "confirmed_none",
             "reason_code": "confirmed_no_upcoming_earnings",
@@ -2878,12 +2935,8 @@ def _candidate_event_risk(
             **provenance,
             "coverage": {
                 "earnings": "complete",
-                "earnings_hard": _text(
-                    row.get("earnings_hard_coverage_status")
-                ).lower(),
-                "earnings_soft": _text(
-                    row.get("earnings_soft_coverage_status")
-                ).lower(),
+                "earnings_hard": hard_coverage,
+                "earnings_soft": soft_coverage,
             },
             "nearest_event": None,
             "events": [],
