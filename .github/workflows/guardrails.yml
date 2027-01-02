@@ -102,7 +102,7 @@ jobs:
         id: venv-verify
         if: ${{ steps.venv-cache.outputs.cache-hit == 'true' }}
         run: |
-          if ./.venv/bin/python -c 'import pytest, xdist, pandas, yaml' >/dev/null 2>&1; then
+          if ./.venv/bin/python -c 'import pytest, xdist, hypothesis, pandas, yaml' >/dev/null 2>&1; then
             ./.venv/bin/python -c 'import sys; print("virtualenv python:", sys.executable, sys.version.split()[0])'
             echo "usable=true" >> "$GITHUB_OUTPUT"
           else
@@ -217,7 +217,7 @@ jobs:
         id: venv-verify
         if: ${{ steps.venv-cache.outputs.cache-hit == 'true' }}
         run: |
-          if ./.venv/bin/python -c 'import pytest, xdist, pandas, yaml' >/dev/null 2>&1; then
+          if ./.venv/bin/python -c 'import pytest, xdist, hypothesis, pandas, yaml' >/dev/null 2>&1; then
             ./.venv/bin/python -c 'import sys; print("virtualenv python:", sys.executable, sys.version.split()[0])'
             echo "usable=true" >> "$GITHUB_OUTPUT"
           else

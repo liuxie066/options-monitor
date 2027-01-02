@@ -185,6 +185,7 @@ def test_extracted_product_document_entrypoints_keep_local_links_resolvable(extr
 
 
 DEV_ONLY_ANALYSIS_TOOLS = {"coverage", "radon", "vulture"}
+DEV_ONLY_PROPERTY_TEST_PACKAGES = {"hypothesis", "sortedcontainers"}
 
 
 def test_dev_only_entropy_tools_stay_out_of_runtime_inputs():
@@ -200,6 +201,61 @@ def test_dev_only_entropy_tools_stay_out_of_runtime_inputs():
         assert not any(tool in text for tool in DEV_ONLY_ANALYSIS_TOOLS), relative
     dev_lines = {line.strip().split("==")[0] for line in (ROOT / "requirements/dev.txt").read_text().splitlines()}
     assert DEV_ONLY_ANALYSIS_TOOLS <= dev_lines
+
+
+def test_dev_only_property_test_packages_stay_out_of_runtime_and_release_archive(extracted_product):
+    runtime_inputs = ["requirements.txt", "constraints.txt", "pyproject.toml"]
+    runtime_inputs += [
+        path.relative_to(ROOT).as_posix()
+        for directory in ("requirements", "constraints")
+        for path in sorted((ROOT / directory).glob("*.txt"))
+        if path.name != "dev.txt"
+    ]
+    for relative in runtime_inputs:
+        text = (ROOT / relative).read_text().lower()
+        assert not any(pkg in text for pkg in DEV_ONLY_PROPERTY_TEST_PACKAGES), relative
+
+    dev_req_lines = {
+        line.strip().split("==")[0].lower()
+        for line in (ROOT / "requirements/dev.txt").read_text().splitlines()
+        if line.strip() and not line.strip().startswith("#")
+    }
+    assert "hypothesis" in dev_req_lines
+
+    exact_pin_re = re.compile(r"^\d+(?:\.\d+)+(?:(?:a|b|rc|\.post|\.dev)\d+)*$")
+    dev_constraint_pins: dict[str, list[str]] = {}
+    for line in (ROOT / "constraints/dev.txt").read_text().splitlines():
+        stripped = line.split("#", 1)[0].strip()
+        if "==" in stripped:
+            name, version = stripped.split("==", 1)
+            version = version.split(";", 1)[0].strip()
+            dev_constraint_pins.setdefault(name.strip().lower(), []).append(version)
+    for pkg in DEV_ONLY_PROPERTY_TEST_PACKAGES:
+        versions = dev_constraint_pins.get(pkg, [])
+        assert (
+            len(versions) == 1
+            and "*" not in versions[0]
+            and exact_pin_re.fullmatch(versions[0])
+        ), f"{pkg} must be exact-pinned without wildcards in constraints/dev.txt, got {versions!r}"
+
+    # Guard the exported Release source archive as well.
+    assert not (extracted_product / "requirements/dev.txt").exists()
+    assert not (extracted_product / "constraints/dev.txt").exists()
+    assert not (extracted_product / "tests/test_cash_capacity_properties.py").exists()
+    assert not (extracted_product / ".hypothesis").exists()
+    archived_manifests = [
+        extracted_product / "requirements.txt",
+        extracted_product / "constraints.txt",
+        extracted_product / "pyproject.toml",
+        *sorted((extracted_product / "requirements").glob("*.txt")),
+        *sorted((extracted_product / "constraints").glob("*.txt")),
+    ]
+    for manifest in archived_manifests:
+        assert manifest.is_file(), manifest
+        text = manifest.read_text().lower()
+        assert not any(pkg in text for pkg in DEV_ONLY_PROPERTY_TEST_PACKAGES), manifest.relative_to(
+            extracted_product
+        )
 
 
 def test_entropy_launchd_templates_are_not_in_the_install_flow():
