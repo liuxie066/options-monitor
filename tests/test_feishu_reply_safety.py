@@ -211,91 +211,237 @@ def test_reply_http_attempts_are_owned_by_outbox(monkeypatch):
     assert calls[0]["retry_max_attempts"] == 1
 
 
+_ACTOR_READY_TIMEOUT = 30.0
+_ACTOR_BUSINESS_TIMEOUT = 3.0
+_ACTOR_FINISH_TIMEOUT = 12.0
+_ACTOR_COORD_TIMEOUT = 35.0
+
 _ACTOR = '''
 import json, sys, time
 from pathlib import Path
 from src.application.bot.host_store import BotHostStore
-folder, name, mode = Path(sys.argv[1]), sys.argv[2], sys.argv[3]
+folder, name, mode, go_file = Path(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+coord_timeout = float(sys.argv[5]) if len(sys.argv) > 5 else 35.0
 def wait(file):
-    end = time.monotonic() + 10
+    end = time.monotonic() + coord_timeout
     while not (folder / file).exists():
-        if time.monotonic() > end: raise TimeoutError("synthetic coordinator")
+        if time.monotonic() > end: raise TimeoutError(f"synthetic coordinator waiting for {file}")
         time.sleep(.01)
+def mark_ready():
+    loaded = {
+        "feishu_ws": hasattr(sys.modules.get("src.application.inbound.feishu_ws"), "_retry_pending_feishu_reply"),
+        "config_scope": hasattr(sys.modules.get("src.application.bot.config_scope"), "resolve_replay_authorization"),
+    }
+    tmp = folder / (name + ".ready.tmp")
+    tmp.write_text(json.dumps(loaded))
+    tmp.replace(folder / (name + ".ready"))
 store = BotHostStore(folder / "host.sqlite3")
-(folder / (name + ".ready")).write_text("ready")
-wait("go")
 if mode == "claim":
+    mark_ready()
+    wait(go_file)
     out = store.claim_reply(channel="feishu")
 else:
+    from src.application.bot import config_scope as _config_scope
     from src.application.inbound import feishu_ws as f
+    settings = f.FeishuWsSettings(
+        audit_db=str(store.path), config_key="us", allowed_senders="synthetic-user",
+        app_id="synthetic-app", app_secret="synthetic")
     def reply(**kw):
         (folder / (name + ".entered")).write_text("entered")
         wait(name + ".release")
         kw["before_send"]()
         if mode == "failed": raise f.FeishuTransientError("synthetic late failure")
         return {"code": 0, "data": {"message_id": "synthetic-" + name}}
-    out = f._retry_pending_feishu_reply(settings=f.FeishuWsSettings(
-        audit_db=str(store.path), config_key="us", allowed_senders="synthetic-user",
-        app_id="synthetic-app", app_secret="synthetic"), reply_fn=reply)
+    mark_ready()
+    wait(go_file)
+    out = f._retry_pending_feishu_reply(settings=settings, reply_fn=reply)
 (folder / (name + ".json")).write_text(json.dumps(out))
 '''
+
+
+def _stream_text(data: bytes | str | None) -> str:
+    if isinstance(data, bytes):
+        return data.decode("utf-8", errors="replace").strip()
+    return (data or "").strip()
+
+
+def _actor_status(name: str, proc: subprocess.Popen) -> str:
+    rc = proc.poll()
+    if rc is None:
+        return f"actor={name} pid={proc.pid} state=running"
+    try:
+        out, err = proc.communicate(timeout=1)
+        out_text, err_text = _stream_text(out), _stream_text(err)
+    except Exception as exc:
+        out_text, err_text = "", f"<failed to read output: {exc}>"
+    parts = [f"actor={name} pid={proc.pid} state=exited returncode={rc}"]
+    if out_text:
+        parts.append(f"stdout={out_text!r}")
+    if err_text:
+        parts.append(f"stderr={err_text!r}")
+    return " ".join(parts)
+
+
+def _spawn_actor(folder: Path, name: str, mode: str, *, go_file: str) -> subprocess.Popen:
+    cmd = [sys.executable, *(["-B"] if sys.dont_write_bytecode else []),
+           "-c", _ACTOR, str(folder), name, mode, go_file, str(_ACTOR_COORD_TIMEOUT)]
+    return subprocess.Popen(cmd, cwd=Path(feishu_ws.__file__).resolve().parents[3],
+                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def _wait_for_actors(predicate, *, procs: dict[str, subprocess.Popen], stage: str, timeout: float) -> None:
+    deadline = time.monotonic() + timeout
+    while True:
+        exited = [name for name, proc in procs.items() if proc.poll() is not None]
+        if exited:
+            details = "; ".join(_actor_status(name, proc) for name, proc in procs.items())
+            raise AssertionError(f"actor exited unexpectedly during {stage} (exited={','.join(exited)}): {details}")
+        if predicate():
+            return
+        if time.monotonic() >= deadline:
+            details = "; ".join(_actor_status(name, proc) for name, proc in procs.items())
+            raise AssertionError(f"timed out waiting for {stage} after {timeout:.2f}s: {details}")
+        time.sleep(0.01)
+
+
+def _finish_actor(proc: subprocess.Popen, *, name: str) -> None:
+    try:
+        out, err = proc.communicate(timeout=_ACTOR_FINISH_TIMEOUT)
+    except subprocess.TimeoutExpired as exc:
+        raise AssertionError(
+            f"actor={name} pid={proc.pid} timed out waiting to exit after {_ACTOR_FINISH_TIMEOUT:.2f}s "
+            f"(stdout={_stream_text(exc.output)!r} stderr={_stream_text(exc.stderr)!r})"
+        ) from exc
+    if proc.returncode != 0:
+        raise AssertionError(
+            f"actor={name} pid={proc.pid} exited with returncode={proc.returncode} "
+            f"(stdout={_stream_text(out)!r} stderr={_stream_text(err)!r})"
+        )
+
+
+def _cleanup_actors(procs: list[subprocess.Popen]) -> None:
+    for proc in procs:
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.communicate(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.communicate(timeout=5)
 
 
 @pytest.mark.parametrize("late_outcome", ["failed", "confirmed"])
 def test_two_processes_reject_old_settlement_and_third_claim(recovery, tmp_path, late_outcome):
     _, store, _ = recovery
-    procs = []
-    def spawn(name, mode):
-        proc = subprocess.Popen([sys.executable, "-c", _ACTOR, str(tmp_path), name, mode],
-                                cwd=Path(feishu_ws.__file__).resolve().parents[3],
-                                stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    procs: list[subprocess.Popen] = []
+    def spawn(name: str, mode: str, go_file: str) -> subprocess.Popen:
+        proc = _spawn_actor(tmp_path, name, mode, go_file=go_file)
         procs.append(proc)
         return proc
-    def finish(proc):
-        out, err = proc.communicate(timeout=12)
-        assert proc.returncode == 0, (out, err)
     try:
-        first = spawn("A", late_outcome)
-        _wait(lambda: (tmp_path / "A.ready").exists())
-        (tmp_path / "go").write_text("go")
-        _wait(lambda: (tmp_path / "A.entered").exists())
+        first = spawn("A", late_outcome, "A.go")
+        second = spawn("B", "confirmed", "B.go")
+        actors = {"A": first, "B": second}
+        _wait_for_actors(
+            lambda: (tmp_path / "A.ready").exists() and (tmp_path / "B.ready").exists(),
+            procs=actors, stage="A.ready and B.ready", timeout=_ACTOR_READY_TIMEOUT,
+        )
+        assert json.loads((tmp_path / "A.ready").read_text()) == {"feishu_ws": True, "config_scope": True}
+        assert json.loads((tmp_path / "B.ready").read_text()) == {"feishu_ws": True, "config_scope": True}
+        (tmp_path / "A.go").write_text("go")
+        _wait_for_actors(
+            lambda: (tmp_path / "A.entered").exists(),
+            procs=actors, stage="A.entered", timeout=_ACTOR_BUSINESS_TIMEOUT,
+        )
+        assert not (tmp_path / "B.entered").exists()
         with sqlite3.connect(store.path) as conn:
             conn.execute("UPDATE bot_reply_outbox SET updated_at=?",
                          ((datetime.now(timezone.utc) - timedelta(seconds=301)).isoformat(),))
-        second = spawn("B", "confirmed")
-        _wait(lambda: (tmp_path / "B.entered").exists())
+        (tmp_path / "B.go").write_text("go")
+        _wait_for_actors(
+            lambda: (tmp_path / "B.entered").exists(),
+            procs=actors, stage="B.entered", timeout=_ACTOR_BUSINESS_TIMEOUT,
+        )
         before = store.list_replies()[0]
         assert before["attempt_count"] == 2 and before["status"] == "delivering"
         (tmp_path / "A.release").write_text("release")
-        finish(first)
+        _finish_actor(first, name="A")
         assert store.list_replies()[0] == before
         assert store.claim_reply(channel="feishu") is None
         (tmp_path / "B.release").write_text("release")
-        finish(second)
+        _finish_actor(second, name="B")
         assert store.list_replies()[0]["status"] == "delivered"
     finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.communicate(timeout=5)
+        _cleanup_actors(procs)
 
 
 def test_four_processes_have_one_fresh_claim_winner(recovery, tmp_path):
     _, store, _ = recovery
-    procs = [subprocess.Popen([sys.executable, "-c", _ACTOR, str(tmp_path), str(n), "claim"],
-                             cwd=Path(feishu_ws.__file__).resolve().parents[3],
-                             stdout=subprocess.PIPE, stderr=subprocess.PIPE) for n in range(4)]
+    procs = [_spawn_actor(tmp_path, str(n), "claim", go_file="go") for n in range(4)]
+    actors = {str(n): proc for n, proc in enumerate(procs)}
     try:
-        _wait(lambda: all((tmp_path / (str(n) + ".ready")).exists() for n in range(4)))
+        _wait_for_actors(
+            lambda: all((tmp_path / f"{n}.ready").exists() for n in range(4)),
+            procs=actors, stage="0..3.ready", timeout=_ACTOR_READY_TIMEOUT,
+        )
+        for n in range(4):
+            assert json.loads((tmp_path / f"{n}.ready").read_text()) == {"feishu_ws": False, "config_scope": False}
         (tmp_path / "go").write_text("go")
-        for proc in procs:
-            out, err = proc.communicate(timeout=12)
-            assert proc.returncode == 0, (out, err)
-        rows = [json.loads((tmp_path / (str(n) + ".json")).read_text()) for n in range(4)]
+        for n, proc in enumerate(procs):
+            _finish_actor(proc, name=str(n))
+        rows = [json.loads((tmp_path / f"{n}.json").read_text()) for n in range(4)]
         assert sum(row is not None for row in rows) == 1
         assert store.list_replies()[0]["attempt_count"] == 1
     finally:
-        for proc in procs:
-            if proc.poll() is None:
-                proc.terminate()
-                proc.communicate(timeout=5)
+        _cleanup_actors(procs)
+
+
+@pytest.mark.parametrize(
+    ("actor", "stage", "code", "expected_rc", "expected_output"),
+    [
+        ("A", "A.ready", "import sys; sys.stderr.write('synthetic actor boom\\n'); sys.exit(7)", 7, "synthetic actor boom"),
+        ("B", "B.entered", "print('early-exit')", 0, "early-exit"),
+    ],
+)
+def test_wait_for_actors_reports_unexpected_exit_on_first_poll(
+    actor, stage, code, expected_rc, expected_output,
+):
+    proc = subprocess.Popen(
+        [sys.executable, *(["-B"] if sys.dont_write_bytecode else []), "-c", code],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        proc.wait(timeout=10)
+        with pytest.raises(AssertionError) as exc:
+            _wait_for_actors(lambda: False, procs={actor: proc}, stage=stage, timeout=0.0)
+        msg = str(exc.value)
+        assert f"exited unexpectedly during {stage}" in msg
+        assert f"actor={actor}" in msg
+        assert f"returncode={expected_rc}" in msg
+        assert expected_output in msg
+    finally:
+        _cleanup_actors([proc])
+
+
+def test_actor_diagnostics_cover_running_timeout_and_nonzero_finish():
+    hung = subprocess.Popen(
+        [sys.executable, *(["-B"] if sys.dont_write_bytecode else []), "-c", "import time; time.sleep(5)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    failed = subprocess.Popen(
+        [sys.executable, *(["-B"] if sys.dont_write_bytecode else []), "-c",
+         "import sys; sys.stderr.write('finish boom\\n'); sys.exit(9)"],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+    )
+    try:
+        with pytest.raises(AssertionError) as timeout_exc:
+            _wait_for_actors(lambda: False, procs={"C": hung}, stage="C.entered", timeout=0.0)
+        timeout_msg = str(timeout_exc.value)
+        assert "timed out waiting for C.entered" in timeout_msg
+        assert "actor=C" in timeout_msg and "state=running" in timeout_msg
+        with pytest.raises(AssertionError) as finish_exc:
+            _finish_actor(failed, name="D")
+        finish_msg = str(finish_exc.value)
+        assert "actor=D" in finish_msg and "returncode=9" in finish_msg and "finish boom" in finish_msg
+    finally:
+        _cleanup_actors([hung, failed])
