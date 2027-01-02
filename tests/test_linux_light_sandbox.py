@@ -866,12 +866,62 @@ def test_zero_exit_without_regular_result_writes_diagnostic(tmp_path, invalid):
 
 def test_real_codex_loopback_provider_smoke(tmp_path, capsys):
     binary, sandbox = _real_codex_smoke_tools()
+    # Deny host fseventsd / SystemConfiguration Mach lookups so codex neither blocks on
+    # parallel-test fseventsd contention nor routes loopback/plugin sync via a host proxy.
+    deny_mach_rules = (
+        '(deny mach-lookup'
+        ' (global-name "com.apple.FSEvents")'
+        ' (local-name "com.apple.FSEvents")'
+        ' (global-name "com.apple.SystemConfiguration.configd"))'
+    )
+    deny_all_net_profile = f'(version 1)(allow default)(deny network-outbound){deny_mach_rules}'
+    version = subprocess.run(
+        [sandbox, '-p', deny_all_net_profile, binary, '--version'],
+        capture_output=True, text=True, check=True,
+    ).stdout.strip()
+    # Warm the real `codex exec` runtime (Mach-O page-in, tokio/SQLite/app_server init)
+    # in an isolated no-network sandbox before timing worker_entry's loopback POST smoke.
+    # Omitting OPENAI_API_KEY terminates cleanly at turn start with zero retries.
+    with tempfile.TemporaryDirectory(prefix='om-warm-', dir='/tmp') as warm_dir:
+        warm_root = Path(warm_dir)
+        for subdir in ('home', 'codex', 'tmp'):
+            (warm_root / subdir).mkdir(mode=0o700, parents=True, exist_ok=True)
+        warm_env = {
+            'HOME': str(warm_root / 'home'),
+            'CODEX_HOME': str(warm_root / 'codex'),
+            'CODEX_SQLITE_HOME': str(warm_root / 'codex'),
+            'TMPDIR': str(warm_root / 'tmp'),
+            'PATH': '/usr/local/bin:/usr/bin:/bin',
+            'LC_ALL': 'C',
+            'RUST_BACKTRACE': '0',
+        }
+        subprocess.run(
+            [
+                sandbox, '-p', deny_all_net_profile, binary, 'exec',
+                '-c', 'model_provider="omprod"',
+                '-c', 'model_providers.omprod={name="OM Warmup",base_url="http://127.0.0.1:1/v1",env_key="OPENAI_API_KEY",wire_api="responses",request_max_retries=0,stream_max_retries=0,supports_websockets=false}',
+                *baseline.PINNED_CODEX_BASELINE_FLAGS, '--skip-git-repo-check',
+                '--sandbox', 'read-only', '--model', 'deepseek-chat', '-',
+            ],
+            input=b'warmup',
+            env=warm_env,
+            cwd=warm_dir,
+            capture_output=True,
+            timeout=20,
+        )
+    # Restrict loopback strictly to worker_entry's allowed bridge ports (18440-18447).
+    bridge_port_rules = ''.join(
+        f'(allow network-outbound (remote ip "localhost:{port}"))' for port in range(18440, 18448)
+    )
+    sandbox_profile = (
+        f'(version 1)(allow default)(deny network-outbound){bridge_port_rules}{deny_mach_rules}'
+    )
     with tempfile.TemporaryDirectory(prefix='om-real-', dir='/tmp') as short:
         directory = Path(short)
         args = _stage_worker(directory, '')
         runtime_path = args['input_dir'] / 'runtime.json'
         runtime = json.loads(runtime_path.read_bytes())
-        runtime['codex_argv'] = [sandbox, '-p', '(version 1)(allow default)(deny network-outbound)(allow network-outbound (remote ip "localhost:*"))',
+        runtime['codex_argv'] = [sandbox, '-p', sandbox_profile,
             binary, 'exec', *baseline.PINNED_CODEX_BASELINE_FLAGS, '--skip-git-repo-check',
             '--sandbox', 'read-only', '--output-schema', 'schema', '--output-last-message', 'result',
             '--model', 'deepseek-chat', '-']
@@ -880,16 +930,18 @@ def test_real_codex_loopback_provider_smoke(tmp_path, capsys):
         from http.server import BaseHTTPRequestHandler
         import socketserver
         seen = []
-        start = time.monotonic()
+        start_box = [0.0]
         class Handler(BaseHTTPRequestHandler):
             def do_POST(self):
                 self.rfile.read(int(self.headers.get('Content-Length', 0)))
-                seen.append((self.path, self.headers.get('Upgrade'), time.monotonic()-start))
+                seen.append((self.path, self.headers.get('Upgrade'), time.monotonic() - start_box[0]))
                 body = b'{"error":{"message":"synthetic-stop","type":"diag"}}'
                 self.send_response(400)
                 self.send_header('Content-Length', str(len(body)))
+                self.send_header('Connection', 'close')
                 self.end_headers()
                 self.wfile.write(body)
+                self.wfile.flush()
             def log_message(self, *args):
                 pass
         class Server(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
@@ -897,12 +949,13 @@ def test_real_codex_loopback_provider_smoke(tmp_path, capsys):
         socket_path = directory / 'model.sock'
         args['socket_path'] = socket_path
         with Server(str(socket_path), Handler) as server:
-            thread = threading.Thread(target=server.serve_forever, daemon=True)
+            thread = threading.Thread(target=server.serve_forever, kwargs={'poll_interval': 0.05}, daemon=True)
             thread.start()
             command = [sys.executable, '-I', '-B', str(Path(worker_entry.__file__).resolve())]
             for option, value in args.items():
                 command.extend(['--'+option.replace('_', '-').replace('socket-path','socket'), str(value)])
             try:
+                start_box[0] = time.monotonic()
                 proc = subprocess.run(command, capture_output=True, timeout=8)
             finally:
                 server.shutdown()
@@ -915,7 +968,6 @@ def test_real_codex_loopback_provider_smoke(tmp_path, capsys):
         assert diag['bridge_accepted_conns'] == 1 and diag['bridge_uds_errors'] == 0
         assert diag['bridge_forwarded_bytes'] > 0
         with capsys.disabled():
-            version = subprocess.run([binary, '--version'], capture_output=True, text=True, check=True).stdout.strip()
             print(f'REAL_CODEX_SMOKE: {version}; POST /v1/responses in {seen[0][2]:.3f}s; Upgrade=None; OS denies all non-loopback outbound')
 
 

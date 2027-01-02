@@ -7,6 +7,9 @@ PYTHON := $(SELECTED_PYTHON)
 test:
 	$(PYTHON) -m pytest
 
+test-fast:
+	$(PYTHON) -m pytest -m "not benchmark and not historical_upgrade"
+
 test-all: test
 
 smoke:

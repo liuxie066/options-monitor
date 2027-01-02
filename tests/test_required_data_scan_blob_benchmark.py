@@ -7,6 +7,8 @@ import pytest
 
 from scripts import benchmark_required_data_scan_blobs as benchmark
 
+pytestmark = pytest.mark.benchmark
+
 
 def test_checked_in_metadata_and_fixture_are_independently_pinned() -> None:
     raw = benchmark.FIXTURE_PATH.read_bytes()

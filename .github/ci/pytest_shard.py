@@ -1,4 +1,4 @@
-"""Opt-in CI file sharding with fail-closed collection/execution receipts."""
+"""Opt-in CI file sharding with deterministic LPT packing and fail-closed receipts."""
 
 from __future__ import annotations
 
@@ -12,7 +12,15 @@ from pathlib import Path
 
 import pytest
 
-from regression_manifest import shard_for
+from regression_manifest import (
+    ALGORITHM_VERSION,
+    DEFAULT_WEIGHTS_PATH,
+    VALID_HEAVY_LAYERS,
+    assign_shards,
+    layers_for_file,
+    load_duration_weights,
+    weights_fingerprint,
+)
 
 
 class DurationDiagnostics:
@@ -84,7 +92,7 @@ class DurationDiagnostics:
             runner_image={key: os.environ.get(key, "unknown")
                           for key in ("ImageOS", "ImageVersion")},
             xdist_workers=owner.config.getoption("numprocesses", default=0) or 0,
-            algorithm_version="file-hash-v1", wall_seconds=wall,
+            algorithm_version=ALGORITHM_VERSION, wall_seconds=wall,
             samples=self.samples, complete=not self.errors, errors=sorted(self.errors),
         )
         path.write_text(json.dumps(payload, allow_nan=False) + "\n")
@@ -104,6 +112,27 @@ def pytest_addoption(parser):
     group.addoption("--ci-shard-count", type=int, default=8)
     group.addoption("--ci-manifest")
     group.addoption("--ci-revision")
+    group.addoption("--ci-weights", default=None)
+    group.addoption("--ci-skip-layer", action="append", default=None)
+
+
+def _validated_skip_layers(raw_layers) -> tuple[str, ...]:
+    if not raw_layers:
+        return ()
+    seen = set()
+    for layer in raw_layers:
+        if not isinstance(layer, str) or layer not in VALID_HEAVY_LAYERS:
+            raise pytest.UsageError(f"unsupported ci skip layer: {layer!r}")
+        seen.add(layer)
+    return tuple(sorted(seen))
+
+
+def _load_configured_weights(weights_opt) -> dict[str, float]:
+    target = DEFAULT_WEIGHTS_PATH if not weights_opt else Path(weights_opt)
+    try:
+        return load_duration_weights(target)
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
 
 
 def pytest_configure(config):
@@ -120,18 +149,35 @@ def pytest_configure(config):
             or config.option.deselect or config.option.ignore or config.option.ignore_glob
             or config.option.collectonly or config.getoption("lf", default=False)):
         raise pytest.UsageError("ci shards require unfiltered automatic discovery")
-    config.pluginmanager.register(ShardReceipt(config, shard, count), "ci-shard-receipt")
+    skip_layers = _validated_skip_layers(config.getoption("ci_skip_layer", default=None))
+    weights = _load_configured_weights(config.getoption("ci_weights", default=None))
+    config.pluginmanager.register(
+        ShardReceipt(config, shard, count, weights=weights, skip_layers=skip_layers),
+        "ci-shard-receipt",
+    )
 
 
 class ShardReceipt:
-    def __init__(self, config, shard, count):
+    def __init__(self, config, shard, count, *, weights=None, skip_layers=()):
         self.config = config
         self.shard = shard
         self.count = count
+        if weights is None:
+            weights_opt = config.getoption("ci_weights", default=None)
+            self.weights = load_duration_weights(
+                DEFAULT_WEIGHTS_PATH if not weights_opt else Path(weights_opt)
+            )
+        else:
+            self.weights = dict(weights)
+        self.weights_sha256 = weights_fingerprint(self.weights)
+        self.skip_layers = tuple(sorted(set(skip_layers)))
         self.collected = None
+        self.target = None
+        self.skipped = []
         self.selected = []
         self.completed = []
         self.errors = []
+        self.collection_errors = []
         self.workers = 0
         self.diagnostics = None
         if not hasattr(config, "workeroutput") and os.environ.get("CI_DURATION_DIAGNOSTICS") == "1":
@@ -151,10 +197,53 @@ class ShardReceipt:
     @pytest.hookimpl(trylast=True)
     def pytest_collection_modifyitems(self, items):
         self.collected = sorted(item.nodeid for item in items)
-        selected, other = [], []
+        if len(self.collected) != len(set(self.collected)):
+            self.collection_errors.append("duplicate collected nodeids")
+
+        target_items = []
+        skipped_items = []
         for item in items:
-            (selected if shard_for(item.nodeid, self.count) == self.shard else other).append(item)
+            filename = item.nodeid.split("::", 1)[0]
+            allowlisted_layers = layers_for_file(filename)
+            marked_layers = frozenset(
+                layer for layer in VALID_HEAVY_LAYERS
+                if item.get_closest_marker(layer) is not None
+            )
+            unauthorized = marked_layers - allowlisted_layers
+            if unauthorized:
+                self.collection_errors.append(
+                    f"unauthorized heavy-layer marker {sorted(unauthorized)} on {item.nodeid}"
+                )
+            missing = allowlisted_layers - marked_layers
+            if missing:
+                self.collection_errors.append(
+                    f"missing heavy-layer marker {sorted(missing)} on {item.nodeid}"
+                )
+            if (
+                allowlisted_layers
+                and not missing
+                and not unauthorized
+                and any(layer in self.skip_layers for layer in allowlisted_layers)
+            ):
+                skipped_items.append(item)
+            else:
+                target_items.append(item)
+
+        self.skipped = sorted(item.nodeid for item in skipped_items)
+        self.target = sorted(item.nodeid for item in target_items)
+        assignment = assign_shards(self.target, self.count, weights=self.weights)
+
+        selected = []
+        other = list(skipped_items)
+        for item in target_items:
+            filename = item.nodeid.split("::", 1)[0]
+            if assignment[filename] == self.shard:
+                selected.append(item)
+            else:
+                other.append(item)
         self.selected = sorted(item.nodeid for item in selected)
+        if self.collection_errors:
+            self.errors.extend(self.collection_errors)
         items[:] = selected
         self.config.hook.pytest_deselected(items=other)
 
@@ -184,6 +273,31 @@ class ShardReceipt:
         elif (self.collected, self.selected) != (full, selected):
             self.errors.append("workers disagree on collection")
 
+        if "ci_collection_target" not in workeroutput:
+            self.errors.append("worker omitted target collection receipt")
+            return
+        target_meta = workeroutput.get("ci_collection_target")
+        if (
+            not isinstance(target_meta, tuple)
+            or len(target_meta) != 3
+            or not isinstance(target_meta[0], list)
+            or not isinstance(target_meta[1], list)
+            or not isinstance(target_meta[2], list)
+            or not all(isinstance(item, str) for item in target_meta[0])
+            or not all(isinstance(item, str) for item in target_meta[1])
+            or not all(isinstance(item, str) for item in target_meta[2])
+        ):
+            self.errors.append("worker reported malformed target receipt")
+            return
+        target, skipped, col_errors = target_meta
+        if self.target is None:
+            self.target, self.skipped = target, skipped
+        elif (self.target, self.skipped) != (target, skipped):
+            self.errors.append("workers disagree on target collection")
+        for msg in col_errors:
+            if msg not in self.errors:
+                self.errors.append(msg)
+
     @pytest.hookimpl(trylast=True)
     def pytest_sessionfinish(self, session, exitstatus):
         if self.diagnostics is not None:
@@ -194,19 +308,36 @@ class ShardReceipt:
                 _diagnostic_warning()
         if hasattr(self.config, "workeroutput"):
             self.config.workeroutput["ci_collection"] = (self.collected, self.selected)
+            self.config.workeroutput["ci_collection_target"] = (
+                self.target if self.target is not None else [],
+                self.skipped,
+                list(self.collection_errors),
+            )
             return
         expected_workers = self.config.getoption("numprocesses", default=0) or 0
         if self.workers != expected_workers:
             self.errors.append("missing worker receipts")
-        if not self.collected or sorted(self.completed) != self.selected:
+        # Under xdist (expected_workers > 0), every worker must report ci_collection_target;
+        # never backfill missing target receipts even when skip_layers is empty.
+        if expected_workers == 0 and self.target is None and self.collected is not None and not self.skip_layers:
+            self.target = list(self.collected)
+            self.skipped = []
+        if not self.collected or not self.target or sorted(self.completed) != self.selected:
             self.errors.append("collection or execution incomplete")
         if self.errors:
             session.exitstatus = pytest.ExitCode.TESTS_FAILED
         receipt = dict(
             shard=self.shard, count=self.count,
             revision=self.config.getoption("ci_revision"),
-            collected=self.collected, selected=self.selected,
-            completed=self.completed, errors=self.errors,
+            algorithm_version=ALGORITHM_VERSION,
+            weights_sha256=self.weights_sha256,
+            skipped_layers=list(self.skip_layers),
+            collected=self.collected,
+            target=self.target,
+            skipped=self.skipped,
+            selected=self.selected,
+            completed=self.completed,
+            errors=self.errors,
             exitstatus=int(session.exitstatus),
         )
         path = Path(self.config.getoption("ci_manifest"))

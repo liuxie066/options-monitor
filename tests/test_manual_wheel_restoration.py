@@ -3,6 +3,9 @@ from collections import defaultdict
 from copy import deepcopy
 from dataclasses import replace
 from datetime import datetime, timezone
+from pathlib import Path
+import shutil
+import sqlite3
 from threading import Event
 
 import pytest
@@ -44,35 +47,78 @@ def _view(repo, config, *, complete=False, observation=None, now=NOW):
         capacity_observation=_capacity(repo, now) if observation is None else observation, combo_mode="confirm")
 
 
-@pytest.fixture
-def restoration_scope(tmp_path, monkeypatch):
-    initial = _ms("2026-09-28T00:00:00Z")
-    monkeypatch.setattr("time.time", lambda: initial / 1000)
-    repo, config, _ = _meituan_repo(tmp_path, call_contracts=3)
-    view = _view(repo, config, complete=True, now=initial)
-    multi = next(row for row in view["rows"] if row["contracts_open"] == 3)
-    branches = sorted(candidate["wheel_branch_id"] for candidate in multi["candidates"])
-    selected = tuple(branches[:3])
-    api.apply_trade_attribution(repo, account="lx", market="hk", config=config,
-        execution_key=multi["execution_key"], candidate_id="wheel-multi:" + canonical_sha256(sorted(selected))[:24],
-        expected_input_hash=multi["input_hash"], request_id="original:multi", actor="test:operator",
-        combo_evidence=EVIDENCE, capacity_observation=_capacity(repo, initial), combo_mode="confirm", manual=True,
-        wheel_branch_ids=selected)
-    for name, stamp, branch in (("prior-single", "2026-09-29T00:00:00Z", branches[3]),
-                                ("new-later", "2026-10-06T07:34:03Z", branches[4])):
-        instant = _ms(stamp) + 1000
-        monkeypatch.setattr("time.time", lambda instant=instant: instant / 1000)
-        execution, _ = _ingest(repo, config, tmp_path, deal_id=name, occurred_at=stamp)
-        row = next(row for row in _view(repo, config, complete=True, now=instant)["rows"]
-                   if row["execution_key"] == execution)
+def _rebind_paths(value, src: str, dst: str):
+    if isinstance(value, str):
+        return value.replace(src, dst)
+    if isinstance(value, Path):
+        return Path(str(value).replace(src, dst))
+    if isinstance(value, list):
+        return [_rebind_paths(item, src, dst) for item in value]
+    if isinstance(value, tuple):
+        return tuple(_rebind_paths(item, src, dst) for item in value)
+    if isinstance(value, dict):
+        return {k: _rebind_paths(v, src, dst) for k, v in value.items()}
+    return value
+
+
+def _checkpoint_sqlite_tree(root: Path) -> None:
+    for db_file in sorted(root.rglob("*.sqlite3")):
+        conn = sqlite3.connect(str(db_file))
+        try:
+            conn.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+        finally:
+            conn.close()
+
+
+@pytest.fixture(scope="module")
+def _restoration_scope_template(tmp_path_factory):
+    template_root = tmp_path_factory.mktemp("manual-wheel-restoration-template")
+    mp = pytest.MonkeyPatch()
+    try:
+        initial = _ms("2026-09-28T00:00:00Z")
+        mp.setattr("time.time", lambda: initial / 1000)
+        repo, config, _ = _meituan_repo(template_root, call_contracts=3)
+        view = _view(repo, config, complete=True, now=initial)
+        multi = next(row for row in view["rows"] if row["contracts_open"] == 3)
+        branches = sorted(candidate["wheel_branch_id"] for candidate in multi["candidates"])
+        selected = tuple(branches[:3])
         api.apply_trade_attribution(repo, account="lx", market="hk", config=config,
-            execution_key=execution, candidate_id="wheel:" + branch, expected_input_hash=row["input_hash"],
-            request_id="original:" + name, actor="test:operator", combo_evidence=EVIDENCE,
-            capacity_observation=_capacity(repo, instant), combo_mode="confirm", manual=True)
+            execution_key=multi["execution_key"], candidate_id="wheel-multi:" + canonical_sha256(sorted(selected))[:24],
+            expected_input_hash=multi["input_hash"], request_id="original:multi", actor="test:operator",
+            combo_evidence=EVIDENCE, capacity_observation=_capacity(repo, initial), combo_mode="confirm", manual=True,
+            wheel_branch_ids=selected)
+        for name, stamp, branch in (("prior-single", "2026-09-29T00:00:00Z", branches[3]),
+                                    ("new-later", "2026-10-06T07:34:03Z", branches[4])):
+            instant = _ms(stamp) + 1000
+            mp.setattr("time.time", lambda instant=instant: instant / 1000)
+            execution, _ = _ingest(repo, config, template_root, deal_id=name, occurred_at=stamp)
+            row = next(row for row in _view(repo, config, complete=True, now=instant)["rows"]
+                       if row["execution_key"] == execution)
+            api.apply_trade_attribution(repo, account="lx", market="hk", config=config,
+                execution_key=execution, candidate_id="wheel:" + branch, expected_input_hash=row["input_hash"],
+                request_id="original:" + name, actor="test:operator", combo_evidence=EVIDENCE,
+                capacity_observation=_capacity(repo, instant), combo_mode="confirm", manual=True)
+        mp.setattr("time.time", lambda: NOW / 1000)
+        original = [row for row in api.read_trade_attribution_facts(repo, account="lx") if row["contracts_open"]]
+        assert len(original) == 3 and all(row["origin"] == "manual" for row in original)
+        conflict = _conflict(repo, _view(repo, config, complete=True), keys=tuple(row["execution_key"] for row in original))
+        db_relpath = Path(repo.db_path).resolve().relative_to(template_root.resolve())
+        _checkpoint_sqlite_tree(template_root)
+        return template_root.resolve(), db_relpath, deepcopy(config), deepcopy(original), deepcopy(conflict)
+    finally:
+        mp.undo()
+
+
+@pytest.fixture
+def restoration_scope(tmp_path, monkeypatch, _restoration_scope_template):
+    template_root, db_relpath, template_config, template_original, template_conflict = _restoration_scope_template
+    work_root = (tmp_path / "restoration_work").resolve()
+    shutil.copytree(template_root, work_root)
     monkeypatch.setattr("time.time", lambda: NOW / 1000)
-    original = [row for row in api.read_trade_attribution_facts(repo, account="lx") if row["contracts_open"]]
-    assert len(original) == 3 and all(row["origin"] == "manual" for row in original)
-    conflict = _conflict(repo, _view(repo, config, complete=True), keys=tuple(row["execution_key"] for row in original))
+    repo = SQLiteOptionPositionsRepository(work_root / db_relpath)
+    config = _rebind_paths(deepcopy(template_config), str(template_root), str(work_root))
+    original = _rebind_paths(deepcopy(template_original), str(template_root), str(work_root))
+    conflict = deepcopy(template_conflict)
     return repo, config, original, conflict
 
 

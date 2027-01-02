@@ -17,14 +17,38 @@ manifest = importlib.util.module_from_spec(SPEC)
 SPEC.loader.exec_module(manifest)
 
 
-def _receipts():
-    full = sorted(f"tests/test_{i}.py::test_value[{j}]" for i in range(24) for j in range(2))
+def _receipts(
+    *,
+    weights: dict[str, float] | None = None,
+    skipped_layers: tuple[str, ...] = (),
+    full: list[str] | None = None,
+    count: int = 4,
+):
+    resolved_weights = (
+        manifest.load_duration_weights() if weights is None else dict(weights)
+    )
+    weights_sha = manifest.weights_fingerprint(resolved_weights)
+    all_nodes = (
+        sorted(f"tests/test_{i}.py::test_value[{j}]" for i in range(24) for j in range(2))
+        if full is None
+        else sorted(full)
+    )
+    skipped_layers_sorted = sorted(skipped_layers)
+    skipped_nodes = sorted(n for n in all_nodes if manifest.file_in_layers(n, skipped_layers_sorted))
+    target_nodes = sorted(n for n in all_nodes if not manifest.file_in_layers(n, skipped_layers_sorted))
+    assignment = manifest.assign_shards(target_nodes, count, weights=resolved_weights)
     return [dict(
-        shard=i, count=4, revision="abc", collected=full,
-        selected=[n for n in full if manifest.shard_for(n, 4) == i],
-        completed=[n for n in full if manifest.shard_for(n, 4) == i],
+        shard=i, count=count, revision="abc",
+        algorithm_version=manifest.ALGORITHM_VERSION,
+        weights_sha256=weights_sha,
+        skipped_layers=list(skipped_layers_sorted),
+        collected=all_nodes,
+        target=target_nodes,
+        skipped=skipped_nodes,
+        selected=[n for n in target_nodes if assignment[n.split("::", 1)[0]] == i],
+        completed=[n for n in target_nodes if assignment[n.split("::", 1)[0]] == i],
         exitstatus=0, errors=[],
-    ) for i in range(4)]
+    ) for i in range(count)]
 
 
 def test_union_covers_each_collected_case_once_and_preserves_files():
@@ -38,6 +62,8 @@ def test_union_covers_each_collected_case_once_and_preserves_files():
 @pytest.mark.parametrize("damage", [
     "missing_shard", "duplicate_shard", "missing_test", "duplicate_test", "wrong_revision",
     "different_collection", "worker_crash", "failed_test", "wrong_assignment", "empty_collection",
+    "wrong_algorithm", "wrong_weights_sha", "unauthorized_skip_layer", "spoofed_skipped_node",
+    "tampered_target",
 ])
 def test_union_rejects_incomplete_or_wrong_evidence(damage):
     receipts = copy.deepcopy(_receipts())
@@ -62,12 +88,24 @@ def test_union_rejects_incomplete_or_wrong_evidence(damage):
         first["selected"].pop()
     elif damage == "empty_collection":
         first["collected"] = []
+    elif damage == "wrong_algorithm":
+        first["algorithm_version"] = "file-hash-v1"
+    elif damage == "wrong_weights_sha":
+        first["weights_sha256"] = "0" * 64
+    elif damage == "unauthorized_skip_layer":
+        for receipt in receipts:
+            receipt["skipped_layers"] = ["benchmark"]
+    elif damage == "spoofed_skipped_node":
+        first["skipped"] = [first["selected"][0]]
+    elif damage == "tampered_target":
+        first["target"] = first["target"][:-1]
     with pytest.raises(ValueError):
         manifest.verify(receipts, count=4, revision="abc")
 
 
-def _run(tmp_path, shard, count=2, extra=()):
-    receipt = tmp_path / f"receipt-{shard}.json"
+def _run(tmp_path, shard, count=2, extra=(), *, receipt_dir=None):
+    out_dir = tmp_path if receipt_dir is None else Path(receipt_dir)
+    receipt = out_dir / f"receipt-{shard}.json"
     env = {**os.environ, "PYTHONPATH": str(CI), "PYTEST_ADDOPTS": ""}
     result = subprocess.run([
         sys.executable, "-m", "pytest", "-q", "-n", "2", "--dist", "loadfile",
@@ -123,20 +161,24 @@ def test_shard_refuses_filtered_discovery(tmp_path):
     assert receipt is None
 
 
-@pytest.mark.parametrize("event,plan,checks,regression,required,success", [
-    ("pull_request", "skipped", "success", "success", "true", True),
-    ("pull_request", "skipped", "success", "failure", "true", False),
-    ("pull_request", "skipped", "success", "cancelled", "true", False),
-    ("pull_request", "skipped", "success", "skipped", "true", False),
-    ("pull_request", "skipped", "failure", "success", "true", False),
-    ("push", "success", "success", "skipped", "false", True),
-    ("push", "success", "success", "success", "true", True),
-    ("push", "failure", "success", "skipped", "false", False),
-    ("push", "skipped", "success", "skipped", "false", False),
-    ("push", "success", "success", "skipped", "true", False),
+@pytest.mark.parametrize("event,plan,checks,regression,success", [
+    ("pull_request", "skipped", "success", "success", True),
+    ("pull_request", "skipped", "success", "failure", False),
+    ("pull_request", "skipped", "success", "cancelled", False),
+    ("pull_request", "skipped", "success", "skipped", False),
+    ("pull_request", "skipped", "failure", "success", False),
+    ("push", "success", "success", "success", True),
+    ("push", "success", "success", "skipped", False),
+    ("push", "success", "success", "failure", False),
+    ("push", "success", "success", "cancelled", False),
+    ("push", "failure", "success", "skipped", False),
+    ("push", "skipped", "success", "skipped", False),
+    ("workflow_call", "success", "success", "success", True),
+    ("workflow_call", "success", "success", "skipped", False),
+    ("workflow_call", "failure", "success", "skipped", False),
 ])
 def test_actual_required_gate_shell_rejects_failed_or_cancelled_dependencies(
-    event, plan, checks, regression, required, success,
+    event, plan, checks, regression, success,
 ):
     import yaml
 
@@ -145,7 +187,6 @@ def test_actual_required_gate_shell_rejects_failed_or_cancelled_dependencies(
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", command], env={
         **os.environ, "EVENT_NAME": event, "PLAN_RESULT": plan,
         "CHECKS_RESULT": checks, "REGRESSION_RESULT": regression,
-        "REGRESSION_REQUIRED": required,
     }, capture_output=True, text=True, timeout=5)
     assert (result.returncode == 0) is success
 
@@ -160,7 +201,6 @@ def test_actual_required_gate_shell_succeeds_for_release_without_retired_bundle_
     result = subprocess.run(["bash", "-e", "-o", "pipefail", "-c", step["run"]], env={
         **os.environ, "EVENT_NAME": "push", "PLAN_RESULT": "success",
         "CHECKS_RESULT": "success", "REGRESSION_RESULT": "success",
-        "REGRESSION_REQUIRED": "true",
     }, capture_output=True, text=True, timeout=5)
     assert result.returncode == 0, result.stderr
 
@@ -200,16 +240,97 @@ def test_pytest_testnodedown_preserves_normal_and_disagreement_paths():
     from types import SimpleNamespace
 
     owner = _plugin().ShardReceipt(SimpleNamespace(getoption=lambda key, default=None: default), 0, 1)
-    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "b"], ["a"])}), None)
-    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "b"], ["a"])}), None)
+    valid_payload = {
+        "ci_collection": (["a", "b"], ["a"]),
+        "ci_collection_target": (["a", "b"], [], []),
+    }
+    owner.pytest_testnodedown(SimpleNamespace(workeroutput=valid_payload), None)
+    owner.pytest_testnodedown(SimpleNamespace(workeroutput=valid_payload), None)
     assert owner.workers == 2
     assert owner.errors == []
     assert owner.collected == ["a", "b"]
+    assert owner.target == ["a", "b"]
+    assert owner.skipped == []
     assert owner.selected == ["a"]
 
-    owner.pytest_testnodedown(SimpleNamespace(workeroutput={"ci_collection": (["a", "c"], ["a"])}), None)
+    owner.pytest_testnodedown(
+        SimpleNamespace(
+            workeroutput={
+                "ci_collection": (["a", "c"], ["a"]),
+                "ci_collection_target": (["a", "c"], [], []),
+            },
+        ),
+        None,
+    )
     assert owner.workers == 3
-    assert owner.errors == ["workers disagree on collection"]
+    assert "workers disagree on collection" in owner.errors
+    assert "workers disagree on target collection" in owner.errors
+
+
+@pytest.mark.parametrize("skip_layers", [(), ("benchmark",)])
+@pytest.mark.parametrize("omission_mode", ["all_missing", "single_missing"])
+def test_pytest_testnodedown_requires_ci_collection_target_for_every_xdist_worker(
+    tmp_path, skip_layers, omission_mode,
+):
+    from types import SimpleNamespace
+
+    manifest_path = tmp_path / "manifest.json"
+    options = dict(ci_revision="abc", ci_manifest=str(manifest_path), numprocesses=2)
+    config = SimpleNamespace(getoption=lambda key, default=None: options.get(key, default))
+    owner = _plugin().ShardReceipt(config, 0, 1, skip_layers=skip_layers)
+
+    valid_output = {
+        "ci_collection": (["tests/test_a.py::test_1"], ["tests/test_a.py::test_1"]),
+        "ci_collection_target": (["tests/test_a.py::test_1"], [], []),
+    }
+    missing_target_output = {
+        "ci_collection": (["tests/test_a.py::test_1"], ["tests/test_a.py::test_1"]),
+    }
+
+    if omission_mode == "all_missing":
+        owner.pytest_testnodedown(SimpleNamespace(workeroutput=missing_target_output), None)
+        owner.pytest_testnodedown(SimpleNamespace(workeroutput=missing_target_output), None)
+    else:
+        owner.pytest_testnodedown(SimpleNamespace(workeroutput=valid_output), None)
+        owner.pytest_testnodedown(SimpleNamespace(workeroutput=missing_target_output), None)
+
+    owner.completed = ["tests/test_a.py::test_1"]
+    session = SimpleNamespace(exitstatus=0)
+    owner.pytest_sessionfinish(session, 0)
+
+    assert session.exitstatus == pytest.ExitCode.TESTS_FAILED
+    receipt = json.loads(manifest_path.read_text(encoding="utf-8"))
+    assert "worker omitted target collection receipt" in receipt["errors"]
+    if omission_mode == "all_missing":
+        assert receipt["target"] is None
+    with pytest.raises(ValueError):
+        manifest.verify([receipt], count=1, revision="abc", expected_skipped_layers=skip_layers)
+
+
+@pytest.mark.parametrize("bad_target", [
+    None,
+    ["not-a-tuple"],
+    (["a"], []),
+    (["a"], [], [], "extra"),
+    ("not-a-list", [], []),
+    (["a"], [123], []),
+    (["a"], [], [123]),
+])
+def test_pytest_testnodedown_rejects_malformed_ci_collection_target(bad_target):
+    from types import SimpleNamespace
+
+    owner = _plugin().ShardReceipt(SimpleNamespace(getoption=lambda key, default=None: default), 0, 1)
+    owner.pytest_testnodedown(
+        SimpleNamespace(
+            workeroutput={
+                "ci_collection": (["a"], ["a"]),
+                "ci_collection_target": bad_target,
+            },
+        ),
+        None,
+    )
+    assert owner.errors == ["worker reported malformed target receipt"]
+    assert owner.target is None
 
 
 def _diagnostic_receipt(tmp_path, monkeypatch, enabled=True, worker=False):
@@ -737,3 +858,532 @@ def test_load_latest_manifests_accepts_matching_optional_run_fields_and_cli_e2e(
     )
     assert bad.returncode != 0
     assert "unexpected or mixed run_id" in bad.stderr
+
+
+def test_lpt_assign_shards_is_deterministic_balanced_and_uses_mean_for_unknown_files():
+    # Known weights mean = (100 + 20) / 2 = 60.0s
+    weights = {
+        "tests/test_heavy.py": 100.0,
+        "tests/test_light.py": 20.0,
+    }
+    nodeids = [
+        "tests/test_heavy.py::test_1",
+        "tests/test_heavy.py::test_2",
+        "tests/test_unknown_a.py::test_1",
+        "tests/test_unknown_b.py::test_1",
+        "tests/test_light.py::test_1",
+    ]
+    forward = manifest.assign_shards(nodeids, 2, weights=weights)
+    reversed_order = manifest.assign_shards(list(reversed(nodeids)), 2, weights=weights)
+    assert forward == reversed_order
+    # LPT order: heavy(100)->s0, unknown_a(60)->s1, unknown_b(60)->s1(load 120), light(20)->s0(load 120)
+    assert forward["tests/test_heavy.py"] == 0
+    assert forward["tests/test_unknown_a.py"] == 1
+    assert forward["tests/test_unknown_b.py"] == 1
+    assert forward["tests/test_light.py"] == 0
+
+    # Checked-in weights file must load cleanly and pack real 8-shard suite with tiny spread.
+    checked_in = manifest.load_duration_weights()
+    assert len(checked_in) >= 800
+    real_assignment = manifest.assign_shards([f"{f}::test_x" for f in checked_in], 8, weights=checked_in)
+    loads = [0.0] * 8
+    for filename, shard in real_assignment.items():
+        loads[shard] += checked_in[filename]
+    assert max(loads) - min(loads) < 1.0
+
+
+def test_update_duration_weights_aggregates_zips_and_json_and_rejects_invalid(tmp_path):
+    import zipfile
+
+    def _payload(shard: int, *, complete: bool = True, run_id: str = "500", revision: str = "rev1", samples=None):
+        return {
+            "schema_version": 1,
+            "revision": revision,
+            "run_id": run_id,
+            "run_attempt": "1",
+            "shard": shard,
+            "count": 2,
+            "python_version": "3.12.13",
+            "runner_os": "Linux",
+            "runner_image": {"ImageOS": "ubuntu24", "ImageVersion": "1"},
+            "xdist_workers": 4,
+            "algorithm_version": manifest.ALGORITHM_VERSION,
+            "wall_seconds": 10.0,
+            "samples": samples if samples is not None else [
+                {"nodeid": f"tests/test_{shard}.py::test_a", "phase": "setup", "duration": 1.0, "outcome": "passed"},
+                {"nodeid": f"tests/test_{shard}.py::test_a", "phase": "call", "duration": 2.0 + shard * 4.0, "outcome": "passed"},
+                {"nodeid": f"tests/test_{shard}.py::test_a", "phase": "teardown", "duration": 0.5, "outcome": "passed"},
+            ],
+            "complete": complete,
+            "errors": [] if complete else ["suite_unsuccessful"],
+        }
+
+    zip_dir = tmp_path / "zips"
+    zip_dir.mkdir()
+    for shard in range(2):
+        with zipfile.ZipFile(zip_dir / f"phase-durations-{shard}.zip", "w") as zf:
+            zf.writestr("durations.json", json.dumps(_payload(shard)))
+    out_path = tmp_path / "weights.json"
+    proc = subprocess.run(
+        [
+            sys.executable, str(CI / "regression_manifest.py"),
+            "--update-weights", str(zip_dir), "--output", str(out_path), "--expected-count", "2",
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    written = json.loads(out_path.read_text(encoding="utf-8"))
+    assert written == {
+        "schema_version": 1,
+        "source_run_id": "500",
+        "source_revision": "rev1",
+        "default_seconds": 5.5,
+        "files": {
+            "tests/test_0.py": 3.5,
+            "tests/test_1.py": 7.5,
+        },
+    }
+    assert manifest.load_duration_weights(out_path) == {"tests/test_0.py": 3.5, "tests/test_1.py": 7.5}
+
+    # Extracted durations.json layout also works.
+    json_dir = tmp_path / "jsons"
+    for shard in range(2):
+        sub = json_dir / f"phase-durations-500-1-{shard}"
+        sub.mkdir(parents=True)
+        (sub / "durations.json").write_text(json.dumps(_payload(shard)), encoding="utf-8")
+    assert manifest.aggregate_duration_weights(json_dir, expected_count=2) == written
+
+    # Incomplete shard rejected.
+    bad_incomplete = tmp_path / "bad_incomplete"
+    bad_incomplete.mkdir()
+    with zipfile.ZipFile(bad_incomplete / "phase-durations-0.zip", "w") as zf:
+        zf.writestr("durations.json", json.dumps(_payload(0, complete=False)))
+    with zipfile.ZipFile(bad_incomplete / "phase-durations-1.zip", "w") as zf:
+        zf.writestr("durations.json", json.dumps(_payload(1, complete=True)))
+    with pytest.raises(ValueError, match="incomplete"):
+        manifest.aggregate_duration_weights(bad_incomplete)
+
+    # Duplicate (nodeid, phase) across shards rejected.
+    bad_dup = tmp_path / "bad_dup"
+    bad_dup.mkdir()
+    dup_sample = [{"nodeid": "tests/test_0.py::test_a", "phase": "call", "duration": 1.0, "outcome": "passed"}]
+    for shard in range(2):
+        with zipfile.ZipFile(bad_dup / f"phase-durations-{shard}.zip", "w") as zf:
+            zf.writestr("durations.json", json.dumps(_payload(shard, samples=dup_sample)))
+    with pytest.raises(ValueError, match="duplicate"):
+        manifest.aggregate_duration_weights(bad_dup)
+
+
+@pytest.mark.parametrize("event_name,release_tag,changed_paths,expected_skipped", [
+    ("push", "", ["docs/README.md"], []),
+    ("workflow_call", "v4.6.132", ["docs/README.md"], []),
+    ("pull_request", "v4.6.132", ["docs/README.md"], []),
+    ("pull_request", "", None, []),
+    ("pull_request", "", [], []),
+    ("pull_request", "", ["unknown_root/new_file.py"], []),
+    ("pull_request", "", ["../escape.py"], []),
+    ("pull_request", "", ["pyproject.toml"], []),
+    ("pull_request", "", [".github/ci/pytest_shard.py"], []),
+    ("pull_request", "", [".github/workflows/guardrails.yml"], []),
+    ("pull_request", "", ["tests/conftest.py"], []),
+    ("pull_request", "", ["requirements/dev.txt"], []),
+    ("pull_request", "", ["Makefile"], []),
+    ("pull_request", "", ["src/application/bot/runtime.py", "tests/test_bot_conversation_memory.py"], ["benchmark", "historical_upgrade"]),
+    ("pull_request", "", ["src/interfaces/cli/specs/accounts_config.py"], ["benchmark", "historical_upgrade"]),
+    ("pull_request", "", ["src/application/channels/feishu_notification.py"], ["benchmark", "historical_upgrade"]),
+    ("pull_request", "", ["docs/WHEEL_STRATEGY_PRD.md"], ["benchmark", "historical_upgrade"]),
+    ("pull_request", "", ["src/application/service_upgrade.py"], []),
+    ("pull_request", "", ["src/application/plugin_runtime.py"], []),
+    ("pull_request", "", ["src/application/optional_sdk_selection.py"], []),
+    ("pull_request", "", ["src/application/service_cleanup.py"], []),
+    ("pull_request", "", ["src/application/release_target.py"], []),
+    ("pull_request", "", ["src/interfaces/cli/service_ops.py"], ["benchmark"]),
+    ("pull_request", "", ["scripts/install.sh"], ["benchmark"]),
+    ("pull_request", "", [".github/ci/verify_uv_install.py"], []),
+    ("pull_request", "", ["tests/test_v46124_cross_boundary_refusal.py"], ["benchmark"]),
+    ("pull_request", "", ["scripts/benchmark_data_storage_projection.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/opening_candidate_snapshot.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/pipeline_watchlist.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/tick_account_execution.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/required_data_blobs.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/ledger/commands.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["domain/domain/strategy_core.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/adapters/futu/symbol_fetching.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/tick_execution_benchmark_fixtures.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/daily_brief_preparation_fixtures.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/cash_evidence_helpers.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_required_data_prefetch_inprocess.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_daily_decision_brief_service.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_trade_attribution_meituan.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_daily_decision_brief_repository_v2.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_market_data_provider.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_market_scan_benchmark.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["tests/test_research_performance_baseline.py"], ["historical_upgrade"]),
+    ("pull_request", "", ["src/application/service_upgrade.py", "scripts/benchmark_market_scan.py"], []),
+])
+def test_select_regression_layers_fail_closed_and_targeted(
+    event_name, release_tag, changed_paths, expected_skipped,
+):
+    policy = manifest.select_regression_layers(
+        event_name=event_name,
+        release_tag=release_tag,
+        changed_paths=changed_paths,
+    )
+    assert policy["skipped_layers"] == expected_skipped
+    assert sorted(policy["run_layers"] + policy["skipped_layers"]) == list(manifest.VALID_HEAVY_LAYERS)
+
+
+def test_git_diff_policy_covers_renames_deletions_and_failures(tmp_path):
+    assert manifest.parse_git_name_status_z(b"") is None
+    assert manifest.parse_git_name_status_z(b"U\x00src/a.py\x00") is None
+    assert manifest.parse_git_name_status_z(b"R100\x00src/a.py\x00") is None
+    assert manifest.parse_git_name_status_z(
+        b"R100\x00src/application/service_upgrade.py\x00src/application/other.py\x00"
+    ) == ["src/application/service_upgrade.py", "src/application/other.py"]
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+
+    def _git(*args):
+        return subprocess.check_output(["git", "-C", str(repo), *args], text=True).strip()
+
+    _git("init", "-q", "-b", "main")
+    _git("config", "user.email", "ci-test@example.com")
+    _git("config", "user.name", "CI Test")
+    for rel in (
+        "src/application/service_upgrade.py",
+        "src/application/release_target.py",
+        "src/interfaces/cli/service_ops.py",
+        "src/application/bot/runtime.py",
+        "scripts/benchmark_market_scan.py",
+        "scripts/install.sh",
+    ):
+        path = repo / rel
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"# {rel}\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "base")
+    base_sha = _git("rev-parse", "HEAD")
+
+    # 1) Unrelated PR skips both heavy layers even if `main` later advances with heavy changes.
+    _git("checkout", "-q", "-b", "pr-unrelated", base_sha)
+    (repo / "src/application/bot/runtime.py").write_text("# updated\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "unrelated")
+    unrelated_sha = _git("rev-parse", "HEAD")
+
+    # Advance `main` with a heavy change after the PR branched; pinned base_sha must stay stable.
+    _git("checkout", "-q", "main")
+    (repo / "scripts/install.sh").write_text("# main advanced\n", encoding="utf-8")
+    _git("add", ".")
+    _git("commit", "-q", "-m", "advance main")
+
+    policy_unrelated = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=unrelated_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert policy_unrelated["skipped_layers"] == ["benchmark", "historical_upgrade"]
+
+    # 2) Renaming scripts/install.sh, service_ops.py, or deleting release_target.py MUST trigger historical_upgrade.
+    _git("checkout", "-q", "-b", "pr-rename-upgrade", base_sha)
+    _git("mv", "scripts/install.sh", "scripts/harmless_helper.sh")
+    _git("commit", "-q", "-m", "rename install")
+    rename_sha = _git("rev-parse", "HEAD")
+    policy_rename = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=rename_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "historical_upgrade" in policy_rename["run_layers"]
+    assert policy_rename["skipped_layers"] == ["benchmark"]
+
+    _git("checkout", "-q", "-b", "pr-rename-service-ops", base_sha)
+    _git("mv", "src/interfaces/cli/service_ops.py", "src/interfaces/cli/harmless_ops.py")
+    _git("commit", "-q", "-m", "rename service_ops")
+    rename_service_ops_sha = _git("rev-parse", "HEAD")
+    policy_rename_service_ops = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=rename_service_ops_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "historical_upgrade" in policy_rename_service_ops["run_layers"]
+    assert policy_rename_service_ops["skipped_layers"] == ["benchmark"]
+
+    _git("checkout", "-q", "-b", "pr-delete-service-ops", base_sha)
+    _git("rm", "-q", "src/interfaces/cli/service_ops.py")
+    _git("commit", "-q", "-m", "delete service_ops")
+    delete_service_ops_sha = _git("rev-parse", "HEAD")
+    policy_delete_service_ops = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=delete_service_ops_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "historical_upgrade" in policy_delete_service_ops["run_layers"]
+    assert policy_delete_service_ops["skipped_layers"] == ["benchmark"]
+
+    _git("checkout", "-q", "-b", "pr-rename-release-target", base_sha)
+    _git("mv", "src/application/release_target.py", "src/application/bot/harmless_target.py")
+    _git("commit", "-q", "-m", "rename release_target")
+    rename_release_target_sha = _git("rev-parse", "HEAD")
+    policy_rename_release_target = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=rename_release_target_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "historical_upgrade" in policy_rename_release_target["run_layers"]
+
+    _git("checkout", "-q", "-b", "pr-delete-release-target", base_sha)
+    _git("rm", "-q", "src/application/release_target.py")
+    _git("commit", "-q", "-m", "delete release_target")
+    delete_release_target_sha = _git("rev-parse", "HEAD")
+    policy_delete_release_target = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=delete_release_target_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "historical_upgrade" in policy_delete_release_target["run_layers"]
+
+    # 3) Deleting a benchmark script MUST still trigger benchmark.
+    _git("checkout", "-q", "-b", "pr-delete-bench", base_sha)
+    _git("rm", "-q", "scripts/benchmark_market_scan.py")
+    _git("commit", "-q", "-m", "delete benchmark")
+    delete_sha = _git("rev-parse", "HEAD")
+    policy_delete = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=delete_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert "benchmark" in policy_delete["run_layers"]
+    assert policy_delete["skipped_layers"] == ["historical_upgrade"]
+
+    # 4) Missing or unreachable pinned base_sha fails closed to full suite (even when base_ref='main' exists).
+    policy_missing_sha = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=unrelated_sha, base_ref="main", base_sha="",
+    )
+    assert policy_missing_sha["skipped_layers"] == []
+    assert policy_missing_sha["reason"] == "diff_unavailable"
+    policy_unknown_sha = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="pull_request", revision=unrelated_sha, base_ref="main", base_sha="0" * 40,
+    )
+    assert policy_unknown_sha["skipped_layers"] == []
+    assert policy_unknown_sha["reason"] == "diff_unavailable"
+
+    # 5) Main push / release always forces full suite even on unrelated diff.
+    policy_push = manifest.resolve_policy_for_ci(
+        repo_root=repo, event_name="push", revision=unrelated_sha, base_ref="main", base_sha=base_sha,
+    )
+    assert policy_push["skipped_layers"] == []
+
+    # 6) CLI --select-layers and --resolve-policy end-to-end (matching succeeds, tampered skip fails).
+    sel_proc = subprocess.run(
+        [
+            sys.executable, str(CI / "regression_manifest.py"),
+            "--select-layers", "--event-name", "pull_request",
+            "--base-ref", "main", "--base-sha", base_sha,
+            "--revision", unrelated_sha, "--repo-root", str(repo), "--format", "layers",
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert sel_proc.returncode == 0, sel_proc.stderr
+    assert sel_proc.stdout.splitlines() == ["benchmark", "historical_upgrade"]
+
+    full_nodes = [
+        "tests/test_normal_a.py::test_1",
+        "tests/test_normal_b.py::test_1",
+        "tests/test_market_scan_benchmark.py::test_bench",
+        "tests/test_v46124_cross_boundary_refusal.py::test_hist",
+    ]
+    receipts_dir = tmp_path / "policy-receipts"
+    for receipt in _receipts(full=full_nodes, count=2, skipped_layers=("benchmark", "historical_upgrade")):
+        receipt["revision"] = unrelated_sha
+        _write_artifact_manifest(receipts_dir, run_id="200", attempt=1, shard=receipt["shard"], receipt=receipt)
+
+    verify_ok = subprocess.run(
+        [
+            sys.executable, str(CI / "regression_manifest.py"), str(receipts_dir),
+            "--count", "2", "--revision", unrelated_sha,
+            "--run-id", "200", "--max-attempt", "1",
+            "--resolve-policy", "--event-name", "pull_request",
+            "--base-ref", "main", "--base-sha", base_sha, "--repo-root", str(repo),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert verify_ok.returncode == 0, verify_ok.stdout + verify_ok.stderr
+    assert "authorized skipped_layers=benchmark,historical_upgrade" in verify_ok.stdout
+
+    # Same skipped receipts MUST fail under push event (main push requires full suite).
+    verify_push_fail = subprocess.run(
+        [
+            sys.executable, str(CI / "regression_manifest.py"), str(receipts_dir),
+            "--count", "2", "--revision", unrelated_sha,
+            "--run-id", "200", "--max-attempt", "1",
+            "--resolve-policy", "--event-name", "push",
+            "--base-ref", "main", "--base-sha", base_sha, "--repo-root", str(repo),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert verify_push_fail.returncode != 0
+    assert "skipped_layers" in verify_push_fail.stderr
+
+    # Same skipped receipts MUST fail when PR actually renamed scripts/install.sh.
+    rename_dir = tmp_path / "rename-receipts"
+    for receipt in _receipts(full=full_nodes, count=2, skipped_layers=("benchmark", "historical_upgrade")):
+        receipt["revision"] = rename_sha
+        _write_artifact_manifest(rename_dir, run_id="201", attempt=1, shard=receipt["shard"], receipt=receipt)
+    verify_rename_fail = subprocess.run(
+        [
+            sys.executable, str(CI / "regression_manifest.py"), str(rename_dir),
+            "--count", "2", "--revision", rename_sha,
+            "--run-id", "201", "--max-attempt", "1",
+            "--resolve-policy", "--event-name", "pull_request",
+            "--base-ref", "main", "--base-sha", base_sha, "--repo-root", str(repo),
+        ],
+        capture_output=True, text=True, timeout=15,
+    )
+    assert verify_rename_fail.returncode != 0
+    assert "skipped_layers" in verify_rename_fail.stderr
+
+
+def test_real_xdist_authorized_heavy_layer_skip_and_anti_spoofing(tmp_path):
+    (tmp_path / "pyproject.toml").write_text(
+        "[tool.pytest.ini_options]\n"
+        "markers = [\n"
+        "    'benchmark: benchmark tests',\n"
+        "    'historical_upgrade: historical upgrade tests',\n"
+        "]\n",
+        encoding="utf-8",
+    )
+    tests_dir = tmp_path / "tests"
+    tests_dir.mkdir()
+    (tests_dir / "test_normal_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_normal_b.py").write_text("def test_b(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_market_scan_benchmark.py").write_text(
+        "import pytest\npytestmark = pytest.mark.benchmark\ndef test_bench(): assert True\n",
+        encoding="utf-8",
+    )
+    (tests_dir / "test_v46124_cross_boundary_refusal.py").write_text(
+        "import pytest\npytestmark = pytest.mark.historical_upgrade\ndef test_hist(): assert True\n",
+        encoding="utf-8",
+    )
+
+    # Authorized skip of both heavy layers passes strict verifier when policy agrees.
+    receipts = []
+    for shard in range(2):
+        res, receipt = _run(
+            tmp_path, shard, count=2,
+            extra=("--ci-skip-layer", "benchmark", "--ci-skip-layer", "historical_upgrade"),
+            receipt_dir=tmp_path / "_receipts_authorized",
+        )
+        assert res.returncode == 0, res.stdout + res.stderr
+        receipts.append(receipt)
+    assert manifest.verify(
+        receipts, count=2, revision="abc",
+        expected_skipped_layers=("benchmark", "historical_upgrade"),
+    ) == 2
+    assert len(receipts[0]["collected"]) == 4
+    assert len(receipts[0]["skipped"]) == 2
+    assert len(receipts[0]["target"]) == 2
+
+    # Anti-spoofing: verifier requiring full suite or only one skipped layer rejects these receipts.
+    with pytest.raises(ValueError, match="skipped_layers"):
+        manifest.verify(receipts, count=2, revision="abc", expected_skipped_layers=())
+    with pytest.raises(ValueError, match="skipped_layers"):
+        manifest.verify(receipts, count=2, revision="abc", expected_skipped_layers=("benchmark",))
+
+    # Unsupported skip layer rejected immediately (isolated output dir prevents stale receipt readback).
+    bad_opt, bad_receipt = _run(
+        tmp_path, 0, count=1,
+        extra=("--ci-skip-layer", "bogus"),
+        receipt_dir=tmp_path / "_receipts_bad_opt",
+    )
+    assert bad_opt.returncode != 0
+    assert "unsupported ci skip layer" in bad_opt.stderr
+    assert bad_receipt is None
+
+    # Anti-spoofing: normal file trying to smuggle @pytest.mark.benchmark fails shard.
+    (tests_dir / "test_normal_a.py").write_text(
+        "import pytest\npytestmark = pytest.mark.benchmark\ndef test_a(): assert True\n",
+        encoding="utf-8",
+    )
+    spoof_res, spoof_receipt = _run(
+        tmp_path, 0, count=1,
+        extra=("--ci-skip-layer", "benchmark"),
+        receipt_dir=tmp_path / "_receipts_spoof",
+    )
+    assert spoof_res.returncode != 0
+    assert spoof_receipt is not None
+    assert any("unauthorized heavy-layer marker" in err for err in spoof_receipt["errors"])
+    with pytest.raises(ValueError):
+        manifest.verify([spoof_receipt], count=1, revision="abc", expected_skipped_layers=("benchmark",))
+
+    # Anti-spoofing: allowlisted heavy file missing its marker fails shard.
+    (tests_dir / "test_normal_a.py").write_text("def test_a(): assert True\n", encoding="utf-8")
+    (tests_dir / "test_market_scan_benchmark.py").write_text("def test_bench(): assert True\n", encoding="utf-8")
+    unmarked_res, unmarked_receipt = _run(
+        tmp_path, 0, count=1,
+        extra=("--ci-skip-layer", "benchmark"),
+        receipt_dir=tmp_path / "_receipts_unmarked",
+    )
+    assert unmarked_res.returncode != 0
+    assert unmarked_receipt is not None
+    assert any("missing heavy-layer marker" in err for err in unmarked_receipt["errors"])
+
+
+def test_batch2_markers_pyproject_makefile_and_release_preflight_contracts():
+    import ast
+    import tomllib
+
+    repo_root = CI.parents[1]
+    pyproject = tomllib.loads((repo_root / "pyproject.toml").read_text(encoding="utf-8"))
+    markers = pyproject["tool"]["pytest"]["ini_options"]["markers"]
+    marker_names = {entry.split(":", 1)[0].strip() for entry in markers}
+    assert {"benchmark", "historical_upgrade"} <= marker_names
+
+    # Verify exact 5 benchmark files + 1 historical_upgrade file match HEAVY_LAYER_FILES and carry pytestmark.
+    discovered_bench = {
+        p.relative_to(repo_root).as_posix()
+        for p in sorted((repo_root / "tests").glob("test_*benchmark*.py"))
+    } | {"tests/test_research_performance_baseline.py"}
+    assert len(discovered_bench) == 5
+    assert discovered_bench == manifest.HEAVY_LAYER_FILES["benchmark"]
+    assert manifest.HEAVY_LAYER_FILES["historical_upgrade"] == {"tests/test_v46124_cross_boundary_refusal.py"}
+
+    for layer, files in manifest.HEAVY_LAYER_FILES.items():
+        for rel in sorted(files):
+            path = repo_root / rel
+            assert path.is_file(), rel
+            tree = ast.parse(path.read_text(encoding="utf-8"), filename=rel)
+            found = False
+            for node in tree.body:
+                if isinstance(node, ast.Assign):
+                    if any(isinstance(t, ast.Name) and t.id == "pytestmark" for t in node.targets):
+                        if (
+                            isinstance(node.value, ast.Attribute)
+                            and node.value.attr == layer
+                            and isinstance(node.value.value, ast.Attribute)
+                            and node.value.value.attr == "mark"
+                            and isinstance(node.value.value.value, ast.Name)
+                            and node.value.value.value.id == "pytest"
+                        ):
+                            found = True
+            assert found, f"{rel} missing pytestmark = pytest.mark.{layer}"
+
+    makefile = (repo_root / "Makefile").read_text(encoding="utf-8")
+    assert 'test-fast:\n\t$(PYTHON) -m pytest -m "not benchmark and not historical_upgrade"' in makefile
+    assert "test:\n\t$(PYTHON) -m pytest\n" in makefile
+
+    preflight = (repo_root / "scripts" / "release_preflight.sh").read_text(encoding="utf-8")
+    full_line = next(line for line in preflight.splitlines() if 'run_step "full pytest"' in line)
+    assert "-m " not in full_line.split("-m pytest", 1)[1]
+
+
+def test_guardrails_workflow_wires_lpt_weights_dev_shm_and_independent_policy_verification():
+    import yaml
+
+    workflow = yaml.safe_load((CI.parent / "workflows" / "guardrails.yml").read_text(encoding="utf-8"))
+    assert set(workflow["jobs"]) == {"plan", "checks", "regression", "guardrails", "release"}
+
+    reg_job = workflow["jobs"]["regression"]
+    assert reg_job["runs-on"] == "ubuntu-latest"
+    reg_step = next(s for s in reg_job["steps"] if s.get("name") == "Full regression")
+    assert "--basetemp=/dev/shm/pytest" in reg_step["run"]
+    assert "--ci-weights .github/ci/shard_durations.json" in reg_step["run"]
+    assert "--select-layers" in reg_step["run"]
+    for key in ("EVENT_NAME", "RELEASE_TAG", "PR_BASE_REF", "PR_BASE_SHA"):
+        assert key in reg_step["env"]
+
+    gate_steps = workflow["jobs"]["guardrails"]["steps"]
+    checkout_step = next(s for s in gate_steps if s.get("name") == "Checkout")
+    assert checkout_step["with"]["fetch-depth"] == 0
+    verify_step = next(s for s in gate_steps if s.get("name") == "Verify complete regression coverage")
+    assert "--weights .github/ci/shard_durations.json" in verify_step["run"]
+    assert "--resolve-policy" in verify_step["run"]
+    for key in ("EVENT_NAME", "RELEASE_TAG", "PR_BASE_REF", "PR_BASE_SHA"):
+        assert key in verify_step["env"]

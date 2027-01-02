@@ -13,27 +13,40 @@ from src.adapters.futu import gateway as gateway
 
 
 class WorkerSDK:
-    def __init__(self, scenario):
+    def __init__(self, scenario, stage_file=None):
         self.scenario = scenario
+        self.stage_file = stage_file
         self.closed = threading.Event()
         threading.Thread(target=self.closed.wait, daemon=False).start()
         if scenario == 'construct':
+            self._mark_stage('construct')
             threading.Event().wait()
+
+    def _mark_stage(self, stage):
+        if self.stage_file:
+            tmp = f"{self.stage_file}.tmp"
+            with open(tmp, 'w', encoding='utf-8') as handle:
+                handle.write(stage)
+            os.replace(tmp, self.stage_file)
 
     def query(self):
         if self.scenario == 'query':
+            self._mark_stage('query')
             threading.Event().wait()
         return {'pid': os.getpid(), 'children': len(multiprocessing.active_children())}
 
     def close(self):
         if self.scenario == 'close':
+            self._mark_stage('close')
             threading.Event().wait()
         self.closed.set()
 
 
 def attribution_child(connection, config, account, runtime_root, *args):
     # Install the fake SDK in the actual spawn child, not just its parent.
-    gateway._create_futu_sdk_context = lambda kind, kwargs: WorkerSDK(config.get('scenario'))
+    gateway._create_futu_sdk_context = lambda kind, kwargs: WorkerSDK(
+        config.get('scenario'), stage_file=config.get('stage_file'),
+    )
     capacity.current_exchange_rate_snapshot = lambda **kwargs: None
     capacity.project_exchange_rate_snapshot = lambda *args, **kwargs: None
 
@@ -68,20 +81,75 @@ def test_real_attribution_daemon_queries_sdk_without_grandchildren(monkeypatch, 
 @pytest.mark.parametrize('scenario', ['construct', 'query', 'close'])
 @pytest.mark.parametrize('cancel', [False, True])
 def test_owned_sdk_hang_is_reaped_by_observer(monkeypatch, tmp_path, scenario, cancel):
+    import sys
+    from types import SimpleNamespace
+
     before = {child.pid for child in multiprocessing.active_children()}
     monkeypatch.setattr(capacity, '_attribution_capacity_worker', attribution_child)
+    stage_file = tmp_path / f'entered-{scenario}.stage'
     stop = threading.Event()
-    timer = threading.Timer(2, stop.set) if cancel else None
-    if timer:
-        timer.start()
-    start = time.monotonic()
-    result = capacity.observe_trade_attribution_capacity(
-        config={'scenario': scenario}, account='qa', runtime_root=tmp_path, stop_event=stop)
+    done = threading.Event()
+    real_time = time
+    real_monotonic = real_time.monotonic
+
+    # Wait until the spawned child genuinely enters the blocked SDK stage before
+    # triggering the short controllable timeout or cancellation. Scope the clock
+    # proxy exclusively to capacity.observe_trade_attribution_capacity's local
+    # `import time` (never mutating global time.monotonic) and restore
+    # sys.modules['time'] on the first read before child spawn begins.
+    offset = 0.0
+    entered_at: float | None = None
+    restored = False
+
+    def controlled_monotonic() -> float:
+        nonlocal offset, entered_at, restored
+        if not restored:
+            sys.modules['time'] = real_time
+            restored = True
+        now = real_monotonic()
+        if not cancel and stage_file.exists():
+            if entered_at is None:
+                entered_at = now
+            elif offset == 0.0 and now - entered_at >= 0.2:
+                offset = 10.5
+        return now + offset
+
+    def cancel_after_entry() -> None:
+        while not done.is_set():
+            if stage_file.exists():
+                real_time.sleep(0.05)
+                stop.set()
+                return
+            done.wait(0.01)
+
+    watcher = threading.Thread(target=cancel_after_entry, daemon=True) if cancel else None
+    if watcher is not None:
+        watcher.start()
+    else:
+        proxy_time = SimpleNamespace(
+            **{name: getattr(real_time, name) for name in dir(real_time) if not name.startswith('__')},
+        )
+        proxy_time.monotonic = controlled_monotonic
+        monkeypatch.setitem(sys.modules, 'time', proxy_time)
+
+    start = real_monotonic()
+    try:
+        result = capacity.observe_trade_attribution_capacity(
+            config={'scenario': scenario, 'stage_file': str(stage_file)},
+            account='qa',
+            runtime_root=tmp_path,
+            stop_event=stop,
+        )
+    finally:
+        sys.modules['time'] = real_time
+        done.set()
+        if watcher is not None:
+            watcher.join(timeout=2)
+
+    assert stage_file.exists() and stage_file.read_text(encoding='utf-8') == scenario
     assert result['error'] == ('cancelled' if cancel else 'provider_timeout')
-    assert time.monotonic() - start < (4 if cancel else 12)
+    assert real_monotonic() - start < (4 if cancel else 5)
     assert {child.pid for child in multiprocessing.active_children()} <= before
-    if timer:
-        timer.join()
 
 
 def test_main_process_cannot_opt_out_of_sdk_isolation():

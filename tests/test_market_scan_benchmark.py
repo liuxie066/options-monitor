@@ -10,6 +10,8 @@ import pytest
 from scripts.benchmark_market_scan import replay
 from scripts.benchmark_scan_tree import summarize
 
+pytestmark = pytest.mark.benchmark
+
 
 def test_tree_samples_crossing_a_phase_boundary_only_count_in_overall_peak():
     samples = [(1, 2, 120_000_000, 2), (2, 4, 155_000_000, 2), (4, 5, 138_000_000, 1)]
