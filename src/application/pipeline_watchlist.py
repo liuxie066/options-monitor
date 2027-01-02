@@ -1088,6 +1088,12 @@ def run_watchlist_pipeline_default(
                 *call_capture["allocations"],
                 *put_capture["allocations"],
             ],
+            **(
+                {"ordinary_put_claims": put_capture["ordinary_put_claims"]}
+                if "ordinary_put_claims" in put_capture
+                and put_capture["ordinary_put_claims"] is not None
+                else {}
+            ),
             "scope_results": sorted(
                 [
                     *call_capture["scope_results"],
@@ -1356,6 +1362,7 @@ def run_watchlist_pipeline_default(
             scope_results=wheel_capture["scope_results"],
             batches=wheel_capture["batches"],
             capacity_allocations=wheel_capture["allocations"],
+            ordinary_put_claims=wheel_capture.get("ordinary_put_claims"),
             run_mode=run_mode,
             sealed_at=captured_at,
         )

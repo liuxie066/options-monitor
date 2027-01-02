@@ -128,7 +128,8 @@ def _environment(tmp_path, direction, monkeypatch):
                  "capacity_identity_hash": "capacity", "cash_reservation_currency": "USD"}
     snapshot = {"account": "lx", "snapshot_hash": "snapshot",
                 "strategy_policy_sha256": strategy_policy_hash(POLICY_A),
-                "batches": [{**branch, "final_candidate": candidate}]}
+                "batches": [{**branch, "final_candidate": candidate}],
+                **({"ordinary_put_claims": []} if direction == "put" else {})}
     observed_at = datetime.now(timezone.utc).isoformat()
     capacity = {"account": "lx", "symbol": "NVDA", "capacity_identity_hash": "capacity", "status": "available",
                 "source_observed_at": observed_at,
@@ -346,6 +347,25 @@ def test_scoped_published_candidate_preserves_current_policy_checks(tmp_path, mo
         run_mode={"scan_mode": "standard", "executable": True},
         scope_results=[{"symbol": "NVDA", "direction": direction,
                         "status": "completed", "candidate_count": 1}], batches=[batch],
+        capacity_allocations=(
+            [
+                {
+                    "claim_id": f"wheel:put:{branch['wheel_branch_id']}",
+                    "strategy_family": "wheel",
+                    "direction": "put",
+                    "wheel_branch_id": branch["wheel_branch_id"],
+                    "allocation_status": "allocated",
+                    "granted_contracts": 1,
+                    "capacity_identity_hash": "c" * 64,
+                    "allocation_input_hash": "d" * 64,
+                    "cash_reservation_amount": 10_000,
+                    "cash_reservation_currency": "USD",
+                }
+            ]
+            if direction == "put"
+            else ()
+        ),
+        ordinary_put_claims=[] if direction == "put" else None,
     )
     assert snapshot["strategy_policy_sha256"] != strategy_policy_hash(config)
     before = repo.list_wheel_events(account="lx")

@@ -20,7 +20,10 @@ from domain.domain.wheel.config import (
 )
 
 from domain.domain.wheel.projection import effective_wheel_events
-from domain.domain.risk_capacity import revalidate_opening_share_coverage
+from domain.domain.risk_capacity import (
+    revalidate_opening_share_coverage,
+    validate_ordinary_put_claims,
+)
 from domain.domain.portfolio_scope import portfolio_scope_id
 from domain.domain.wheel import (
     plan_wheel_call_intent_cancel, plan_wheel_call_intent_create,
@@ -403,6 +406,105 @@ def _require_effective_intent_cancellation(
         raise ValueError("Wheel intent cancellation is no longer effective; use a new request_id")
 
 
+def _require_positive_int_field(value: Any, label: str) -> int:
+    if type(value) is not int or value <= 0:
+        raise ValueError(f"stale_snapshot: {label} is invalid")
+    return value
+
+
+def _verify_sealed_v3_snapshot_integrity(
+    candidate_snapshot: Mapping[str, Any],
+    *,
+    account: str,
+) -> None:
+    content_hash = str(candidate_snapshot.get("content_sha256") or "").strip().lower()
+    if len(content_hash) != 64 or any(c not in "0123456789abcdef" for c in content_hash):
+        raise ValueError("stale_snapshot: Wheel candidate snapshot content_sha256 is invalid")
+    content = {
+        key: value
+        for key, value in candidate_snapshot.items()
+        if key != "content_sha256"
+    }
+    if canonical_sha256(content) != content_hash:
+        raise ValueError("stale_snapshot: Wheel candidate snapshot content hash mismatch")
+    if str(candidate_snapshot.get("account") or "").strip().lower() != account:
+        raise ValueError("stale_snapshot: Wheel candidate snapshot account mismatch")
+    binding = {
+        "run_id": candidate_snapshot.get("run_id"),
+        "account": candidate_snapshot.get("account"),
+        "account_config_sha256": candidate_snapshot.get("account_config_sha256"),
+        "strategy_policy_sha256": candidate_snapshot.get("strategy_policy_sha256"),
+        "required_data_manifest_sha256": candidate_snapshot.get("required_data_manifest_sha256"),
+        "scope_results": candidate_snapshot.get("scope_results"),
+        "batches": candidate_snapshot.get("batches"),
+        "capacity_allocations": candidate_snapshot.get("capacity_allocations"),
+        **(
+            {"ordinary_put_claims": candidate_snapshot.get("ordinary_put_claims")}
+            if "ordinary_put_claims" in candidate_snapshot
+            else {}
+        ),
+    }
+    if canonical_sha256(binding) != str(candidate_snapshot.get("snapshot_hash") or "").strip():
+        raise ValueError("stale_snapshot: Wheel candidate snapshot input hash mismatch")
+
+
+def _validate_snapshot_allocation_binding(
+    allocation: Any,
+    *,
+    account: str,
+    direction: str,
+    branch_id: str,
+    stock_lot_value: str,
+    candidate: Mapping[str, Any],
+    cand_granted: int,
+    expected_currency: str,
+    expected_amount: float | None,
+) -> None:
+    if not isinstance(allocation, Mapping):
+        raise ValueError("stale_snapshot: Wheel original allocation is invalid")
+    alloc_account = str(allocation.get("account") or "").strip().lower()
+    if alloc_account and alloc_account != account:
+        raise ValueError("stale_snapshot: Wheel original allocation account mismatch")
+    alloc_symbol = str(allocation.get("symbol") or "").strip().upper()
+    cand_symbol = str(candidate.get("symbol") or "").strip().upper()
+    if alloc_symbol and cand_symbol and alloc_symbol != cand_symbol:
+        raise ValueError("stale_snapshot: Wheel original allocation symbol mismatch")
+    alloc_status = allocation.get("allocation_status")
+    if alloc_status is not None and str(alloc_status).strip().lower() != "allocated":
+        raise ValueError("stale_snapshot: Wheel original allocation is not allocated")
+    alloc_granted = _require_positive_int_field(
+        allocation.get("granted_contracts"),
+        "Wheel original allocation granted_contracts",
+    )
+    if alloc_granted != cand_granted:
+        raise ValueError("stale_snapshot: Wheel final candidate granted_contracts does not match original allocation")
+    if direction == "put":
+        alloc_branch = str(allocation.get("wheel_branch_id") or "").strip()
+        if alloc_branch and alloc_branch != branch_id:
+            raise ValueError("stale_snapshot: Wheel original allocation branch mismatch")
+        alloc_dir = str(allocation.get("direction") or "").strip().lower()
+        if alloc_dir and alloc_dir != "put":
+            raise ValueError("stale_snapshot: Wheel original allocation direction mismatch")
+        cand_hash = str(candidate.get("capacity_identity_hash") or "").strip()
+        alloc_hash = str(allocation.get("capacity_identity_hash") or "").strip()
+        if cand_hash and alloc_hash != cand_hash:
+            raise ValueError("stale_snapshot: Wheel original allocation capacity_identity_hash mismatch")
+        alloc_currency = str(allocation.get("cash_reservation_currency") or "").strip().upper()
+        if not alloc_currency or (expected_currency and alloc_currency != expected_currency):
+            raise ValueError("stale_snapshot: Wheel original allocation currency mismatch")
+        try:
+            alloc_amount = round(float(allocation.get("cash_reservation_amount")), 6)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stale_snapshot: Wheel original allocation amount is invalid") from exc
+        if alloc_amount <= 0 or (expected_amount is not None and alloc_amount != expected_amount):
+            raise ValueError("stale_snapshot: Wheel original allocation amount mismatch")
+    else:
+        alloc_target = str(allocation.get("wheel_branch_id") or allocation.get("stock_lot_id") or "").strip()
+        expected_target = branch_id or stock_lot_value
+        if alloc_target and expected_target and alloc_target != expected_target:
+            raise ValueError("stale_snapshot: Wheel original allocation branch mismatch")
+
+
 def _snapshot_final_candidate(
     candidate_snapshot: Mapping[str, Any],
     *,
@@ -423,6 +525,8 @@ def _snapshot_final_candidate(
         raise ValueError("stale_snapshot: Wheel candidate snapshot hash changed")
     if str(candidate_snapshot.get("account") or "").strip().lower() != account:
         raise ValueError("stale_snapshot: Wheel candidate snapshot account mismatch")
+    if str(candidate_snapshot.get("schema_version") or "").strip() == "wheel_candidate_snapshot.v3":
+        _verify_sealed_v3_snapshot_integrity(candidate_snapshot, account=account)
     branch_id = str(wheel_branch_id or "").strip()
     stock_lot_value = str(lot_id or "").strip()
     direction_value = str(direction or "").strip().lower()
@@ -470,8 +574,104 @@ def _snapshot_final_candidate(
         candidate.get("final_candidate_id") or candidate.get("candidate_id") or ""
     ).strip() != final_candidate_id:
         raise ValueError("stale_snapshot: Wheel final candidate changed")
+    cand_granted = _require_positive_int_field(
+        candidate.get("granted_contracts"),
+        "Wheel final candidate granted_contracts",
+    )
+    if "granted_contracts" in batch_snapshot:
+        batch_granted = _require_positive_int_field(
+            batch_snapshot.get("granted_contracts"),
+            "Wheel batch granted_contracts",
+        )
+        if batch_granted != cand_granted:
+            raise ValueError(
+                "stale_snapshot: Wheel final candidate granted_contracts does not match batch allocation"
+            )
+    expected_currency = ""
+    expected_amount: float | None = None
+    if direction_value == "put":
+        cand_currency = str(candidate.get("currency") or "").strip().upper()
+        res_currency = str(candidate.get("cash_reservation_currency") or "").strip().upper()
+        if cand_currency and res_currency and cand_currency != res_currency:
+            raise ValueError("stale_snapshot: Wheel final candidate cash reservation currency mismatch")
+        expected_currency = res_currency or cand_currency
+        try:
+            strike_val = float(candidate.get("strike"))
+            mult_val = _require_positive_int_field(candidate.get("multiplier"), "Wheel final candidate multiplier")
+        except (TypeError, ValueError) as exc:
+            raise ValueError("stale_snapshot: Wheel final candidate strike/multiplier is invalid") from exc
+        if strike_val <= 0:
+            raise ValueError("stale_snapshot: Wheel final candidate strike must be positive")
+        expected_amount = round(strike_val * cand_granted * mult_val, 6)
+        if "cash_reservation_amount" in candidate and candidate.get("cash_reservation_amount") is not None:
+            try:
+                cand_amount = round(float(candidate.get("cash_reservation_amount")), 6)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("stale_snapshot: Wheel final candidate cash_reservation_amount is invalid") from exc
+            if cand_amount != expected_amount:
+                raise ValueError("stale_snapshot: Wheel final candidate cash_reservation_amount mismatch")
+    if "allocation" in batch_snapshot:
+        _validate_snapshot_allocation_binding(
+            batch_snapshot.get("allocation"),
+            account=account,
+            direction=direction_value,
+            branch_id=branch_id,
+            stock_lot_value=stock_lot_value,
+            candidate=candidate,
+            cand_granted=cand_granted,
+            expected_currency=expected_currency,
+            expected_amount=expected_amount,
+        )
+    if "capacity_allocations" in candidate_snapshot:
+        raw_allocs = candidate_snapshot.get("capacity_allocations")
+        if not isinstance(raw_allocs, list):
+            raise ValueError("stale_snapshot: Wheel capacity_allocations is invalid")
+        alloc_matches = [
+            row
+            for row in raw_allocs
+            if isinstance(row, Mapping)
+            and str(row.get("strategy_family") or "").strip().lower() == "wheel"
+            and str(row.get("direction") or "call").strip().lower() == direction_value
+            and (
+                (
+                    branch_id
+                    and str(row.get("wheel_branch_id") or row.get("stock_lot_id") or "").strip()
+                    == branch_id
+                )
+                or (
+                    not branch_id
+                    and stock_lot_value
+                    and str(row.get("stock_lot_id") or "").strip() == stock_lot_value
+                )
+            )
+        ]
+        if len(alloc_matches) > 1:
+            raise ValueError("stale_snapshot: Wheel capacity allocation is not unique")
+        if len(alloc_matches) == 1:
+            _validate_snapshot_allocation_binding(
+                alloc_matches[0],
+                account=account,
+                direction=direction_value,
+                branch_id=branch_id,
+                stock_lot_value=stock_lot_value,
+                candidate=candidate,
+                cand_granted=cand_granted,
+                expected_currency=expected_currency,
+                expected_amount=expected_amount,
+            )
+        elif (
+            direction_value == "put"
+            and str(candidate_snapshot.get("schema_version") or "").strip() == "wheel_candidate_snapshot.v3"
+        ):
+            raise ValueError("stale_snapshot: Wheel Put original allocation is missing")
+    raw_exp_ymd = str(candidate.get("expiration_ymd") or "").strip()
+    raw_exp = str(candidate.get("expiration") or "").strip()
+    if raw_exp_ymd and raw_exp and raw_exp_ymd != raw_exp:
+        raise ValueError("stale_snapshot: Wheel final candidate expiration mismatch")
+    resolved_exp_ymd = raw_exp_ymd or raw_exp
     return {
         **dict(candidate),
+        **({"expiration_ymd": resolved_exp_ymd} if resolved_exp_ymd else {}),
         "account": account,
         "wheel_branch_id": branch_id or stock_lot_value,
         "stock_lot_id": stock_lot_value or None,
@@ -889,6 +1089,19 @@ def _create_wheel_put_intent(
                     trade_events=rows.get("trade_events") or [],
                     decision_state_fingerprint=decision_snapshot.get("decision_state_fingerprint"),
                 )
+        if "ordinary_put_claims" not in candidate_snapshot:
+            raise ValueError(
+                "stale_snapshot: Wheel Put ordinary_put_claims evidence is missing; repreview required"
+            )
+        raw_ordinary_put_claims = candidate_snapshot["ordinary_put_claims"]
+        if not isinstance(raw_ordinary_put_claims, list):
+            raise ValueError(
+                "stale_snapshot: Wheel Put ordinary_put_claims evidence is invalid; repreview required"
+            )
+        ordinary_put_claims = validate_ordinary_put_claims(
+            raw_ordinary_put_claims,
+            account=account,
+        )
         current_capacity = revalidate_selected_wheel_put_candidate_from_rows(
             account=account,
             portfolio_context=portfolio,
@@ -908,11 +1121,7 @@ def _create_wheel_put_intent(
                 else {}
             ),
             final_candidate=candidate,
-            opening_put_candidates=[
-                dict(item)
-                for item in candidate_snapshot.get("opening_put_candidates") or []
-                if isinstance(item, Mapping)
-            ],
+            ordinary_put_claims=ordinary_put_claims,
         )
         event = plan_wheel_put_intent_create(
             branch,

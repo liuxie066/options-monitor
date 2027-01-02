@@ -21,6 +21,7 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.risk_capacity import (
     allocate_opening_share_capacity,
     allocate_wheel_put_cash_capacity,
+    validate_ordinary_put_claims,
     withdraw_opening_share_capacity_grants,
 )
 from src.application.account_config import resolve_futu_account_ids
@@ -1013,12 +1014,13 @@ def finalize_wheel_put_capacity(
             allocation=allocation,
         ) is not None
 
+    ordinary_put_claims = _ordinary_put_cash_claims(
+        opening_put_candidates,
+        account=account_value,
+    )
     allocation_result = allocate_wheel_put_cash_capacity(
         cash_capacity_fact=cash_capacity_fact,
-        ordinary_put_claims=_ordinary_put_cash_claims(
-            opening_put_candidates,
-            account=account_value,
-        ),
+        ordinary_put_claims=ordinary_put_claims,
         active_wheel_put_intents=[
             dict(item)
             for item in cash_capacity_fact.get("wheel_intent_reservations") or []
@@ -1196,11 +1198,19 @@ def finalize_wheel_put_capacity(
                         for row in rows if row.get("required_data_coverage")), {}),
             }
         )
+    try:
+        sealed_ordinary_put_claims: list[dict[str, Any]] | None = validate_ordinary_put_claims(
+            ordinary_put_claims,
+            account=account_value,
+        )
+    except ValueError:
+        sealed_ordinary_put_claims = None
     return {
         "cash_capacity_fact": dict(cash_capacity_fact),
         "allocations": allocations,
         "scope_results": scope_results,
         "batches": snapshot_batches,
+        "ordinary_put_claims": sealed_ordinary_put_claims,
         "capacity_identity_hash": allocation_result.get("capacity_identity_hash"),
         "allocation_input_hash": allocation_result.get("allocation_input_hash"),
         "allocation_hash": canonical_sha256(allocations),
@@ -1255,6 +1265,7 @@ def finalize_wheel_bidirectional_capacity(
         "share_allocations": call_result["allocations"],
         "cash_allocations": put_result["allocations"],
         "allocations": allocations,
+        "ordinary_put_claims": put_result.get("ordinary_put_claims"),
         "scope_results": scopes,
         "batches": batches,
         "allocation_hash": canonical_sha256(

@@ -417,6 +417,7 @@ def _seal_wheel_explanation_fixture(base, direction, *, old=False, scenario=None
     snapshot = seal_wheel_candidate_snapshot(base=base, run_id='synthetic', account='lx', market='us',
         account_config_sha256='a'*64, strategy_policy_sha256='b'*64, dependencies=_seal_dependencies(),
         scope_results=scopes, batches=finalized['batches'], capacity_allocations=finalized['allocations'],
+        ordinary_put_claims=finalized.get('ordinary_put_claims'),
         run_mode={'scan_mode': 'standard', 'executable': True}, sealed_at=AS_OF)
     publish_candidate_snapshot_manifest(base=base, run_id='synthetic', account='lx', strategy_policy_sha256='b'*64)
     return snapshot

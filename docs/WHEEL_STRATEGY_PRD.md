@@ -1085,6 +1085,13 @@ eligible 基数；首个失败 reason 和既有异常传播规则不变。嵌套
 `wheel_candidate_snapshot.v3`。其 `scope_results` 数据 scope 以 `(symbol, direction)` 唯一，branch
 batch/claim 以 `(wheel_branch_id, direction)` 唯一，并绑定 projection、policy、required-data、capacity
 allocation、authority/cash/FX hash、intent input hash，以及 `scan_mode=standard`、`executable=true`。
+含可执行 Put 候选或 Put 现金分配的封存快照还必须显式持久化规范化的 `ordinary_put_claims`（无普通
+CSP 最终推荐时为显式 `[]`，非空时按 `canonical_sha256` 稳定排序并通过严格字段/类型/账户/币种 schema
+校验），并纳入 `binding`/`snapshot_hash` 与 `content_sha256`；Call-only 快照保持兼容，不要求携带
+`ordinary_put_claims`。登记 Wheel Put 意图时，事务内复验严格要求并校验封存快照中的
+`ordinary_put_claims`：缺失该字段的旧快照明确拒绝，不得静默回退为 `[]`；显式 `[]` 与非空普通请求
+在同轮事实未变化时均通过复验，且不重跑选约、不把普通 CSP 推荐转为持久预留；现金、账本担保占用、
+活跃 Wheel Put 意图、冻结汇率、普通请求或预留金额/数量/币种/哈希任一变化或篡改均拒绝。
 
 同一身份贯穿 upstream producer：当前 Wheel status 使用 `strategy_scan_status.v3`，文件名
 `<symbol>_wheel_<direction>_scan_status.v3.json`；当前 index 使用

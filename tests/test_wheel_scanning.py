@@ -1373,7 +1373,8 @@ def test_wheel_put_scan_and_account_cash_grant_are_direction_aware(tmp_path: Pat
         dependencies=_seal_dependencies(),
         run_mode={"scan_mode": "standard", "executable": True},
         scope_results=captured["scope_results"], batches=captured["batches"],
-        capacity_allocations=captured["allocations"], sealed_at=AS_OF,
+        capacity_allocations=captured["allocations"],
+        ordinary_put_claims=captured["ordinary_put_claims"], sealed_at=AS_OF,
     )
     assert load_wheel_candidate_snapshot(base=tmp_path, run_id="finite-put-rank", account="lx") == payload
     final = payload["batches"][0]["final_candidate"]
@@ -1464,7 +1465,8 @@ def test_wheel_put_rejected_partial_grants_release_cash_before_sealing(
         dependencies=_seal_dependencies(),
         run_mode={"scan_mode": "standard", "executable": True},
         scope_results=captured["scope_results"], batches=captured["batches"],
-        capacity_allocations=captured["allocations"], sealed_at=AS_OF,
+        capacity_allocations=captured["allocations"],
+        ordinary_put_claims=captured["ordinary_put_claims"], sealed_at=AS_OF,
     )
     assert load_wheel_candidate_snapshot(
         base=tmp_path, run_id="put-rejected-grant", account="lx",

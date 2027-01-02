@@ -74,7 +74,7 @@ flowchart TB
 | CLI 与 `agent_tools` 耦合 | `operator_ops.py`、`observability_ops.py` 等多个 CLI 处理器仍直接调用 `tool_execution.execute_tool()` 或 `src/application/agent_tools/*` | 原生 CLI 直接调用对应应用编排与业务服务，不再经由 Bot 私有工具执行器或重复适配层中转 |
 | 端口与适配器布局 | 已完成 WU-2/3/4：纯标准库叶端口位于 `src/ports/`，厂商/集成/渠道适配器集中于 `src/adapters/`，准入位于 `src/application/provider_admission.py` 与 `src/application/plugin_runtime.py` | 沿用现有 `src/ports/`、`src/adapters/` 与准入基础，继续将策略与风险分析收拢至清晰公开接口与注入边界 |
 | 内置插件目录 | `PLUGIN_CATALOG`（schema 3）固定 7 项内置能力：`market-opend`、`broker-futu`、`broker-longbridge`、`pm`、`position-advice`、`feishu`、`wechat` | 保持单体内置按需加载形态；在现有 7 项基础上按领域收拢财报/宏观日历、普通开仓、Wheel 选约、持仓建议（已内置）、风险分析与通知渠道；预留能力（A2b/A4/D3/F4a/F4b）**当前均未落地** |
-| 开仓策略与容量边界 | 活跃开仓仅 CSP、CC、Wheel；Combo Yield 开仓与事后配对写入已退役（仅保留历史只读与结案兼容）；新开仓上限只依赖 C2a，Wheel Put 复验存在基线快照交接差距（`#1694` 静态发现） | 普通开仓（CSP/CC）与 Wheel 选约并列并通过内核统一额度分配协作，补齐 H1b/E2b/C3 原普通 CSP 请求交接闭环（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)） |
+| 开仓策略与容量边界 | 活跃开仓仅 CSP、CC、Wheel；Combo Yield 开仓与事后配对写入已退役（仅保留历史只读与结案兼容）；新开仓上限只依赖 C2a；`#1694` 已闭环 Wheel Put 原轮普通 CSP 请求封存与复验交接（`wheel_candidate_snapshot.v3` 显式封存并校验 `ordinary_put_claims`，旧快照缺证据明确拒绝，Call-only 快照保持兼容） | 普通开仓（CSP/CC）与 Wheel 选约并列并通过内核统一额度分配协作（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)） |
 | 持仓建议与基础告警 | `position-advice` 已内置于 `domain/domain/position_advice/`（含止盈、Put 下移、Call 上滚）；核心持仓风险告警实现位于 `domain/domain/position_risk_alerts.py`，独立于 `position-advice` 插件 | 固化同一边界：止盈与移仓同属 `position-advice` 插件但独立判定与输出；C2b 仅用于 G3 中的 CC 上滚；关闭插件时 G1 基础告警继续独立运行（见 [第 6.3 节](#63-流程二持仓建议与基础风险告警)） |
 
 ### 1.3 物理代码分层、静态规则与导出契约
@@ -355,14 +355,14 @@ R2.2 统计（42 项业务职责）：**沿用 21 项**（`A1、A2a、A3、B1、
 | | C1b 指派待扣款预留 | 沿用 | OM 内核（担保与额度） | 现行位于 `src/application/assignment_cash_reserve.py` |
 | | C2a 可用担保与单项上限 | 沿用 | OM 内核（担保与额度） | 现行位于 `domain/domain/risk_capacity.py`（新开仓单户可用现金/持股担保上限唯一依据） |
 | | C2b 原有 Call 持股覆盖 | 沿用 | OM 内核（担保与额度） | 现行位于 `domain/domain/risk_capacity.py::evaluate_covered_call_stock_coverage`，按全户旧 Call 总交割义务核验总持股覆盖，**仅用于 G3 中的 CC 上滚前置校验，不用于新开仓、G2 止盈或 Put 下移** |
-| | C3 同轮额度分配 | 交接待理顺 | OM 内核（担保与额度） | **已有能力，交接待理顺**：分配函数位于 `domain/domain/risk_capacity.py`、`domain/domain/wheel_call_allocation.py`、`src/application/wheel/capacity.py`、`src/application/ledger/wheel_capacity.py`；但 Wheel Put 登记复验与 H1b/E2b 的原普通 CSP 请求交接在基线尚未完整闭环（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)基线静态差距说明） |
+| | C3 同轮额度分配 | 交接待理顺 | OM 内核（担保与额度） | **已有能力，交接待理顺**：分配函数位于 `domain/domain/risk_capacity.py`、`domain/domain/wheel_call_allocation.py`、`src/application/wheel/capacity.py`、`src/application/ledger/wheel_capacity.py`；`#1694` 已闭环 Wheel Put 原普通 CSP 请求（`ordinary_put_claims`）跨封存与登记复验交接（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)） |
 | **D 定量计算** | D1 合约费用与收益 | 交接待理顺 | 独立业务模块（定量计算） | **已有能力，交接待理顺**：核心计算位于 `domain/domain/fee_calc.py`、`domain/domain/engine/candidate_engine.py`，策略/持仓多入口复用与入参交接待统一收拢 |
 | | D2 波动率计量 | 交接待理顺 | 独立业务模块（定量计算） | **已有能力，交接待理顺**：核心函数位于 `src/application/short_vol_metrics.py`、`domain/domain/vol_estimators.py`、`domain/domain/short_vol_assessment.py`，输入快照与策略消费交接待统一收拢 |
 | | D3 行情变化比较 | 预留 | 独立业务模块（定量计算） | **预留（未落地）** |
 | | D4 组合情景测算 | 沿用 | 独立业务模块（组合分析） | 现行位于 `src/application/portfolio_assignment_scenario.py`、`domain/domain/portfolio_greeks_stress.py` |
 | **E 开仓与 Wheel** | E1 普通开仓策略（CSP/CC） | 交接待理顺 | 内置插件：普通开仓插件（目标收拢） | **已有能力，交接待理顺**：核心逻辑位于 `domain/domain/engine/candidate_engine.py`、`src/application/sell_put_steps.py`、`src/application/sell_call_steps.py`，插件接口及与 C3/H1a/H1b 的交接待理顺 |
 | | E2a Wheel 分支管理 | 沿用 | 独立业务模块（Wheel）→ 经 B3 提交 | 现行位于 `domain/domain/wheel/projection.py`、`src/application/ledger/wheel_trade_companions.py` |
-| | E2b Wheel 采用意图管理 | 交接待理顺 | 独立业务模块（Wheel）→ 经 B3 提交 | **已有能力，交接待理顺**：核心函数位于 `domain/domain/wheel/intents.py`、`src/application/ledger/wheel_commands.py`，但 Wheel Put 登记复验所需原轮普通 CSP 请求未由封存快照完整交接（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)基线静态差距说明） |
+| | E2b Wheel 采用意图管理 | 交接待理顺 | 独立业务模块（Wheel）→ 经 B3 提交 | **已有能力，交接待理顺**：核心函数位于 `domain/domain/wheel/intents.py`、`src/application/ledger/wheel_commands.py`；`#1694` 已改为严格要求并校验封存快照中的 `ordinary_put_claims`，旧快照缺证据明确拒绝、不再静默回退 `[]`（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)） |
 | | E3 Wheel 轮转选约 | 交接待理顺 | 内置插件：Wheel 选约插件（目标收拢） | **已有能力，交接待理顺**：核心逻辑位于 `domain/domain/wheel/evaluation.py`、`src/application/wheel/scanning.py`，插件边界及与 C3 获配复核交接待理顺 |
 | | E4 交互试算 | 交接待理顺 | 独立业务模块（筛选试算） | **已有能力，交接待理顺**：核心位于 `src/application/option_candidates.py`，与 CLI/`agent_tools` 适配层解耦及试算边界交接待理顺 |
 | **F 风险分析** | F1 跨财报提示与备选 | 交接待理顺 | 内置插件：风险分析插件（目标收拢） | **已有能力，交接待理顺**：核心位于 `domain/domain/daily_decision_event_risk.py`，现仍耦合于简报生成链路，待抽离为独立风险分析交接 |
@@ -374,7 +374,7 @@ R2.2 统计（42 项业务职责）：**沿用 21 项**（`A1、A2a、A3、B1、
 | | G2 提前止盈 | 交接待理顺 | 内置插件：`position-advice`（独立判定） | **已有能力，交接待理顺**：已内置于 `domain/domain/position_advice/policy.py` 与 `src/application/close_advice_runner.py`（支持账本批次及 `user_provided` 临时仓位），但读取已存建议仍经 `src/application/agent_tools/position_advice_read_impl.py` 依赖简报查询且 CLI 经 `tool_execution.py` 中转，读写交接待理顺 |
 | | G3 移仓建议（Put 下移/Call 上滚） | 沿用 | 内置插件：`position-advice`（独立判定） | 现行已内置于 `domain/domain/position_advice/short_put_roll.py`、`covered_call_roll.py` 与 `src/application/short_put_roll.py`；仅接受单个未到期有效账本批次，CC 上滚前置校验 C2b |
 | **H 决策与交付** | H1a 可交易代表判定 | 交接待理顺 | 独立业务模块（筛选/资格） | **已有能力，交接待理顺**：已有资格与代表筛选逻辑，但与普通/Wheel 获配归零及简报/封存之间的显式交接待理顺 |
-| | H1b 原决定封存 | 交接待理顺 | OM 内核（决策快照与审计） | **已有能力，交接待理顺**：已有快照封存函数（`src/application/opening_candidate_snapshot.py`、`src/application/wheel/candidate_snapshot.py`、`src/application/candidate_snapshot_manifest.py`），但 `wheel_candidate_snapshot.v3` 尚未持久化当轮普通 CSP 请求供 Wheel Put 复验（见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)基线静态差距说明） |
+| | H1b 原决定封存 | 交接待理顺 | OM 内核（决策快照与审计） | **已有能力，交接待理顺**：已有快照封存函数（`src/application/opening_candidate_snapshot.py`、`src/application/wheel/candidate_snapshot.py`、`src/application/candidate_snapshot_manifest.py`）；`#1694` 已在 `wheel_candidate_snapshot.v3` 中显式封存并绑定当轮 `ordinary_put_claims`（覆盖 `binding`/`snapshot_hash`/`content_sha256`/schema，见 [第 6.2 节](#62-流程一普通开仓与-wheel-选约)） |
 | | H2 决策简报 | 交接待理顺 | 独立业务模块（决策简报） | **已有能力，交接待理顺**：核心位于 `src/application/daily_decision_brief_service.py`，现仍耦合部分风险计算（F1–F3）并被持仓读取复用，待理顺单向只读交接 |
 | | H3a 简报提醒选择 | 沿用 | 独立业务模块（决策提醒选择） | 现行位于 `domain/domain/daily_decision_brief.py`、`src/application/daily_decision_brief_renderer.py` |
 | | H3b 指派提醒选择 | 沿用 | 独立业务模块（指派提醒选择） | 现行位于 `domain/domain/assignment_cash_notification.py`、`src/application/assignment_cash_notification.py` |
@@ -598,9 +598,8 @@ flowchart TB
 3. **两步额度分配（仲裁与经济复核分离）**：
    - **Call 方向**：C3 按同户同标的净股数**先分 Wheel Call 再分普通 CC**（允许部分分配）。E3 只按提议张数复核经济条件，拒绝则该份归零、本轮不重分；普通 CC 实得零张时，H1b 保留选约与归零原因，H1a 不列为可交易代表。
    - **Put 方向**：E1 先形成普通 CSP 结果；C3 按现行口径先计普通请求，仅从余额为 Wheel Put 提议足额或较少张数。E3 对给定张数复核本金锚与费用（不重跑候选池、不逐张下调试探），通过后扣减，拒绝则归零；普通推荐间不承诺可同时成交。
-   - **登记 Wheel Put 复验（目标合同 vs 基线 `13a2ad23c` 静态差距）**：
-     - **目标合同**：依据 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md)（第 1059–1082 行）与 R2.2，登记 Wheel Put 意图时，H1b 必须绑定原轮次及当轮普通 CSP 请求；事务内结合 C2a 冻结现金/汇率凭据与重读账本占用/有效意图，用原普通 CSP 请求仅复验所选 Put，不得重跑选约、不得把当轮普通推荐转为永久占用，且**无法证明原普通 CSP 请求时不得静默补为空集**。
-     - **基线静态差距（R2.2 `#1694` 静态发现）**：当前基线 `13a2ad23c` 虽已有 `src/application/ledger/wheel_capacity.py::revalidate_selected_wheel_put_candidate_from_rows` 与 `src/application/ledger/wheel_commands.py::_create_wheel_put_intent` 等复验函数，但静态核查可见 `src/application/wheel/candidate_snapshot.py:681-699` 封存 `wheel_candidate_snapshot.v3` 时未持久化 `opening_put_candidates` 字段，而调用方（`src/interfaces/cli/wheel.py:510-535`、`src/application/agent_tools/positions.py:953-968`）直接传入该封存快照，`src/application/ledger/wheel_commands.py:911-915` 在缺字段时会回退读取 `candidate_snapshot.get("opening_put_candidates") or []`。因此基线阶段属于“已有相关函数、H1b/E2b/C3 交接尚未闭环”；**该项仅为静态核查发现，不暗示已修复，也不推断其已在线上发生**。
+   - **登记 Wheel Put 复验（已落地 `#1694` 交接闭环，不代表线上生产已更新）**：
+     - **合同与实现**：依据 [WHEEL_STRATEGY_PRD.md](WHEEL_STRATEGY_PRD.md)（第 1059–1089 行）与 R2.2，扫描结束由 `src/application/wheel/capacity.py::finalize_wheel_put_capacity` 输出经 `domain/domain/risk_capacity.py::validate_ordinary_put_claims` 校验排序的当轮普通 CSP 请求 `ordinary_put_claims`（含显式 `[]`），经 `src/application/pipeline_watchlist.py` 传入 `src/application/wheel/candidate_snapshot.py::seal_wheel_candidate_snapshot` 显式写入 `wheel_candidate_snapshot.v3.json` 并纳入 `binding`/`snapshot_hash`/`content_sha256` 与 schema 校验（含可执行 Put 候选时缺少 `ordinary_put_claims` 拒绝封存；Call-only 快照保持兼容不要求该字段）。登记 Wheel Put 意图时，`src/application/ledger/wheel_commands.py::_create_wheel_put_intent` 在 SQLite 事务内严格要求并校验 `candidate_snapshot["ordinary_put_claims"]`（旧快照缺证据直接拒绝、绝不静默补 `[]`），结合冻结现金/汇率凭据与事务内重读的账本占用/有效意图，调用 `revalidate_selected_wheel_put_candidate_from_rows(..., ordinary_put_claims=...)` 仅复验所选 Put，并保留金额、数量、币种与 `capacity_identity_hash` 校验，不重跑选约也不把当轮普通推荐转为持久预留。
 4. **封存与下游隔离**：风险分析（含未来异常新闻核查）失败、迟到或超时，**不得改变已封存的策略决定（H1b）**；简报（H2）在截止前汇总已有内容，渠道投递（H4）成败不改变推荐与历史留存（I1a）。
 
 ### 6.3 流程二：持仓建议与基础风险告警
@@ -697,7 +696,7 @@ flowchart TB
 |---|---|---|
 | **阶段一：明确公共接口** | 冻结边界契约 | 定义模块职责、核心类型、结果状态/结论语义、依赖方向与副作用边界 |
 | **阶段二：解除 Bot 耦合** | 剥离现行 CLI 与运行链路对 Bot 私有层的依赖 | 将业务查询、权限与写入保护、成交在途归属恢复迁出至业务模块与内核；核实生产入站命令与卡片回调实际使用后，再逐步退役 `tool_execution.py`、`agent_tool_registry.py`、`agent_tools/*` 及无消费者 Bot 代码 |
-| **阶段三：收拢基础业务模块** | 固化纯计算与共享事实边界 | 收拢费用、波动率、组合情景测算、账户资产快照与担保/额度计算接口；补齐 Wheel Put 登记复验快照交接（R2.2 `#1694`）；保持 F2 原始现金与 C2a 余款分传 |
+| **阶段三：收拢基础业务模块** | 固化纯计算与共享事实边界 | 收拢费用、波动率、组合情景测算、账户资产快照与担保/额度计算接口；Wheel Put 登记复验快照交接（R2.2 `#1694`）已在源码闭环；保持 F2 原始现金与 C2a 余款分传 |
 | **阶段四：收拢策略插件** | 形成完整独立策略能力 | 将普通开仓（CSP/CC）、Wheel 选约（Put/Call）与已内置的持仓建议（止盈/移仓）分别收拢至清晰插件接口，保持 G1 基础告警独立 |
 | **阶段五：独立风险分析** | 解耦风险解释与简报渲染 | 将 F1–F3 从简报/渲染层迁出为独立风险分析插件；待下方未决项定稿后，再独立评估并接入预留的 A4 新闻与 F4a/F4b 异常核查 |
 | **阶段六：验证业务独立性** | 全维独立验收 | 逐项验证模块独立调用、关闭插件隔离、供应商替换、历史回放复算与失败降级 |

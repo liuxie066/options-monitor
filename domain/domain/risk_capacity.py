@@ -12,6 +12,72 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 
 
 SUPPORTED_CASH_CURRENCIES = frozenset({"CNY", "HKD", "USD"})
+ORDINARY_PUT_CLAIM_FIELDS = frozenset(
+    {
+        "claim_id",
+        "strategy_family",
+        "account",
+        "symbol",
+        "currency",
+        "strike",
+        "multiplier",
+        "requested_contracts",
+    }
+)
+
+
+def validate_ordinary_put_claims(
+    rows: Any,
+    *,
+    account: str,
+) -> list[dict[str, Any]]:
+    """Validate and canonically sort ordinary CSP prior cash claims."""
+    expected_account = _norm_lower(account)
+    if not expected_account:
+        raise ValueError("Wheel ordinary_put_claims requires account")
+    if not isinstance(rows, (list, tuple)):
+        raise ValueError("Wheel ordinary_put_claims must be a list")
+    validated: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
+    for raw in rows:
+        if not isinstance(raw, Mapping):
+            raise ValueError("Wheel ordinary_put_claims entry must be an object")
+        row = dict(raw)
+        if set(row.keys()) != ORDINARY_PUT_CLAIM_FIELDS:
+            raise ValueError("Wheel ordinary_put_claims schema is invalid")
+        claim_id = row["claim_id"]
+        if not isinstance(claim_id, str) or not claim_id.strip() or claim_id != claim_id.strip():
+            raise ValueError("Wheel ordinary_put_claims claim_id is invalid")
+        if claim_id in seen_ids:
+            raise ValueError("Wheel ordinary_put_claims claim_id is duplicated")
+        seen_ids.add(claim_id)
+        if row["strategy_family"] != "sell_put":
+            raise ValueError("Wheel ordinary_put_claims strategy_family is invalid")
+        row_account = row["account"]
+        if not isinstance(row_account, str) or row_account != expected_account:
+            raise ValueError("Wheel ordinary_put_claims account mismatch")
+        symbol = row["symbol"]
+        if not isinstance(symbol, str) or not symbol.strip() or symbol != symbol.strip().upper():
+            raise ValueError("Wheel ordinary_put_claims symbol is invalid")
+        currency = row["currency"]
+        if not isinstance(currency, str) or currency not in SUPPORTED_CASH_CURRENCIES:
+            raise ValueError("Wheel ordinary_put_claims currency is invalid")
+        strike = row["strike"]
+        if (
+            isinstance(strike, bool)
+            or not isinstance(strike, (int, float))
+            or not math.isfinite(strike)
+            or strike <= 0
+        ):
+            raise ValueError("Wheel ordinary_put_claims strike is invalid")
+        multiplier = row["multiplier"]
+        if type(multiplier) is not int or multiplier <= 0:
+            raise ValueError("Wheel ordinary_put_claims multiplier is invalid")
+        requested_contracts = row["requested_contracts"]
+        if type(requested_contracts) is not int or requested_contracts <= 0:
+            raise ValueError("Wheel ordinary_put_claims requested_contracts is invalid")
+        validated.append(row)
+    return sorted(validated, key=canonical_sha256)
 
 
 @dataclass(frozen=True)

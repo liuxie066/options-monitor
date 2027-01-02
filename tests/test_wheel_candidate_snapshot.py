@@ -394,6 +394,7 @@ def test_wheel_candidate_snapshot_v2_binds_put_cash_allocation(
             }
         ],
         capacity_allocations=[allocation],
+        ordinary_put_claims=[],
     )
 
     assert payload["batches"][0]["final_candidate"]["cash_reservation_amount"] == 9_900
