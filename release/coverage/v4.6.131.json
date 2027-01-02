@@ -1,0 +1,286 @@
+{
+  "schema_version": "release_delta_coverage.v2",
+  "target_version": "4.6.131",
+  "base": {
+    "tag": "v4.6.130",
+    "commit": "1cdbad773bcc58bf605278d2db6da75e75833bac"
+  },
+  "reviewed_head": "d451427ef2fbb2fd48d97338190c2dcf3028d284",
+  "commits": [
+    {
+      "sha": "bb9196fb00b1c64f5047a5f2506c8f34252fad20",
+      "subject": "refactor: 归拢富途与长桥适配器并修复监听取消和行情路由校验"
+    },
+    {
+      "sha": "10d9a07bc9dea80b826162fc5730eb51ff294d3c",
+      "subject": "Merge remote-tracking branch 'origin/main' into refactor/om-wu3-adapters"
+    },
+    {
+      "sha": "e5a65f43403dd42c217d3b41da6709023dd99cac",
+      "subject": "test(ci): avoid redundant full-tree provider scans"
+    },
+    {
+      "sha": "4b744ce317a73e5a91340b0205a473ed5788c157",
+      "subject": "refactor: 单遍扫描架构边界并恢复四项全仓断言"
+    },
+    {
+      "sha": "df1beb76f801c59b7eab9066603845fb845f5fed",
+      "subject": "Merge pull request #1687 from liuxie066/refactor/om-wu3-adapters"
+    },
+    {
+      "sha": "e64e3023ca85899005f97e8e77781dd066bbf95c",
+      "subject": "refactor: consolidate Feishu, WeChat and PM adapters (WU-4)"
+    },
+    {
+      "sha": "13a2ad23c6a089df4f41492d906f82526d4bd35b",
+      "subject": "Merge pull request #1695 from liuxie066/cindy/optimistic-hawking"
+    },
+    {
+      "sha": "8d3c4f5e95aae73d1d0e32e1518301ad85ee6c35",
+      "subject": "fix(ci): handle missing xdist collection receipts after worker crashes"
+    },
+    {
+      "sha": "8803dcf04c3291f2c29c95fcdd8a7c2f42543c3c",
+      "subject": "Merge pull request #1696 from liuxie066/cindy/wise-noether"
+    },
+    {
+      "sha": "114aec2a99fda8c48e2094eab02b75b66bc008bc",
+      "subject": "fix(wheel): honor invalid Delta evidence and use the frozen earnings root"
+    },
+    {
+      "sha": "a476d42fe453a73eb31b2c8d877e08d39570d26a",
+      "subject": "fix(brief): require reliable earnings coverage and retain single-leg spread alerts"
+    },
+    {
+      "sha": "c7c0cb51ec5e30204bbe86a769c02498e4396714",
+      "subject": "Merge pull request #1697 from liuxie066/cindy/wise-mendeleev"
+    },
+    {
+      "sha": "a3bcb337774d9ac578ef5656806d53a5431bcb21",
+      "subject": "Merge origin/main into cindy/bold-fermi and regenerate dependency graph"
+    },
+    {
+      "sha": "09e9136c29af303f1040ff4a70eee4a664354578",
+      "subject": "Merge pull request #1698 from liuxie066/cindy/bold-fermi"
+    },
+    {
+      "sha": "4412bf2b1c3832b204360c1f98e3a187828683a2",
+      "subject": "docs: distinguish managed and external OpenD upgrades for v4.6.131 (Refs #1686)"
+    },
+    {
+      "sha": "dcb5a546f495312b261cf7bd7ddad2bcf81ecdcb",
+      "subject": "Merge pull request #1699 from liuxie066/cindy/tender-goldberg"
+    },
+    {
+      "sha": "8b957a7c751894ec80e963c300116486f4b7e925",
+      "subject": "docs: consolidate R2.3 architecture into ARCHITECTURE.md and align docs"
+    },
+    {
+      "sha": "9ac2b6a61107ae5f3c10723ce29c2e24c2f44647",
+      "subject": "Merge remote-tracking branch 'origin/main' into cindy/stoic-hawking"
+    },
+    {
+      "sha": "27faa9a8425a9fee462281a77048c65ba1b7035c",
+      "subject": "fix(docs): use GitHub URL for export-ignored GUARDRAILS.md link"
+    },
+    {
+      "sha": "d451427ef2fbb2fd48d97338190c2dcf3028d284",
+      "subject": "Merge pull request #1700 from liuxie066/cindy/stoic-hawking"
+    }
+  ],
+  "release_notes": [
+    {
+      "category": "Improvements",
+      "text": "富途和长桥实现分别归入 `src/adapters/futu` 和 `src/adapters/longbridge`，架构边界检查改为单遍扫描并保留四项全仓断言（#1687）。",
+      "commits": [
+        "bb9196fb00b1c64f5047a5f2506c8f34252fad20",
+        "10d9a07bc9dea80b826162fc5730eb51ff294d3c",
+        "e5a65f43403dd42c217d3b41da6709023dd99cac",
+        "4b744ce317a73e5a91340b0205a473ed5788c157",
+        "df1beb76f801c59b7eab9066603845fb845f5fed"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "飞书、微信和 PM 实现归入 `src/adapters` 下各自目录，退役 `src/application/plugins/`（#1695）。",
+      "commits": [
+        "e64e3023ca85899005f97e8e77781dd066bbf95c",
+        "13a2ad23c6a089df4f41492d906f82526d4bd35b"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "补充 v4.6.130 跨布局升级说明。外管 OpenD 登记在 `external_opend_units` 且不在重启列表中时可直接受控升级。若 `services` 含受管 `opend-*`，旧控制器会因切链后调用已退役的 watchdog 模块而重试失败并回滚。首次升级须进入已核验的独立 v4.6.131 目录，用新版 `./om update apply` 指向旧 `current` 软链和原运行根，保留保活参数，先预览再加 `--confirm`，详见部署手册（#1699，Refs #1686）。",
+      "commits": [
+        "4412bf2b1c3832b204360c1f98e3a187828683a2",
+        "dcb5a546f495312b261cf7bd7ddad2bcf81ecdcb"
+      ]
+    },
+    {
+      "category": "Improvements",
+      "text": "将 R2.3 架构说明统一到 `docs/ARCHITECTURE.md`，同步更新配置、命令和部署文档，修正发布包中失效的 Guardrails 链接（#1700）。",
+      "commits": [
+        "8b957a7c751894ec80e963c300116486f4b7e925",
+        "9ac2b6a61107ae5f3c10723ce29c2e24c2f44647",
+        "27faa9a8425a9fee462281a77048c65ba1b7035c",
+        "d451427ef2fbb2fd48d97338190c2dcf3028d284"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复交易监听取消或超时后误重连、行情回包封存与读回漏验 `route_key`、冻结滚仓刷新跨路由或市场误用权限的问题，并修正双市场配置审计传参（#1676，#1687）。",
+      "commits": [
+        "bb9196fb00b1c64f5047a5f2506c8f34252fad20",
+        "df1beb76f801c59b7eab9066603845fb845f5fed"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复 xdist 工作进程崩溃后缺少 `workeroutput` 导致分片脚本触发 `INTERNALERROR` 的问题，增加真实 xdist 回归测试（#1688，#1696）。",
+      "commits": [
+        "8d3c4f5e95aae73d1d0e32e1518301ad85ee6c35",
+        "8803dcf04c3291f2c29c95fcdd8a7c2f42543c3c"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复美股 Wheel 忽略 Delta 无效标记及 Wheel 扫描按当前工作目录读取财报快照的问题（#1692、#1693，#1697）。",
+      "commits": [
+        "114aec2a99fda8c48e2094eab02b75b66bc008bc",
+        "c7c0cb51ec5e30204bbe86a769c02498e4396714"
+      ]
+    },
+    {
+      "category": "Bug Fixes",
+      "text": "修复财报软窗口覆盖不完整时简报仍标注无财报备选的问题，并补齐普通 CSP/CC 简报漏传的 `spread_ratio` 和 `half_spread_cost`（#1690、#1691，#1698）。",
+      "commits": [
+        "a476d42fe453a73eb31b2c8d877e08d39570d26a",
+        "a3bcb337774d9ac578ef5656806d53a5431bcb21",
+        "09e9136c29af303f1040ff4a70eee4a664354578"
+      ]
+    }
+  ],
+  "no_release_note": [],
+  "design_evidence": [
+    {
+      "commit": "bb9196fb00b1c64f5047a5f2506c8f34252fad20",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1687"
+      ]
+    },
+    {
+      "commit": "10d9a07bc9dea80b826162fc5730eb51ff294d3c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1687"
+      ]
+    },
+    {
+      "commit": "e5a65f43403dd42c217d3b41da6709023dd99cac",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1687"
+      ]
+    },
+    {
+      "commit": "4b744ce317a73e5a91340b0205a473ed5788c157",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1687"
+      ]
+    },
+    {
+      "commit": "df1beb76f801c59b7eab9066603845fb845f5fed",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1687"
+      ]
+    },
+    {
+      "commit": "e64e3023ca85899005f97e8e77781dd066bbf95c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1695"
+      ]
+    },
+    {
+      "commit": "13a2ad23c6a089df4f41492d906f82526d4bd35b",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1695"
+      ]
+    },
+    {
+      "commit": "8d3c4f5e95aae73d1d0e32e1518301ad85ee6c35",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1696"
+      ]
+    },
+    {
+      "commit": "8803dcf04c3291f2c29c95fcdd8a7c2f42543c3c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1696"
+      ]
+    },
+    {
+      "commit": "114aec2a99fda8c48e2094eab02b75b66bc008bc",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1697"
+      ]
+    },
+    {
+      "commit": "a476d42fe453a73eb31b2c8d877e08d39570d26a",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1698"
+      ]
+    },
+    {
+      "commit": "c7c0cb51ec5e30204bbe86a769c02498e4396714",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1697"
+      ]
+    },
+    {
+      "commit": "a3bcb337774d9ac578ef5656806d53a5431bcb21",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1698"
+      ]
+    },
+    {
+      "commit": "09e9136c29af303f1040ff4a70eee4a664354578",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1698"
+      ]
+    },
+    {
+      "commit": "4412bf2b1c3832b204360c1f98e3a187828683a2",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1699"
+      ]
+    },
+    {
+      "commit": "dcb5a546f495312b261cf7bd7ddad2bcf81ecdcb",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1699"
+      ]
+    },
+    {
+      "commit": "8b957a7c751894ec80e963c300116486f4b7e925",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1700"
+      ]
+    },
+    {
+      "commit": "9ac2b6a61107ae5f3c10723ce29c2e24c2f44647",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1700"
+      ]
+    },
+    {
+      "commit": "27faa9a8425a9fee462281a77048c65ba1b7035c",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1700"
+      ]
+    },
+    {
+      "commit": "d451427ef2fbb2fd48d97338190c2dcf3028d284",
+      "references": [
+        "https://github.com/liuxie066/options-monitor/pull/1700"
+      ]
+    }
+  ]
+}

@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 4.6.131 - 2027-01-02
+
+### Improvements
+- 富途和长桥实现分别归入 `src/adapters/futu` 和 `src/adapters/longbridge`，架构边界检查改为单遍扫描并保留四项全仓断言（#1687）。
+- 飞书、微信和 PM 实现归入 `src/adapters` 下各自目录，退役 `src/application/plugins/`（#1695）。
+- 补充 v4.6.130 跨布局升级说明。外管 OpenD 登记在 `external_opend_units` 且不在重启列表中时可直接受控升级。若 `services` 含受管 `opend-*`，旧控制器会因切链后调用已退役的 watchdog 模块而重试失败并回滚。首次升级须进入已核验的独立 v4.6.131 目录，用新版 `./om update apply` 指向旧 `current` 软链和原运行根，保留保活参数，先预览再加 `--confirm`，详见部署手册（#1699，Refs #1686）。
+- 将 R2.3 架构说明统一到 `docs/ARCHITECTURE.md`，同步更新配置、命令和部署文档，修正发布包中失效的 Guardrails 链接（#1700）。
+
+### Bug Fixes
+- 修复交易监听取消或超时后误重连、行情回包封存与读回漏验 `route_key`、冻结滚仓刷新跨路由或市场误用权限的问题，并修正双市场配置审计传参（#1676，#1687）。
+- 修复 xdist 工作进程崩溃后缺少 `workeroutput` 导致分片脚本触发 `INTERNALERROR` 的问题，增加真实 xdist 回归测试（#1688，#1696）。
+- 修复美股 Wheel 忽略 Delta 无效标记及 Wheel 扫描按当前工作目录读取财报快照的问题（#1692、#1693，#1697）。
+- 修复财报软窗口覆盖不完整时简报仍标注无财报备选的问题，并补齐普通 CSP/CC 简报漏传的 `spread_ratio` 和 `half_spread_cost`（#1690、#1691，#1698）。
+
 ## 4.6.130 - 2027-01-01
 
 ### Bug Fixes
