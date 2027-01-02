@@ -2,6 +2,7 @@
 -r feishu.txt
 pytest
 pytest-xdist
+hypothesis
 ruff
 coverage
 radon
