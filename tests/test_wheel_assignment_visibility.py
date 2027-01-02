@@ -315,7 +315,8 @@ def test_assignment_evidence_gates_real_scan_finalizer_and_brief(tmp_path, direc
         base=tmp_path, run_id='run-1', account='lx', market='us',
         account_config_sha256='a' * 64, strategy_policy_sha256='b' * 64, dependencies=_dependencies(),
         scope_results=finalized['scope_results'], batches=finalized['batches'],
-        capacity_allocations=finalized['allocations'], sealed_at=AS_OF,
+        capacity_allocations=finalized['allocations'],
+        ordinary_put_claims=finalized.get('ordinary_put_claims'), sealed_at=AS_OF,
         run_mode={'scan_mode': 'standard', 'executable': True},
     )
     gaps = []

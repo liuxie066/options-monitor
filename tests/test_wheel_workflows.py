@@ -74,6 +74,7 @@ def test_put_intent_preview_revalidates_capacity_inside_transaction(
         "lifecycle_status": "active",
         "integrity_status": "trusted",
         "phase": "ready",
+        "remaining_contracts": 1,
         "active_option_lot_ids": [],
         "active_intent_ids": [],
         "batch_generation_hash": "generation-1",
@@ -105,7 +106,18 @@ def test_put_intent_preview_revalidates_capacity_inside_transaction(
                 "final_candidate": candidate,
             }
         ],
-        "opening_put_candidates": [{"symbol": "MSFT"}],
+        "ordinary_put_claims": [
+            {
+                "claim_id": "ordinary-put:0",
+                "strategy_family": "sell_put",
+                "account": "lx",
+                "symbol": "MSFT",
+                "currency": "USD",
+                "strike": 100.0,
+                "multiplier": 100,
+                "requested_contracts": 1,
+            }
+        ],
     }
     allocation = {
         "account": "lx",
@@ -274,7 +286,7 @@ def test_put_intent_preview_revalidates_capacity_inside_transaction(
         )
     assert revalidations[0]["lifecycle_rows"] is rows
     assert revalidations[0]["position_lots"] == position_lots
-    assert revalidations[0]["opening_put_candidates"] == [{"symbol": "MSFT"}]
+    assert revalidations[0]["ordinary_put_claims"] == snapshot["ordinary_put_claims"]
 
     previous_revalidations = len(revalidations)
     confirm = dict(

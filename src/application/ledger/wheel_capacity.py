@@ -10,7 +10,9 @@ from domain.domain.decision_state_fingerprint import canonical_sha256
 from domain.domain.risk_capacity import (
     allocate_wheel_put_cash_capacity,
     split_layered_cash_for_capacity,
+    validate_ordinary_put_claims,
 )
+from domain.domain.trade_contract_identity import require_option_multiplier
 from domain.domain.portfolio_scope import portfolio_scope_id
 from src.application.portfolio_context_service import (
     portfolio_position_snapshot_errors, cash_snapshot_is_usable, cash_snapshot_evidence,
@@ -271,27 +273,52 @@ def _ordinary_put_cash_claims(
     *,
     account: str,
 ) -> list[dict[str, Any]]:
+    account_norm = str(account or "").strip().lower()
     claims: list[dict[str, Any]] = []
     for index, candidate in enumerate(opening_put_candidates):
-        contracts = int(
-            candidate.get("allocated_contracts")
-            or candidate.get("contracts")
-            or candidate.get("contract_count")
-            or 1
+        if "requested_contracts" in candidate:
+            contracts: Any = candidate["requested_contracts"]
+        else:
+            contracts = int(
+                candidate.get("allocated_contracts")
+                or candidate.get("contracts")
+                or candidate.get("contract_count")
+                or 1
+            )
+        raw_claim_id = candidate.get("claim_id")
+        claim_id = (
+            raw_claim_id.strip()
+            if isinstance(raw_claim_id, str) and raw_claim_id.strip()
+            else f"ordinary-put:{index}"
         )
+        raw_currency = str(
+            candidate.get("currency")
+            or candidate.get("cash_native_currency")
+            or ""
+        ).strip().upper()
+        if raw_currency == "RMB":
+            raw_currency = "CNY"
+        raw_multiplier = candidate.get("multiplier")
+        try:
+            multiplier: Any = require_option_multiplier(raw_multiplier)
+        except (TypeError, ValueError):
+            multiplier = raw_multiplier
+        raw_strike = candidate.get("strike")
+        item_fn = getattr(raw_strike, "item", None)
+        if callable(item_fn) and not isinstance(raw_strike, (int, float, bool)):
+            try:
+                raw_strike = item_fn()
+            except (TypeError, ValueError):
+                pass
         claims.append(
             {
-                "claim_id": f"ordinary-put:{index}",
+                "claim_id": claim_id,
                 "strategy_family": "sell_put",
-                "account": account,
+                "account": account_norm,
                 "symbol": str(candidate.get("symbol") or "").strip().upper(),
-                "currency": str(
-                    candidate.get("currency")
-                    or candidate.get("cash_native_currency")
-                    or ""
-                ).strip().upper(),
-                "strike": candidate.get("strike"),
-                "multiplier": candidate.get("multiplier"),
+                "currency": raw_currency,
+                "strike": raw_strike,
+                "multiplier": multiplier,
                 "requested_contracts": contracts,
             }
         )
@@ -324,22 +351,41 @@ def revalidate_selected_wheel_put_candidate(
     cash_capacity_fact: Mapping[str, Any],
     final_candidate: Mapping[str, Any],
     opening_put_candidates: Sequence[Mapping[str, Any]] = (),
+    ordinary_put_claims: Sequence[Mapping[str, Any]] | None = None,
     exchange_rate_converter: Any = None,
 ) -> dict[str, Any]:
     """Re-grant one selected Put against current facts before an intent write."""
 
     account = str(cash_capacity_fact.get("account") or "").strip().lower()
     requested = int(final_candidate.get("granted_contracts") or 0)
+    candidate_currency = str(final_candidate.get("currency") or "").strip().upper()
+    reservation_currency = str(
+        final_candidate.get("cash_reservation_currency") or ""
+    ).strip().upper()
+    if candidate_currency and reservation_currency and candidate_currency != reservation_currency:
+        raise ValueError("Wheel Put cash reservation currency mismatch")
+    claim_currency = reservation_currency or candidate_currency
     claim_id = str(
         final_candidate.get("claim_id")
         or f"wheel:put:{final_candidate.get('wheel_branch_id') or ''}"
     ).strip()
-    result = allocate_wheel_put_cash_capacity(
-        cash_capacity_fact=cash_capacity_fact,
-        ordinary_put_claims=_ordinary_put_cash_claims(
+    if ordinary_put_claims is not None:
+        if opening_put_candidates:
+            raise ValueError(
+                "Wheel Put revalidation cannot specify both ordinary_put_claims and opening_put_candidates"
+            )
+        prior_ordinary_claims = validate_ordinary_put_claims(
+            ordinary_put_claims,
+            account=account,
+        )
+    else:
+        prior_ordinary_claims = _ordinary_put_cash_claims(
             opening_put_candidates,
             account=account,
-        ),
+        )
+    result = allocate_wheel_put_cash_capacity(
+        cash_capacity_fact=cash_capacity_fact,
+        ordinary_put_claims=prior_ordinary_claims,
         active_wheel_put_intents=[
             dict(item)
             for item in cash_capacity_fact.get("wheel_intent_reservations") or []
@@ -352,8 +398,7 @@ def revalidate_selected_wheel_put_candidate(
                 "account": account,
                 "symbol": final_candidate.get("symbol"),
                 "wheel_branch_id": final_candidate.get("wheel_branch_id"),
-                "currency": final_candidate.get("cash_reservation_currency")
-                or final_candidate.get("currency"),
+                "currency": claim_currency,
                 "strike": final_candidate.get("strike"),
                 "multiplier": final_candidate.get("multiplier"),
                 "requested_contracts": requested,
@@ -377,6 +422,20 @@ def revalidate_selected_wheel_put_candidate(
     expected_hash = str(final_candidate.get("capacity_identity_hash") or "").strip()
     if expected_hash and allocation.get("capacity_identity_hash") != expected_hash:
         raise ValueError("Wheel Put cash capacity facts changed")
+    if (
+        claim_currency
+        and str(allocation.get("cash_reservation_currency") or "").strip().upper()
+        != claim_currency
+    ):
+        raise ValueError("Wheel Put cash reservation currency mismatch")
+    if "cash_reservation_amount" in final_candidate and final_candidate.get("cash_reservation_amount") is not None:
+        try:
+            expected_amount = round(float(final_candidate["cash_reservation_amount"]), 6)
+            actual_amount = round(float(allocation.get("cash_reservation_amount") or 0), 6)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("Wheel Put cash reservation amount is invalid") from exc
+        if actual_amount != expected_amount:
+            raise ValueError("Wheel Put cash reservation amount mismatch")
     return allocation
 
 
@@ -393,6 +452,7 @@ def revalidate_selected_wheel_put_candidate_from_rows(
     final_candidate: Mapping[str, Any],
     decision_snapshot: Mapping[str, Any] | None = None,
     opening_put_candidates: Sequence[Mapping[str, Any]] = (),
+    ordinary_put_claims: Sequence[Mapping[str, Any]] | None = None,
     exchange_rate_converter: Any = None,
 ) -> dict[str, Any]:
     """Rebuild SQLite-owned reservations and re-grant one Put candidate."""
@@ -421,5 +481,6 @@ def revalidate_selected_wheel_put_candidate_from_rows(
         cash_capacity_fact=fact,
         final_candidate=final_candidate,
         opening_put_candidates=opening_put_candidates,
+        ordinary_put_claims=ordinary_put_claims,
         exchange_rate_converter=exchange_rate_converter,
     )

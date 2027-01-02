@@ -10,6 +10,7 @@ from typing import Any, Iterable, Mapping, Sequence
 from zoneinfo import ZoneInfo
 
 from domain.domain.decision_state_fingerprint import canonical_sha256
+from domain.domain.risk_capacity import validate_ordinary_put_claims
 from domain.domain.symbol_identity import canonical_symbol, symbol_market
 from src.application.candidate_snapshot_contract import (
     CANDIDATE_CAPTURE_STATUSES,
@@ -491,14 +492,52 @@ def _batches(
                         "allocation_input_hash",
                     ):
                         sha256_text(final.get(field), field)
-                    required_text(
+                    res_currency = required_text(
                         final.get("cash_reservation_currency"),
                         "cash_reservation_currency",
-                    )
-                    if float(final.get("cash_reservation_amount") or 0) <= 0:
+                    ).upper()
+                    cand_currency = str(final.get("currency") or "").strip().upper()
+                    if cand_currency and cand_currency != res_currency:
+                        raise CandidateSnapshotContractError(
+                            "Wheel Put cash reservation currency mismatch"
+                        )
+                    res_amount = round(float(final.get("cash_reservation_amount") or 0), 6)
+                    if res_amount <= 0:
                         raise CandidateSnapshotContractError(
                             "Wheel Put cash reservation is invalid"
                         )
+                    if final.get("strike") is not None:
+                        strike_val = float(final.get("strike"))
+                        mult_val = int(final.get("multiplier"))
+                        if (
+                            strike_val <= 0
+                            or mult_val <= 0
+                            or round(strike_val * mult_val * granted, 6) != res_amount
+                        ):
+                            raise CandidateSnapshotContractError(
+                                "Wheel Put cash reservation does not match strike*multiplier*contracts"
+                            )
+                    if "allocation" in row:
+                        alloc = row.get("allocation")
+                        if not isinstance(alloc, Mapping):
+                            raise CandidateSnapshotContractError(
+                                "Wheel Put batch allocation is invalid"
+                            )
+                        if alloc.get("allocation_status") not in (None, "allocated"):
+                            raise CandidateSnapshotContractError(
+                                "Wheel Put batch allocation is not allocated"
+                            )
+                        if (
+                            int(alloc.get("granted_contracts") or 0) != granted
+                            or str(alloc.get("capacity_identity_hash") or "").strip()
+                            != str(final.get("capacity_identity_hash") or "").strip()
+                            or str(alloc.get("cash_reservation_currency") or "").strip().upper()
+                            != res_currency
+                            or round(float(alloc.get("cash_reservation_amount") or 0), 6) != res_amount
+                        ):
+                            raise CandidateSnapshotContractError(
+                                "Wheel Put final candidate does not match batch allocation"
+                            )
             out.append(row)
         except (TypeError, ValueError) as exc:
             if isinstance(exc, CandidateSnapshotContractError):
@@ -583,6 +622,86 @@ def _allocations(rows: Any) -> list[dict[str, Any]]:
     )
 
 
+def _ordinary_put_claims(rows: Any, *, account: str) -> list[dict[str, Any]]:
+    if isinstance(rows, (str, bytes, Mapping)) or not isinstance(rows, Iterable):
+        raise CandidateSnapshotContractError("Wheel ordinary_put_claims must be a list")
+    normalized: list[dict[str, Any]] = []
+    for index, raw in enumerate(rows):
+        if not isinstance(raw, Mapping):
+            raise CandidateSnapshotContractError(
+                "Wheel ordinary_put_claims entry must be an object"
+            )
+        normalized.append(
+            normalize_json_value(
+                dict(raw),
+                field=f"ordinary_put_claims[{index}]",
+            )
+        )
+    try:
+        return validate_ordinary_put_claims(normalized, account=account)
+    except ValueError as exc:
+        raise CandidateSnapshotContractError(str(exc)) from exc
+
+
+def _requires_ordinary_put_claims(
+    batches: Sequence[Mapping[str, Any]],
+    allocations: Sequence[Mapping[str, Any]],
+) -> bool:
+    if any(
+        str(row.get("direction") or "call").strip().lower() == "put"
+        and row.get("final_candidate") is not None
+        for row in batches
+    ):
+        return True
+    return any(
+        str(row.get("strategy_family") or "").strip().lower() == "wheel"
+        and str(row.get("direction") or "call").strip().lower() == "put"
+        and int(row.get("granted_contracts") or 0) > 0
+        for row in allocations
+    )
+
+
+def _validate_put_batch_allocations(
+    batches: Sequence[Mapping[str, Any]],
+    allocations: Sequence[Mapping[str, Any]],
+) -> None:
+    put_allocs = {
+        str(row.get("wheel_branch_id") or "").strip(): row
+        for row in allocations
+        if str(row.get("strategy_family") or "").strip().lower() == "wheel"
+        and str(row.get("direction") or "call").strip().lower() == "put"
+    }
+    for batch in batches:
+        if str(batch.get("direction") or "call").strip().lower() != "put":
+            continue
+        final = batch.get("final_candidate")
+        if final is None:
+            continue
+        branch_id = str(batch.get("wheel_branch_id") or "").strip()
+        alloc = put_allocs.get(branch_id)
+        if alloc is None:
+            raise CandidateSnapshotContractError(
+                "Wheel Put final candidate requires matching capacity_allocations entry"
+            )
+        if alloc.get("allocation_status") not in (None, "allocated"):
+            raise CandidateSnapshotContractError(
+                "Wheel Put capacity allocation is not allocated"
+            )
+        granted = int(batch.get("granted_contracts") or 0)
+        res_currency = str(final.get("cash_reservation_currency") or "").strip().upper()
+        res_amount = round(float(final.get("cash_reservation_amount") or 0), 6)
+        if (
+            int(alloc.get("granted_contracts") or 0) != granted
+            or str(alloc.get("capacity_identity_hash") or "").strip()
+            != str(final.get("capacity_identity_hash") or "").strip()
+            or str(alloc.get("cash_reservation_currency") or "").strip().upper() != res_currency
+            or round(float(alloc.get("cash_reservation_amount") or 0), 6) != res_amount
+        ):
+            raise CandidateSnapshotContractError(
+                "Wheel Put final candidate does not match capacity_allocations"
+            )
+
+
 def validate_wheel_candidate_snapshot(
     payload: Mapping[str, Any],
     *,
@@ -615,6 +734,21 @@ def validate_wheel_candidate_snapshot(
         scopes = _scopes(item.get("scope_results") or [])
         batches = _batches(item.get("batches") or [], account=expected_account)
         allocations = _allocations(item.get("capacity_allocations") or [])
+        _validate_put_batch_allocations(batches, allocations)
+        has_ordinary_put_claims = "ordinary_put_claims" in item
+        ordinary_put_claims: list[dict[str, Any]] | None = None
+        if has_ordinary_put_claims:
+            raw_claims = item["ordinary_put_claims"]
+            if not isinstance(raw_claims, list):
+                raise WheelCandidateSnapshotError("Wheel ordinary_put_claims must be a list")
+            ordinary_put_claims = _ordinary_put_claims(
+                raw_claims,
+                account=expected_account,
+            )
+            if raw_claims != ordinary_put_claims:
+                raise WheelCandidateSnapshotError(
+                    "Wheel ordinary_put_claims must be canonical"
+                )
         status_policy = item.get("status_policy_version")
         if status_policy not in (None, WHEEL_STATUS_POLICY):
             raise WheelCandidateSnapshotError("Wheel status policy version mismatch")
@@ -629,6 +763,11 @@ def validate_wheel_candidate_snapshot(
             "scope_results": scopes,
             "batches": batches,
             "capacity_allocations": allocations,
+            **(
+                {"ordinary_put_claims": ordinary_put_claims}
+                if has_ordinary_put_claims
+                else {}
+            ),
         }
         if canonical_sha256(binding) != item["snapshot_hash"]:
             raise WheelCandidateSnapshotError("Wheel candidate snapshot input hash mismatch")
@@ -648,6 +787,7 @@ def seal_wheel_candidate_snapshot(
     scope_results: Iterable[Mapping[str, Any]],
     batches: Iterable[Mapping[str, Any]],
     capacity_allocations: Iterable[Mapping[str, Any]] = (),
+    ordinary_put_claims: Iterable[Mapping[str, Any]] | None = None,
     run_mode: Mapping[str, Any],
     sealed_at: datetime | str | None = None,
 ) -> dict[str, Any]:
@@ -664,6 +804,18 @@ def seal_wheel_candidate_snapshot(
         scopes = _scopes(scope_results)
         batch_rows = _batches(batches, account=acct)
         allocation_rows = _allocations([dict(row) for row in capacity_allocations])
+        _validate_put_batch_allocations(batch_rows, allocation_rows)
+        if ordinary_put_claims is None:
+            if _requires_ordinary_put_claims(batch_rows, allocation_rows):
+                raise WheelCandidateSnapshotError(
+                    "Wheel Put final candidate requires explicit ordinary_put_claims"
+                )
+            ordinary_claim_rows: list[dict[str, Any]] | None = None
+        else:
+            ordinary_claim_rows = _ordinary_put_claims(
+                ordinary_put_claims,
+                account=acct,
+            )
         seal_time = utc_timestamp(sealed_at or datetime.now(timezone.utc))
     except CandidateSnapshotContractError as exc:
         raise WheelCandidateSnapshotError(str(exc)) from exc
@@ -677,6 +829,11 @@ def seal_wheel_candidate_snapshot(
         "scope_results": scopes,
         "batches": batch_rows,
         "capacity_allocations": allocation_rows,
+        **(
+            {"ordinary_put_claims": ordinary_claim_rows}
+            if ordinary_claim_rows is not None
+            else {}
+        ),
     }
     payload = {
         "schema_version": WHEEL_CANDIDATE_SNAPSHOT_SCHEMA,
@@ -694,6 +851,11 @@ def seal_wheel_candidate_snapshot(
         "scope_results": scopes,
         "batches": batch_rows,
         "capacity_allocations": allocation_rows,
+        **(
+            {"ordinary_put_claims": ordinary_claim_rows}
+            if ordinary_claim_rows is not None
+            else {}
+        ),
         "snapshot_hash": canonical_sha256(binding),
         **mode_fields,
     }

@@ -334,12 +334,25 @@ def build_wheel_intent_capacity_binding(
     strike = _finite_float(final_candidate.get("strike"))
     if strike is None or strike <= 0:
         raise ValueError("Wheel Put candidate strike must be positive")
+    candidate_currency = str(final_candidate.get("currency") or "").strip().upper()
+    reservation_currency = str(
+        final_candidate.get("cash_reservation_currency") or ""
+    ).strip().upper()
+    if candidate_currency and reservation_currency and candidate_currency != reservation_currency:
+        raise ValueError("Wheel Put cash reservation binding mismatch")
     currency = _required_text(
-        final_candidate.get("cash_reservation_currency")
-        or final_candidate.get("currency"),
+        reservation_currency or candidate_currency,
         "cash_reservation_currency",
     ).upper()
+    branch_currency = str(branch.get("currency") or "").strip().upper()
+    if branch_currency and currency != branch_currency:
+        raise ValueError("Wheel Put cash reservation currency mismatch")
     reserved_amount = round(strike * contract_share_quantity(contracts, multiplier), 6)
+    candidate_amount = final_candidate.get("cash_reservation_amount")
+    if candidate_amount is not None:
+        candidate_amount_float = _finite_float(candidate_amount)
+        if candidate_amount_float is None or round(candidate_amount_float, 6) != reserved_amount:
+            raise ValueError("Wheel Put cash reservation binding mismatch")
     fact_currency = str(
         capacity_fact.get("cash_reservation_currency")
         or capacity_fact.get("currency")
@@ -422,6 +435,18 @@ def _plan_intent_create(
             final_candidate.get("expiration_ymd"),
             "expiration_ymd",
         )
+        raw_remaining = source.get("remaining_contracts")
+        if type(raw_remaining) is not int or raw_remaining <= 0 or contracts > raw_remaining:
+            raise ValueError("Wheel Put branch remaining contracts are insufficient")
+        required_shares = contract_share_quantity(contracts, multiplier)
+        branch_multiplier = source.get("multiplier")
+        if branch_multiplier is not None and _positive_int(branch_multiplier, "branch multiplier") != multiplier:
+            raise ValueError("Wheel Put branch multiplier mismatch")
+        coverage = source.get("coverage")
+        if isinstance(coverage, Mapping) and "available_shares" in coverage:
+            avail_shares = coverage.get("available_shares")
+            if type(avail_shares) is not int or avail_shares < required_shares:
+                raise ValueError("Wheel Put branch available shares are insufficient")
         binding = build_wheel_intent_capacity_binding(source, final_candidate, capacity_fact)
     now = _positive_int(occurred_at_ms, "occurred_at_ms")
     expiry = _positive_int(expires_at_ms, "expires_at_ms")

@@ -391,7 +391,8 @@ def test_d1_a14_cash_candidate_and_brief_dependency_evidence(tmp_path, monkeypat
         account_config_sha256="a" * 64, strategy_policy_sha256="b" * 64,
         dependencies=wheel._seal_dependencies(), run_mode={"scan_mode": "standard", "executable": True},
         scope_results=captured["scope_results"], batches=captured["batches"],
-        capacity_allocations=captured["allocations"], sealed_at=now)
+        capacity_allocations=captured["allocations"],
+        ordinary_put_claims=captured["ordinary_put_claims"], sealed_at=now)
     report_dir = tmp_path / "output_runs" / run_id / "accounts" / account
     for scope in sealed["scope_results"]:
         publish_strategy_scan_status(report_dir=report_dir, run_id=run_id, account=account, market="HK",
