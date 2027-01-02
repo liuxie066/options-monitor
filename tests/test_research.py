@@ -264,6 +264,37 @@ def test_storage_gc_preview_cli_keeps_default_call_and_routes_strict_mode(
             )
 
 
+@pytest.fixture(scope="module")
+def _cached_source_inventory_store() -> dict[tuple[Path, Path, int | None, int | None], dict[str, Any]]:
+    return {}
+
+
+@pytest.fixture
+def reuse_real_source_inventory(monkeypatch, _cached_source_inventory_store):
+    from copy import deepcopy
+    from src.application.research import storage_baseline
+
+    original = storage_baseline._collect_source_inventory
+
+    def cached_collect_source_inventory(*, repo_root: Path, manifest_path: Path) -> dict[str, Any]:
+        resolved_repo = Path(repo_root).resolve()
+        resolved_manifest = Path(manifest_path).resolve()
+        try:
+            st = resolved_manifest.stat()
+            sig = (st.st_mtime_ns, st.st_size)
+        except OSError:
+            sig = (None, None)
+        key = (resolved_repo, resolved_manifest, sig[0], sig[1])
+        if key not in _cached_source_inventory_store:
+            _cached_source_inventory_store[key] = original(
+                repo_root=repo_root,
+                manifest_path=manifest_path,
+            )
+        return deepcopy(_cached_source_inventory_store[key])
+
+    monkeypatch.setattr(storage_baseline, "_collect_source_inventory", cached_collect_source_inventory)
+
+
 @pytest.mark.parametrize("envelope", [False, True])
 @pytest.mark.parametrize("research,top_status,usable", [
     ({"status": "data_unavailable"}, "partial_data", False),
@@ -272,7 +303,8 @@ def test_storage_gc_preview_cli_keeps_default_call_and_routes_strict_mode(
     ({}, "partial_data", True),
 ])
 def test_storage_cli_rejects_unavailable_research_history(
-    storage_disk_capacity, monkeypatch, tmp_path: Path, capsys, research, top_status, usable, envelope,
+    storage_disk_capacity, reuse_real_source_inventory, monkeypatch, tmp_path: Path, capsys,
+    research, top_status, usable, envelope,
 ) -> None:
     import sqlite3
     from src.application.research import storage_baseline, historical_cleanup
@@ -328,7 +360,9 @@ def test_storage_cli_rejects_unavailable_research_history(
         assert history.read_bytes() == history_before
 
 
-def test_storage_cli_real_owners_after_expired_candidate_relocation(storage_disk_capacity, monkeypatch, tmp_path: Path, capsys) -> None:
+def test_storage_cli_real_owners_after_expired_candidate_relocation(
+    storage_disk_capacity, reuse_real_source_inventory, monkeypatch, tmp_path: Path, capsys,
+) -> None:
     from src.application.research import storage_baseline
     from src.interfaces.cli.main import main
     from tests.test_research_storage_baseline import (

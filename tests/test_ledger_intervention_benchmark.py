@@ -7,6 +7,8 @@ import pytest
 
 from tests import ledger_intervention_benchmark as benchmark
 
+pytestmark = pytest.mark.benchmark
+
 FIXTURES = Path(__file__).parent / "fixtures" / "ledger_intervention_benchmark"
 
 

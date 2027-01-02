@@ -22,12 +22,33 @@ from scripts.retired_column_scan import (
 
 
 @pytest.fixture(scope="module")
-def tree_scan():
-    # Only share the unchanged checked-in tree; planted inputs are scanned separately.
+def cli_check_result() -> subprocess.CompletedProcess[str]:
+    # Run the real CLI `--check` subprocess once for the unchanged tree.
+    return subprocess.run(
+        [sys.executable, str(ROOT / "scripts" / "retired_column_scan.py"), "--check"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.fixture(scope="module")
+def tree_scan(cli_check_result: subprocess.CompletedProcess[str]):
+    # A zero exit with the exact match banner proves `scan() == registry` on the
+    # unchanged checked-in tree, so sharing the committed document avoids a second
+    # full-repo AST scan; fall back to `scan()` on drift so direct tree assertions
+    # still report the exact diff. Planted inputs always scan independently.
+    if (
+        cli_check_result.returncode == 0
+        and "retired-column registry matches the tree" in cli_check_result.stdout
+        and cli_check_result.stderr == ""
+    ):
+        return json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
     return scan()
 
 
-def test_the_committed_registry_matches_the_tree(tree_scan) -> None:
+def test_the_committed_registry_matches_the_tree(cli_check_result, tree_scan) -> None:
+    assert cli_check_result.returncode == 0, cli_check_result.stderr
     registry = json.loads(REGISTRY_PATH.read_text(encoding="utf-8"))
     assert tree_scan == registry
 
@@ -50,7 +71,8 @@ def test_a_planted_statement_naming_a_retired_column_is_flagged(tmp_path) -> Non
         '    return conn.execute(f"SELECT {column} FROM position_lots")\n',
         encoding="utf-8",
     )
-    detail = scan(root=tmp_path)["src"]["detail"]
+    planted_scan = scan(root=tmp_path)
+    detail = planted_scan["src"]["detail"]
     flagged = {h["digest"]: h for h in detail}
 
     kinds = {h["kind"] for h in flagged.values() if h["module"] == "src/planted.py"}
@@ -58,20 +80,16 @@ def test_a_planted_statement_naming_a_retired_column_is_flagged(tmp_path) -> Non
     # index_name hit. The option_contracts expiration is a different table's
     # domain concept and must NOT be flagged.
     assert kinds == {"read", "index_name"}
-    dynamic = scan(root=tmp_path)["src"]["dynamic_sql"]
+    dynamic = planted_scan["src"]["dynamic_sql"]
     assert [(h["module"], h["columns"]) for h in dynamic] == [
         ("src/planted.py", []),
     ]
 
 
-def test_check_mode_round_trips() -> None:
-    result = subprocess.run(
-        [sys.executable, str(ROOT / "scripts" / "retired_column_scan.py"), "--check"],
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    assert result.returncode == 0, result.stderr
+def test_check_mode_round_trips(cli_check_result) -> None:
+    assert cli_check_result.returncode == 0, cli_check_result.stderr
+    assert "retired-column registry matches the tree" in cli_check_result.stdout
+    assert cli_check_result.stderr == ""
 
 
 def test_check_rejects_metadata_only_drift(tmp_path, monkeypatch, capsys, tree_scan) -> None:

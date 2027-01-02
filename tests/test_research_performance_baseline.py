@@ -12,6 +12,8 @@ import pytest
 from scripts import benchmark_data_storage_projection as module
 from scripts import benchmark_support as support
 
+pytestmark = pytest.mark.benchmark
+
 
 def test_public_script_entrypoint_exposes_cli(tmp_path: Path) -> None:
     repo_root = Path(__file__).resolve().parents[1]

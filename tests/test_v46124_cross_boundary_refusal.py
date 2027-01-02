@@ -27,6 +27,8 @@ import pytest
 
 from src.application import plugin_runtime
 
+pytestmark = pytest.mark.historical_upgrade
+
 V46124_COMMIT = "9b18e9737ffe2a2d8722ee3d7a09fe8f457305b7"
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WU1_TAG = "v4.6.999"

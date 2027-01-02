@@ -337,7 +337,10 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert "./om --version --json > /tmp/om-version.json" in text
     assert "./om --schema > /tmp/om-schema.json" in text
     assert "./om-agent" not in text
-    assert "github.event_name == 'pull_request' || needs.plan.outputs.release_tag != ''" in text
+    assert (
+        "github.event_name == 'pull_request' || "
+        "(needs.plan.result == 'success' && (github.event_name == 'push' || needs.plan.outputs.release_tag != ''))"
+    ) in text
     assert (
         text.index("--check-sensitive-artifacts")
         < text.index("- name: Public surface check")
@@ -374,7 +377,7 @@ def test_required_pr_and_release_guardrail_verifies_complete_distributed_suite()
     assert "if: github.event_name != 'pull_request'" in plan_job
     assert 'test "$CHECKS_RESULT" = success' in gate
     assert 'test "$REGRESSION_RESULT" = success' in gate
-    assert 'test "$REGRESSION_RESULT" = skipped' in gate
+    assert 'test "$REGRESSION_RESULT" = skipped' not in gate
     assert 'python .github/ci/regression_manifest.py' in gate
     assert '--count 8 --revision "$GITHUB_SHA"' in gate
 

@@ -84,59 +84,86 @@ def test_real_socket_read_uses_remaining_timeout_and_is_not_instantly_cancelled(
     if provider == "wechat_clawbot":
         load_channel_plugin("wechat_clawbot", module="ilink_client")
     cancelled = threading.Event()
+    canceller_ready = threading.Event()
+    read_entered = threading.Event()
+    stop_canceller = threading.Event()
     attempts = []
     native_waits = []
+    read_finished = []
+    cancelled_at_read_exit = []
+    reader, writer = socket.socketpair()
+    cancel_delay = [0.01]
+
+    def _cancel_in_flight() -> None:
+        canceller_ready.set()
+        if read_entered.wait(timeout=1.0) and not stop_canceller.wait(cancel_delay[0]):
+            cancelled.set()
+
+    canceller = threading.Thread(target=_cancel_in_flight, daemon=True) if cancel_in_flight else None
 
     class BlockingResponse:
         status = 200
 
         def __init__(self, timeout):
-            self.reader, self.writer = socket.socketpair()
-            self.reader.settimeout(timeout)
-            self.timer = None
+            reader.settimeout(timeout)
+            cancel_delay[0] = min(0.01, timeout * 0.2)
 
         def __enter__(self):
             return self
 
         def __exit__(self, *_args):
-            self.reader.close()
-            self.writer.close()
-            if self.timer is not None:
-                self.timer.cancel()
-                self.timer.join(timeout=1)
+            return None
 
         def read(self):
-            if cancel_in_flight:
-                self.timer = threading.Timer(0.01, cancelled.set)
-                self.timer.start()
-            started = monotonic()
+            started_read = monotonic()
+            read_entered.set()
             try:
-                return self.reader.recv(1)
+                return reader.recv(1)
             finally:
-                native_waits.append(monotonic() - started)
+                cancelled_at_read_exit.append(cancelled.is_set())
+                ended = monotonic()
+                native_waits.append(ended - started_read)
+                read_finished.append(ended)
 
     def blocked_urlopen(request, *, timeout):
         attempts.append((request, timeout))
         return BlockingResponse(timeout)
 
     monkeypatch.setattr(urllib.request, "build_opener", lambda *handlers: type("_O", (), {"open": staticmethod(blocked_urlopen)})())
-    deadline = monotonic() + 0.12
     http = feishu_http.http_json if provider == "feishu_app" else ilink_client.http_json
-    started = monotonic()
-    with pytest.raises(TimeoutError):
-        http("POST", "https://offline.invalid/send", {"message": "fixed"},
-             timeout=20, deadline=deadline, cancelled=cancelled.is_set)
-    elapsed = monotonic() - started
+    try:
+        if canceller is not None:
+            canceller.start()
+            assert canceller_ready.wait(timeout=1.0)
+        started = monotonic()
+        deadline = started + 0.12
+        with pytest.raises(TimeoutError):
+            http("POST", "https://offline.invalid/send", {"message": "fixed"},
+                 timeout=20, deadline=deadline, cancelled=cancelled.is_set)
+        finished = monotonic()
+    finally:
+        stop_canceller.set()
+        read_entered.set()
+        if canceller is not None and canceller.ident is not None:
+            canceller.join(timeout=1)
+        reader.close()
+        writer.close()
+    elapsed = finished - started
     assert len(attempts) == 1
     timeout = attempts[0][1]
     assert 0 < timeout <= 0.12
     assert native_waits[0] >= timeout * 0.7
     assert elapsed < 1.0
+    assert cancelled_at_read_exit == [cancel_in_flight]
     assert cancelled.is_set() is cancel_in_flight
+    non_socket_overhead = elapsed - native_waits[0]
+    post_read_overhead = finished - read_finished[0]
     record_property("provider", provider)
     record_property("cancel_in_flight", str(cancel_in_flight))
     record_property("native_socket_timeout_seconds", timeout)
     record_property("native_read_elapsed_seconds", native_waits[0])
+    record_property("non_socket_overhead_seconds", non_socket_overhead)
+    record_property("post_read_overhead_seconds", post_read_overhead)
     record_property("total_elapsed_seconds", elapsed)
     record_property("provider_attempts", len(attempts))
 
