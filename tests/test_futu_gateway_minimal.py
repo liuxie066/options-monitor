@@ -1054,9 +1054,9 @@ def test_port_open_preserves_original_sdk_path(monkeypatch) -> None:
 
 
 @pytest.mark.parametrize('stop', ['cancelled', 'deadline'])
-def test_history_kline_bounds_inflight_sdk_call_and_keeps_controls_out_of_sdk(stop):
+def test_history_kline_bounds_inflight_sdk_call_and_keeps_controls_out_of_sdk(monkeypatch, stop):
     from threading import Event
-    from time import monotonic
+    import time
     from src.adapters.futu import gateway as mod
 
     entered, release = Event(), Event()
@@ -1065,7 +1065,7 @@ def test_history_kline_bounds_inflight_sdk_call_and_keeps_controls_out_of_sdk(st
         def request_history_kline(self, **kwargs):
             seen.append(kwargs)
             entered.set()
-            release.wait(1)
+            release.wait(5)
             return 0, [], None
         def close(self):
             pass
@@ -1075,7 +1075,18 @@ def test_history_kline_bounds_inflight_sdk_call_and_keeps_controls_out_of_sdk(st
             return query
     gateway = mod.FutuGateway(host='isolated.invalid', port=1, backend=Backend(), client=None)
     before = mod._FETCH_CONTROL.get()
-    controls = {'cancelled': entered.is_set} if stop == 'cancelled' else {'deadline': monotonic() + 0.1}
+    if stop == 'cancelled':
+        controls = {'cancelled': entered.is_set}
+    else:
+        real_monotonic = time.monotonic
+        deadline = real_monotonic() + 5.0
+        # Advance the monotonic clock past deadline only after the worker thread enters the SDK.
+        monkeypatch.setattr(
+            time,
+            'monotonic',
+            lambda: real_monotonic() + 10.0 if entered.is_set() else real_monotonic(),
+        )
+        controls = {'deadline': deadline}
     try:
         with pytest.raises(TimeoutError, match='cancelled|deadline'):
             gateway.request_history_kline(code='US.FUTU', start='2026-11-24', end='2026-11-24',

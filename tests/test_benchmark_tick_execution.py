@@ -11,6 +11,8 @@ import pytest
 
 from scripts import benchmark_tick_execution as benchmark
 
+pytestmark = pytest.mark.benchmark
+
 
 def _run_coordinator(tmp_path, monkeypatch, *, scenario="complete", invalid_index=None,
                      worker_return=0, emit_records=True, timeout=False):

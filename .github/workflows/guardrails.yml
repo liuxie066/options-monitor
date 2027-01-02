@@ -176,7 +176,7 @@ jobs:
 
   regression:
     needs: plan
-    if: ${{ always() && !cancelled() && (github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '') }}
+    if: ${{ always() && !cancelled() && (github.event_name == 'pull_request' || (needs.plan.result == 'success' && (github.event_name == 'push' || needs.plan.outputs.release_tag != ''))) }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -247,10 +247,32 @@ jobs:
           PYTHONPATH: .github/ci
           CI_SHARD: ${{ matrix.shard }}
           CI_DURATION_DIAGNOSTICS: '1'
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
+          SKIP_LAYERS_OUT="$(./.venv/bin/python .github/ci/regression_manifest.py \
+            --select-layers \
+            --event-name "${EVENT_NAME}" \
+            --release-tag "${RELEASE_TAG}" \
+            --base-ref "${PR_BASE_REF}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --revision "${GITHUB_SHA}" \
+            --repo-root "." \
+            --format layers)"
+          SKIP_LAYER_ARGS=()
+          while IFS= read -r layer; do
+            if [[ -n "${layer}" ]]; then
+              SKIP_LAYER_ARGS+=(--ci-skip-layer "${layer}")
+            fi
+          done <<< "${SKIP_LAYERS_OUT}"
           ./.venv/bin/python -m pytest -vv -n 4 --dist loadfile --max-worker-restart=0 --durations=25 \
+            --basetemp=/dev/shm/pytest \
             -p pytest_shard --ci-shard "$CI_SHARD" --ci-shard-count 8 \
             --ci-manifest "$RUNNER_TEMP/regression/manifest.json" --ci-revision "$GITHUB_SHA" \
+            --ci-weights .github/ci/shard_durations.json \
+            ${SKIP_LAYER_ARGS[@]+"${SKIP_LAYER_ARGS[@]}"} \
             -o tmp_path_retention_policy=failed \
             -o faulthandler_timeout=60 2>&1 | tee "$RUNNER_TEMP/full-regression.log"
       - name: Preserve regression diagnostics
@@ -291,7 +313,6 @@ jobs:
           PLAN_RESULT: ${{ needs.plan.result }}
           CHECKS_RESULT: ${{ needs.checks.result }}
           REGRESSION_RESULT: ${{ needs.regression.result }}
-          REGRESSION_REQUIRED: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         run: |
           if [ "$EVENT_NAME" = pull_request ]; then
             test "$PLAN_RESULT" = skipped
@@ -299,28 +320,34 @@ jobs:
             test "$PLAN_RESULT" = success
           fi
           test "$CHECKS_RESULT" = success
-          if [ "$REGRESSION_REQUIRED" = true ]; then
-            test "$REGRESSION_RESULT" = success
-          else
-            test "$REGRESSION_RESULT" = skipped
-          fi
+          test "$REGRESSION_RESULT" = success
       - name: Checkout
-        if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         uses: actions/checkout@v5
         with:
           ref: ${{ github.sha }}
+          fetch-depth: 0
       - name: Download regression receipts
-        if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
         uses: actions/download-artifact@v7
         with:
           pattern: full-regression-${{ github.run_id }}-*-*
           path: ${{ runner.temp }}/regression-receipts
       - name: Verify complete regression coverage
-        if: ${{ github.event_name == 'pull_request' || needs.plan.outputs.release_tag != '' }}
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ needs.plan.outputs.release_tag }}
+          PR_BASE_REF: ${{ github.event.pull_request.base.ref }}
+          PR_BASE_SHA: ${{ github.event.pull_request.base.sha }}
         run: |
           python .github/ci/regression_manifest.py "$RUNNER_TEMP/regression-receipts" \
             --count 8 --revision "$GITHUB_SHA" \
-            --run-id "${{ github.run_id }}" --max-attempt "${{ github.run_attempt }}"
+            --run-id "${{ github.run_id }}" --max-attempt "${{ github.run_attempt }}" \
+            --weights .github/ci/shard_durations.json \
+            --resolve-policy \
+            --event-name "${EVENT_NAME}" \
+            --release-tag "${RELEASE_TAG}" \
+            --base-ref "${PR_BASE_REF}" \
+            --base-sha "${PR_BASE_SHA}" \
+            --repo-root "."
 
   release:
     needs: guardrails

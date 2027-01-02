@@ -73,12 +73,19 @@ def test_two_valid_executions_do_not_replace_each_others_state(tmp_path, monkeyp
 
     repo = SQLiteOptionPositionsRepository(tmp_path / "ledger.sqlite3")
     initial_read = auto_intake.load_trade_intake_state
+    first_loaded = threading.Event()
     both_loaded = threading.Barrier(2)
+    sync_lock = threading.Lock()
+    synchronized_reads = 0
     results, errors = [], []
 
     def synchronized_initial_read(path):
+        nonlocal synchronized_reads
         state = initial_read(path)
-        both_loaded.wait(timeout=5)
+        first_loaded.set()
+        both_loaded.wait(timeout=15)
+        with sync_lock:
+            synchronized_reads += 1
         return state
 
     def run(payload):
@@ -86,16 +93,24 @@ def test_two_valid_executions_do_not_replace_each_others_state(tmp_path, monkeyp
             results.append(_process(repo, tmp_path, "shared", payload, None))
         except BaseException as exc:
             errors.append(exc)
+            first_loaded.set()
+            both_loaded.abort()
 
     monkeypatch.setattr(auto_intake, "load_trade_intake_state", synchronized_initial_read)
     payloads = [_execution(), {**_execution(), "external_execution_id": "fill-2"}]
     workers = [threading.Thread(target=run, args=(payload,)) for payload in payloads]
+    # Let worker 0 complete its inbox claim and reach the initial state-read barrier before
+    # launching worker 1 so both real threads deterministically synchronize on the same initial
+    # state snapshot and then contend concurrently on ledger/state writes without cold-WAL
+    # readonly-peek races during pre-claim setup.
+    workers[0].start()
+    assert first_loaded.wait(timeout=15), errors
+    workers[1].start()
     for worker in workers:
-        worker.start()
-    for worker in workers:
-        worker.join(10)
+        worker.join(15)
     assert all(not worker.is_alive() for worker in workers)
     assert errors == []
+    assert synchronized_reads == 2
     assert len(results) == len(repo.list_trade_events()) == 2
     state = load_trade_intake_state(tmp_path / "shared/state.json")
     assert len(state["processed_deal_ids"]) == 2

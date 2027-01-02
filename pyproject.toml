@@ -4,3 +4,9 @@ line-length = 120
 
 [tool.ruff.lint]
 select = ["E9", "F821", "F822"]
+
+[tool.pytest.ini_options]
+markers = [
+    "benchmark: offline performance and storage benchmark tests",
+    "historical_upgrade: historical cross-version upgrade refusal tests",
+]
